@@ -1,0 +1,239 @@
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -68,7 +68,8 @@
+ mod avhw;
+ use avhw::{AvHwDevCtx, AvHwFrameCtx};
+ 
+-mod audio;
++mod acquisition;
++mod audio;
+ mod cap_ext_image_copy;
+ mod cap_wlr_screencopy;
+ mod fifo;
+@@ -130,7 +131,10 @@
+         short,
+         help = "limit maximum framerate into the encoder. Note that by default, wl-screenrec only copies frames when the contents have changed, so it can drop below this"
+     )]
+-    max_fps: Option<f64>,
++    max_fps: Option<f64>,
++
++    #[clap(long, help = "Experimental acquisition rate in Hz (1-240, ext-image-copy-capture only)")]
++    acquisition_fps: Option<u32>,
+ 
+     #[clap(long, short, default_value = "0", action=ArgAction::Count, help = "add very loud logging. can be specified multiple times")]
+     verbose: u8,
+@@ -564,7 +568,8 @@
+ }
+ 
+ struct State<S: CaptureSource> {
+-    in_flight_surface: InFlightSurface<S>,
++    in_flight_surface: InFlightSurface<S>,
++    acquisition: Option<acquisition::Clock>,
+     dma: ZwpLinuxDmabufV1,
+     enc: EncConstructionStage<S>,
+     starting_timestamp: Option<i64>,
+@@ -735,7 +740,10 @@
+                 if let EncConstructionStage::Complete(c) = &mut state.enc
+                     && c.output.global_name == name
+                 {
+-                    c.output_went_away = true;
++                    c.output_went_away = true;
++                    if state.acquisition.is_some() {
++                        state.errored = true;
++                    }
+                 }
+             }
+             Event::Global {
+@@ -938,7 +946,8 @@
+ 
+         Ok((
+             State {
+-                in_flight_surface: InFlightSurface::None,
++                in_flight_surface: InFlightSurface::None,
++                acquisition: args.acquisition_fps.map(acquisition::Clock::new),
+                 dma,
+                 enc: EncConstructionStage::ProbingOutputs(ProbingOutputsState {
+                     partial_outputs,
+@@ -978,7 +987,35 @@
+             }
+         }
+     }
+-    fn queue_frame_capture(&mut self, qhandle: &QueueHandle<Self>) {
++    fn queue_frame_capture(&mut self, qhandle: &QueueHandle<Self>) {
++        if self.acquisition.is_none() {
++            self.copy_frame_now(qhandle);
++        }
++    }
++
++    fn acquisition_wait(&self, now: Instant) -> Option<Duration> {
++        if self.errored
++            || !matches!(&self.enc, EncConstructionStage::Complete(c) if !c.output_went_away)
++            || !matches!(&self.in_flight_surface, InFlightSurface::Allocd(_))
++        {
++            return None;
++        }
++        self.acquisition.as_ref().map(|clock| clock.wait(now))
++    }
++
++    fn acquire_if_due(&mut self, qhandle: &QueueHandle<Self>) {
++        let now = Instant::now();
++        if self.acquisition_wait(now) != Some(Duration::ZERO) {
++            return;
++        }
++        if let Some(clock) = &mut self.acquisition {
++            if clock.admit(now) {
++                self.copy_frame_now(qhandle);
++            }
++        }
++    }
++
++    fn copy_frame_now(&mut self, qhandle: &QueueHandle<Self>) {
+         let CompleteState { enc, cap, .. } = self.enc.unwrap();
+ 
+         let InFlightSurface::Allocd(frame) = &self.in_flight_surface else {
+@@ -1019,7 +1056,10 @@
+             (),
+         );
+ 
+-        cap.queue_copy(
++        if let Some(clock) = &mut self.acquisition {
++            clock.requests += 1;
++        }
++        cap.queue_copy(
+             self.args.damage,
+             &wl_buffer,
+             (enc.selected_format.width, enc.selected_format.height),
+@@ -1366,7 +1406,10 @@
+             panic!("on_copy_complete called in a strange state")
+         };
+ 
+-        let secs = (i64::from(tv_sec_hi) << 32) + i64::from(tv_sec_lo);
++        if let Some(clock) = &mut self.acquisition {
++            clock.ready += 1;
++        }
++        let secs = (i64::from(tv_sec_hi) << 32) + i64::from(tv_sec_lo);
+         let pts_abs = secs * 1_000_000_000 + i64::from(tv_nsec);
+ 
+         if self.starting_timestamp.is_none() {
+@@ -1413,7 +1456,14 @@
+             panic!("on_copy_fail called in strange state");
+         }
+ 
+-        if *output_went_away {
++        if let Some(clock) = &mut self.acquisition {
++            clock.failed += 1;
++            error!("experimental acquisition: copy failed; stopping rather than retrying");
++            self.errored = true;
++            return;
++        }
++
++        if *output_went_away {
+             info!(
+                 "copy failed because output {} went away. Waiting for it to come back...",
+                 output.name
+@@ -2285,7 +2335,14 @@
+         exit(1);
+     }
+ 
+-    let conn = match Connection::connect_to_env() {
++    if let Some(hz) = args.acquisition_fps {
++        if !(1..=240).contains(&hz) || args.capture_backend != CaptureBackend::ExtImageCopyCapture {
++            error!("--acquisition-fps requires 1..=240 and --capture-backend ext-image-copy-capture");
++            exit(EXIT_FAILURE);
++        }
++    }
++
++    let conn = match Connection::connect_to_env() {
+         Ok(conn) => conn,
+         Err(e @ ConnectError::NoCompositor) => {
+             error!(
+@@ -2373,10 +2430,10 @@
+         queue.flush().unwrap();
+         let mut rg = Some(queue.prepare_read().unwrap());
+ 
+-        match poll.poll(
+-            &mut events,
+-            state.fps_counter().map(|f| f.time_until_next_report()),
+-        ) {
++        let acquisition_wait = state.acquisition_wait(Instant::now());
++        let timeout = state.fps_counter().map(|f| f.time_until_next_report())
++            .into_iter().chain(acquisition_wait).min();
++        match poll.poll(&mut events, timeout) {
+             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                 continue 'outer;
+             }
+@@ -2419,13 +2476,19 @@
+             f.report();
+         }
+ 
+-        if state.errored {
+-            break EXIT_FAILURE;
+-        }
+-    };
++        if state.errored {
++            break EXIT_FAILURE;
++        }
++        drop(rg);
++        state.acquire_if_due(&queue.handle());
++    };
+-    if let EncConstructionStage::Complete(c) = &mut state.enc {
+-        c.enc.flush();
+-    }
+-
+-    exit(exit_code);
++    if let Some(clock) = &state.acquisition {
++        eprintln!("acquisition_summary requests={} ready={} failed={} skipped_slots={}",
++            clock.requests, clock.ready, clock.failed, clock.skipped_slots());
++    }
++    if let EncConstructionStage::Complete(c) = &mut state.enc {
++        c.enc.flush();
++    }
++
++    exit(exit_code);
+ }
+diff --git a/src/cap_ext_image_copy.rs b/src/cap_ext_image_copy.rs
+--- a/src/cap_ext_image_copy.rs
++++ b/src/cap_ext_image_copy.rs
+@@ -65,8 +65,11 @@
+         _conn: &wayland_client::Connection,
+         qhandle: &QueueHandle<Self>,
+     ) {
+-        match event {
+-            ext_image_copy_capture_session_v1::Event::BufferSize { width, height } => {
++        if state.errored && state.args.acquisition_fps.is_some() {
++            return;
++        }
++        match event {
++            ext_image_copy_capture_session_v1::Event::BufferSize { width, height } => {
+                 state.enc.unwrap_cap().in_progress_constraints.buffer_size = Some((width, height));
+             }
+             ext_image_copy_capture_session_v1::Event::ShmFormat { .. } => {}
+@@ -118,7 +121,12 @@
+                 );
+             }
+             ext_image_copy_capture_session_v1::Event::Stopped => {
+-                state.on_copy_fail(qhandle); // untested if this actually works
++                if state.args.acquisition_fps.is_some() {
++                    state.errored = true;
++                    warn!("experimental acquisition: capture session stopped");
++                } else {
++                    state.on_copy_fail(qhandle); // untested if this actually works
++                }
+             }
+             _ => {}
+         }
+@@ -134,8 +142,11 @@
+         _conn: &wayland_client::Connection,
+         qhandle: &QueueHandle<Self>,
+     ) {
+-        use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_frame_v1::Event;
+-        match event {
++        use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_frame_v1::Event;
++        if state.errored && state.args.acquisition_fps.is_some() {
++            return;
++        }
++        match event {
+             Event::Transform { .. } => {} // TODO: implement dynamic transform
+             Event::Damage { .. } => {}
+             Event::PresentationTime {
