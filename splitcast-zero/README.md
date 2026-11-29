@@ -1,5 +1,7 @@
 # Splitcast Zero
 
+**Current direction:** [Capture-to-encode research contract revision 2](domains/capture/RESEARCH-CONTRACT.md) refines the initial work order below. Cross-domain copy/ownership optimization is permitted as a research candidate, with existing gates unchanged.
+
 An independent research area for eliminating unnecessary capture-host work while preserving the existing Splitcast product. Root engineering, security and physical acceptance policies apply. No workspace membership, service registration, host activation or release path is added.
 
 ## Domain boundaries

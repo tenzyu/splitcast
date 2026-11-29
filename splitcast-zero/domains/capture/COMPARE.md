@@ -1,0 +1,15 @@
+# Compare admission policies
+
+Read RESEARCH-CONTRACT.md first. The original package.nix, acquisition.rs and patch are unchanged. The B derivation replaces only the clock module after the original postPatch. B is a source candidate; compilation and physical results are not yet established. The variant has no global slot counter, so skipped_slots=0 means not applicable. The same ext-only backend restriction, Stop behavior, timestamp issue and output-only privacy limitation apply.
+
+From this directory in an isolated worktree:
+
+```sh
+nix shell github:NixOS/nixpkgs/e21fec321d73511849707a7585e4ea155ee4bf40#rustc -c sh -c 'set -eu; t=$(mktemp -d); trap "rm -rf \"$t\"" EXIT; rustc --edition=2024 --test tests-start-to-start.rs -o "$t/tests"; "$t/tests"'
+nix build --impure --file package-start-to-start.nix --out-link result-start-to-start
+./result-start-to-start/bin/wl-screenrec --help
+```
+
+Use the existing RUNBOOK.md command, replacing only the executable with "$PWD/result-start-to-start/bin/wl-screenrec". Do not use auto. Keep baseline result separate, do not modify the active system. Initial null-sink diagnostics do not establish decoded output or timestamp acceptance. Stop with Ctrl-C. No additional physical run is required until the operator is ready and existing trace evidence has been analyzed. Record exact output paths, experiment conditions and measured counters. Do not combine a pacing change with a timestamp fix in the A/B comparison.
+
+Rollback: retain baseline and remove the new result symlink if desired. No product/host changes.

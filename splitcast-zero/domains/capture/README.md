@@ -1,5 +1,7 @@
 # Capture — demand-driven acquisition
 
+**Current direction:** [Research contract revision 2](RESEARCH-CONTRACT.md) supersedes the fixed scheduler choice below; [A/B comparison](COMPARE.md). Keep the initial candidate as a baseline.
+
 Status: design and source-level candidate; physical acceptance open.
 
 Scope: first establish local laziness evidence, then selected-game capture. Output capture is diagnostic only and never a fallback. Do not change Jay, activate services, expand privileges or publish media.
