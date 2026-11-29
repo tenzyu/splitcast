@@ -8,6 +8,8 @@ The research report Resource-Efficient Real-Time Frame Acquisition under Present
 
 Earlier 8 ms sleep improved Draw to 480 ± 10 Hz, and a separate recording delivered 59.25 fps. These are diagnostic observations, not matched physical acceptance. The sleep and encoder-only dropping remain rejected as final demand-control mechanisms. The user subsequently built a5c4eb3 and observed requests=1116, ready=1115, failed=0, skipped_slots=172 in a traced run; steady-play rate and unique decoded cadence remain open. Four duplicate DTS warnings occurred. The submitted protocol excerpts show two separate groups of three identical presentation timestamps with differing arrival times (2.802 and 7.972 ms between arrivals in one group). Duplicate source timestamps therefore precede encoder rescaling. The actual origin in i915/Jay and whether the images differ remain unproven. Trace overhead and startup/idle periods confound rate measurements.
 
+Latest baseline interpretation: see [the corrected start-to-start diagnostic](EVIDENCE-20261129-START-TO-START.md#baseline-correction-later-on-2026-11-29). Historical 960 Hz Update is not a fixed acceptance threshold. The later Capture OFF observation is approximately 750 ± 100 Hz, similar to B ON; formal matched noninferiority remains open. Defer downstream ablation until decision-relevant residual interference is established.
+
 ## Experimental alternatives
 
 - A: existing absolute slot lattice, a5c4eb3, unmodified. A late admission may be followed shortly by the next slot.
@@ -26,8 +28,8 @@ Maintain output-copy baseline only as a local diagnostic. Require explicitly sel
 
 ## Order and acceptance
 
-1. Admission A/B and timestamp localization (can proceed independently).
-2. Resolve timestamp semantics, validate selected-game capture and residual interference.
+1. Preserve admission A/B as comparison candidates. Prioritize the confirmed upstream timestamp collision; inspect installed kernel and Jay identity, and separate raw source time from any estimated media time. Do not repeat broad load experiments.
+2. Resolve timestamp semantics, then refine acquisition cadence and validate selected-game capture. Test residual interference against contemporary matched OFF.
 3. Evaluate direct export/import and bounded lease against the copy baseline only if worthwhile; compare conversion/encoding at fixed admitted cadence.
 4. Evaluate flestr as a pinned existing private transport candidate, then end-to-end acceptance.
 
