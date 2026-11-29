@@ -1,6 +1,6 @@
 # Compare admission policies
 
-Read RESEARCH-CONTRACT.md first. The original package.nix, acquisition.rs and patch are unchanged. The B derivation replaces only the clock module after the original postPatch. B is a source candidate; compilation and physical results are not yet established. The variant has no global slot counter, so skipped_slots=0 means not applicable. The same ext-only backend restriction, Stop behavior, timestamp issue and output-only privacy limitation apply.
+Read RESEARCH-CONTRACT.md first. The original acquisition.rs and patch are unchanged. Both derivations now select one clock source before invoking the shared package-common.nix, so the upstream postPatch runs once and only the selected file is copied. B is a source candidate; compilation and physical results are not yet established. The first B build at ace8b71 failed in postPatch because cp inherited read-only store file permissions and the second cp attempted to overwrite it. A local non-root shell fixture reproduced the double-copy failure and verified that a single selected-source copy succeeds. Nix evaluation and build after the fix remain open. The variant has no global slot counter, so skipped_slots=0 means not applicable. The same ext-only backend restriction, Stop behavior, timestamp issue and output-only privacy limitation apply.
 
 From this directory in an isolated worktree:
 
