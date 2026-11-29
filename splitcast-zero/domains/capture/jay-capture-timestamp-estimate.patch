@@ -1,0 +1,32 @@
+diff --git a/src/ifs/ext_image_copy/ext_image_copy_capture_session_v1.rs b/src/ifs/ext_image_copy/ext_image_copy_capture_session_v1.rs
+--- a/src/ifs/ext_image_copy/ext_image_copy_capture_session_v1.rs
++++ b/src/ifs/ext_image_copy/ext_image_copy_capture_session_v1.rs
+@@ -317,5 +317,5 @@
+         _refresh: u32,
+         _seq: u64,
+-        _flags: PresentFlags,
++        flags: PresentFlags,
+     ) {
+         self.presentation_listener.detach();
+@@ -325,7 +325,21 @@
+         if self.status.get() != FrameStatus::Captured {
+             return;
+         }
++        // Async DRM completion can carry the preceding vblank timestamp.
++        // Estimate completion time for this capture event only.
++        let (tv_sec, tv_nsec) = if flags.contains(crate::tree::PF_VSYNC) {
++            (tv_sec, tv_nsec)
++        } else {
++            let now = Time::now_unchecked();
++            let estimated = (now.0.tv_sec as u64, now.0.tv_nsec as u32);
++            log::trace!(
++                "capture async presentation estimate: raw={tv_sec}.{tv_nsec:09} estimate={}.{:09}",
++                estimated.0,
++                estimated.1,
++            );
++            estimated
++        };
+         self.presented.set(Some((tv_sec, tv_nsec)));
+         frame.maybe_ready();
+     }
+ }
