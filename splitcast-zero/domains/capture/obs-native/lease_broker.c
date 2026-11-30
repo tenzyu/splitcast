@@ -209,7 +209,9 @@ int zc_broker_unregister(int slot) {
         a->registered = a->valid = a->live = a->deferred = false;
         if (a->pinned) {
             a->closing = true;
-            broker.disabled = true; /* revoke admission atomically, retain storage */
+            /* Stop stale offers, not authorization. The selected source can
+               recover; this slot stays closing until genuine completion. */
+            for (int i = 0; i < CAPACITY; i++) broker.allocations[i].live = false;
         } else clear(a);
     }
     pthread_mutex_unlock(&broker.lock); return pinned;
@@ -225,6 +227,11 @@ int zc_broker_alias(uint64_t device, uint64_t inode) {
         }
     }
     pthread_mutex_unlock(&broker.lock); return r;
+}
+void zc_broker_forget_live(void) {
+    pthread_mutex_lock(&broker.lock);
+    for (int i = 0; i < CAPACITY; i++) broker.allocations[i].live = false;
+    pthread_mutex_unlock(&broker.lock);
 }
 int zc_broker_disable(void) {
     pthread_mutex_lock(&broker.lock); broker.disabled = true; int n = pins(); pthread_mutex_unlock(&broker.lock); return n;

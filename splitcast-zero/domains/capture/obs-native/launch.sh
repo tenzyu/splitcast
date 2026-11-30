@@ -19,7 +19,7 @@ mode=${1:-}
 if [[ "$mode" == session && ! -t 0 ]]; then echo 'session requires a terminal' >&2; exit 2; fi
 mkdir -m 700 -- "$dir" || { echo "Existing trial runtime directory: $dir; stop previous trial or inspect stale directory" >&2; exit 2; }
 work=$(mktemp -d /tmp/splitcast-zero-obs.XXXXXX)
-cleanup(){ rm -f -- "$dir/ARM" "$dir/socket" "$dir/BLOCKED"; rmdir -- "$dir" || true; }
+cleanup(){ rm -f -- "$dir/ARM" "$dir/SOURCE" "$dir/socket" "$dir/BLOCKED"; rmdir -- "$dir" || true; }
 trap cleanup EXIT
 # Disarm on interrupt, do not kill the game or synthesize releases.
 trap 'rm -f -- "$dir/ARM"; interrupted=1; echo "Disarmed; close osu! normally." >&2' INT TERM
@@ -29,7 +29,7 @@ if [[ "$mode" == auto ]]; then
     # Choosing the capture launcher is the explicit authorization.
     export ZC_AUTO_ARM=1
     touch "$dir/ARM"
-    printf 'Capture authorized; waiting for confirmed fullscreen osu!\n'
+    printf 'Capture authorized until osu! exits; waiting for an eligible buffer\n'
 elif [[ "$mode" == session ]]; then
     unset ZC_AUTO_ARM
     printf 'Start fullscreen osu! replay, then return here and press Enter to arm.\n'

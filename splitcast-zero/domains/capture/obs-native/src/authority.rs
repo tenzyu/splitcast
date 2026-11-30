@@ -9,6 +9,7 @@ unsafe extern "C" {
     fn zc_broker_retire(slot: i32) -> i32;
     fn zc_broker_unregister(slot: i32) -> i32;
     fn zc_broker_alias(device: u64, inode: u64) -> i32;
+    fn zc_broker_forget_live();
     fn zc_broker_disable() -> i32;
     fn zc_broker_active() -> i32;
     fn zc_broker_summary();
@@ -29,7 +30,6 @@ struct Selection {
 struct Inner {
     _listener: OwnedFd,
     armed: PathBuf,
-    auto_arm: bool,
     seq: AtomicU64,
     state: Mutex<Selection>,
 }
@@ -44,14 +44,14 @@ impl Shared {
             eprintln!("BLOCKED: lease broker startup");
             exit(2);
         }
-        Self(Arc::new(Inner { _listener: listener, armed, auto_arm: std::env::var("ZC_AUTO_ARM").as_deref() == Ok("1"), seq: AtomicU64::new(1), state: Mutex::new(Selection::default()) }))
+        Self(Arc::new(Inner { _listener: listener, armed, seq: AtomicU64::new(1), state: Mutex::new(Selection::default()) }))
     }
-    pub fn auto_arm(&self) -> bool { self.0.auto_arm }
     pub fn next(&self) -> u64 { self.0.seq.fetch_add(1, Ordering::Relaxed) }
     fn stop_locked(&self, state: &mut Selection, protocol: bool) {
         state.stopped = true;
         let active = unsafe { zc_broker_disable() } != 0;
         let _ = std::fs::remove_file(&self.0.armed);
+        let _ = std::fs::remove_file(self.0.armed.with_file_name("SOURCE"));
         let _ = std::fs::write(self.0.armed.with_file_name("BLOCKED"), b"restart trial to rearm\n");
         if protocol && active {
             eprintln!("FATAL unsupported release protocol while lease active");
@@ -60,19 +60,42 @@ impl Shared {
     }
     pub fn disarm(&self) { self.stop_locked(&mut self.0.state.lock().unwrap(), false); }
     pub fn disarm_protocol(&self) { self.stop_locked(&mut self.0.state.lock().unwrap(), true); }
+    // Authorization is process-scoped. Selection is replaceable; a source
+    // epoch is revoked without revoking ARM or releasing a GPU read early.
+    fn suspend_locked(&self, state: &mut Selection) {
+        unsafe { zc_broker_forget_live() };
+        state.selected = None;
+        if let Err(e) = std::fs::remove_file(self.0.armed.with_file_name("SOURCE")) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                self.stop_locked(state, false);
+            }
+        }
+    }
+    fn suspend(&self) {
+        let mut s = self.0.state.lock().unwrap();
+        if !s.stopped { self.suspend_locked(&mut s); }
+    }
+    pub fn no_frame(&self, token: u64) {
+        let s = self.0.state.lock().unwrap();
+        if s.selected == Some(token) && !s.stopped {
+            // Same authorized source, unsupported layout: preserve an existing
+            // immutable pin, but never offer an earlier unpinned publication.
+            unsafe { zc_broker_forget_live() };
+        }
+    }
     pub fn track_toplevel(&self, token: u64, eligible: bool) {
         let mut s = self.0.state.lock().unwrap();
         if eligible { s.eligible.insert(token); } else { s.eligible.remove(&token); }
         if s.eligible.len() > 1 && s.selected.is_some() {
-            self.stop_locked(&mut s, false);
-            eprintln!("CAPTURE_STOP ambiguous game toplevel");
+            self.suspend_locked(&mut s);
+            eprintln!("CAPTURE_SUSPEND ambiguous game toplevel");
         }
     }
     pub fn source_lost(&self, token: u64) {
         let mut s = self.0.state.lock().unwrap();
         if s.selected == Some(token) && !s.stopped {
-            self.stop_locked(&mut s, false);
-            eprintln!("CAPTURE_STOP source_lost");
+            self.suspend_locked(&mut s);
+            eprintln!("CAPTURE_SUSPEND source_lost");
         }
     }
     // All selection/alias changes and publication serialize here. The broker never
@@ -84,6 +107,12 @@ impl Shared {
             Some(selected) if selected != token => return None,
             None => {
                 if !self.0.armed.is_file() { return None; }
+                if std::fs::OpenOptions::new().write(true).create_new(true)
+                    .open(self.0.armed.with_file_name("SOURCE")).is_err() {
+                    self.stop_locked(&mut s, false);
+                    eprintln!("CAPTURE_STOP cannot create source epoch");
+                    return None;
+                }
                 s.selected = Some(token);
                 eprintln!("SELECTED_SOURCE token={token} app={APP:?}");
             }
@@ -140,8 +169,8 @@ impl Drop for Allocation {
         if self.slot >= 0 && unsafe { zc_broker_unregister(self.slot) } != 0 {
             // No release is legal for a destroyed protocol object. The broker
             // keeps the original storage pinned until the real completion.
-            self.shared.disarm();
-            eprintln!("CAPTURE_STOP producer destroyed pinned buffer; draining");
+            self.shared.suspend();
+            eprintln!("CAPTURE_SUSPEND producer destroyed pinned buffer; draining");
         }
     }
 }

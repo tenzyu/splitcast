@@ -13,6 +13,8 @@ int zc_broker_release_ready(int slot);
 int zc_broker_pinned(int slot);
 int zc_broker_unregister(int slot);
 int zc_broker_alias(uint64_t device, uint64_t inode);
+/* Invalidate offers only. Existing pins/deferred releases are unchanged. */
+void zc_broker_forget_live(void);
 int zc_broker_disable(void);
 int zc_broker_active(void);
 void zc_broker_summary(void);

@@ -63,6 +63,10 @@ static void run(const char *dir) {
     assert(demand(session, 10, &f) < 0); /* retain old pin, no newer frame */
     assert(zc_pin_alive(old) && zc_broker_pinned(a));
     assert(!zc_broker_publish(b, 11, zc_now_ns()));
+    zc_broker_forget_live();
+    assert(demand(session, 10, &f) < 0);
+    assert(zc_pin_alive(old) && zc_broker_pinned(a));
+    assert(!zc_broker_publish(b, 11, zc_now_ns()));
     int next = demand(session, 10, &f); assert(next >= 0 && f.generation == 11);
     assert(zc_broker_retire(b) == 1);
     assert(!zc_broker_publish(c, 12, zc_now_ns()));
@@ -86,10 +90,18 @@ static void run(const char *dir) {
     assert(!zc_broker_release_ready(a)); no_notification(0);
     struct stat identity; assert(!stat(files[0], &identity));
     assert(zc_broker_alias(identity.st_dev, identity.st_ino) < 0);
+    assert(!zc_broker_publish(b, 14, zc_now_ns()));
+    int resumed = demand(session, 13, &f); assert(resumed >= 0 && f.generation == 14);
+    assert(zc_broker_active() == 2);
     cancel(s);
+    assert(zc_broker_retire(b) == 1);
+    cancel(resumed); notification(1);
     for (int i = 0; i < 1000 && zc_broker_active(); i++) usleep(1000);
     assert(!zc_broker_active()); no_notification(0);
     assert(!zc_broker_release_ready(a)); /* never release a destroyed object */
+    assert(zc_broker_disable() == 0);
+    assert(!zc_broker_publish(c, 15, zc_now_ns()));
+    assert(demand(0, 0, &f) < 0);
     for (int i = 0; i < 3; i++) { assert(!zc_broker_unregister(slots[i])); close(wake[i]); }
     zc_broker_summary();
     puts("PASS: deferred release, distinct wake targets, exactly-once forwarding, two-pin cap, strict freshness, disarm");
