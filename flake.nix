@@ -74,6 +74,7 @@
         touch "$out"
       '';
     };
+    overlays.splitcast-zero = import ./splitcast-zero/nix/overlay.nix;
     nixosModules.default = ./nix/modules/nixos.nix;
     homeManagerModules.default = {
       key = "${self.outPath}/nix/modules/home-manager.nix";

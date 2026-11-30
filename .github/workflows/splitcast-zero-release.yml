@@ -1,16 +1,16 @@
 name: Splitcast Zero release
 on:
   push:
-    branches: [release/splitcast-zero-v0.1.0]
+    branches: [release/splitcast-zero-v0.1.1]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: splitcast-zero-v0.1.0
+  group: splitcast-zero-v0.1.1
   cancel-in-progress: true
 jobs:
   verify:
-    if: github.ref == 'refs/heads/release/splitcast-zero-v0.1.0'
+    if: github.ref == 'refs/heads/release/splitcast-zero-v0.1.1'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -29,12 +29,16 @@ jobs:
           nix develop --impure --expr 'let p = (builtins.getFlake "github:NixOS/nixpkgs/f68407657ad294471eb4b2e65d193df26edf729f").legacyPackages.x86_64-linux; in p.mkShell { packages = [ p.gcc p.python3 p.ffmpeg p.cargo p.rustc ]; }' -c bash -euc 'bash tests/run.sh; python3 -m unittest discover -s tests -p "test_*.py"; cargo metadata --locked --format-version 1 > /dev/null'
       - name: Build proxy and exact-package OBS plugin
         run: |
-          nix build --impure --no-link --print-out-paths --expr 'let p = (builtins.getFlake "github:NixOS/nixpkgs/f68407657ad294471eb4b2e65d193df26edf729f").legacyPackages.x86_64-linux; s = ./splitcast-zero/domains/capture/obs-native; in [ (p.callPackage (s + "/proxy.nix") {}) (p.callPackage (s + "/plugin.nix") {}) ]'
+          nix build --impure --no-link --print-out-paths --expr 'let p = import (builtins.getFlake "github:NixOS/nixpkgs/f68407657ad294471eb4b2e65d193df26edf729f").outPath { system = "x86_64-linux"; overlays = [ (import ./splitcast-zero/nix/overlay.nix) ]; }; in [ p.splitcast-zero-obs-proxy p.obs-studio-plugins.splitcast-zero p.osu-lazer-capture ]'
+          launcher=$(nix build --impure --no-link --print-out-paths --expr 'let p = import (builtins.getFlake "github:NixOS/nixpkgs/f68407657ad294471eb4b2e65d193df26edf729f").outPath { system = "x86_64-linux"; overlays = [ (import ./splitcast-zero/nix/overlay.nix) ]; }; in p.osu-lazer-capture')
+          test -x "$launcher/bin/osu-lazer-capture"
+          grep -Fx 'Exec=osu-lazer-capture' "$launcher/share/applications/osu-lazer-capture.desktop"
+          grep -Fx 'Terminal=false' "$launcher/share/applications/osu-lazer-capture.desktop"
       - name: Record consumer source identity
         run: nix flake prefetch --json "github:$GITHUB_REPOSITORY/$GITHUB_SHA"
   publish:
     needs: verify
-    if: github.ref == 'refs/heads/release/splitcast-zero-v0.1.0'
+    if: github.ref == 'refs/heads/release/splitcast-zero-v0.1.1'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -48,9 +52,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          tag=splitcast-zero-v0.1.0
+          tag=splitcast-zero-v0.1.1
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "Release already exists; refusing to change it"
             exit 1
           fi
-          gh release create "$tag" --target "$GITHUB_SHA" --title "Splitcast Zero 0.1.0 (R10)" --notes-file splitcast-zero/RELEASE.md --latest=false
+          gh release create "$tag" --target "$GITHUB_SHA" --title "Splitcast Zero 0.1.1 (launcher and lifecycle)" --notes-file splitcast-zero/RELEASE.md --latest=false
