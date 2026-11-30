@@ -9,7 +9,7 @@ use flestr_media::{
     NativeSurfaceKind, NativeTransfer, PixelFormat, VideoBackend, VideoConfig, VideoFrame,
 };
 use flestr_platform::{IntelVaDisplay, VaNv12Surface};
-use splitcast_zero_encoding::{Epoch, Frame, vaapi::{CODED, VISIBLE, Nv12, Vpp}};
+use splitcast_zero_encoding::{Epoch, Frame, vaapi::{CODED, VISIBLE, Evidence, Nv12, Vpp}};
 use std::{any::Any, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 struct Target(Arc<IntelVaDisplay>);
@@ -64,6 +64,12 @@ pub enum Update {
     NoOffer,
     PoolBusy,
     InputFull,
+}
+
+enum Capture {
+    Ready { evidence: Evidence, capture_id: u64, frame: VideoFrame },
+    NoOffer,
+    PoolBusy,
 }
 
 /// One authorized R10 SOURCE epoch and a bounded NV12 pool. No RGB lease is
@@ -122,13 +128,26 @@ impl Source {
     fn update_inner(&mut self, input: &mut LiveCaptureInput, tick: u64, deadline_ns: u64)
         -> Result<Update>
     {
+        let (evidence, capture_id, frame) = match self.capture_one(tick, deadline_ns)? {
+            Capture::Ready { evidence, capture_id, frame } => (evidence, capture_id, frame),
+            Capture::NoOffer => return Ok(Update::NoOffer),
+            Capture::PoolBusy => return Ok(Update::PoolBusy),
+        };
+        match input.try_update(frame) {
+            Ok(()) => Ok(Update::Published { frame: evidence.frame, capture_id, vpp_ns: evidence.elapsed_ns }),
+            Err(InputError::Full(_)) => Ok(Update::InputFull),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn capture_one(&mut self, tick: u64, deadline_ns: u64) -> Result<Capture> {
         ensure!(self.epoch.is_current(), "R10 source epoch revoked");
         // Only the source owns a strong reference when a slot is free.
         // No external Weak reference exists and no caller can acquire one.
         let Some(slot) = self.slots.iter().find(|slot| Arc::strong_count(slot) == 1).cloned()
-            else { return Ok(Update::PoolBusy) };
+            else { return Ok(Capture::PoolBusy) };
         let Some(offer) = self.epoch.acquire(self.previous.as_ref(), deadline_ns)?
-            else { return Ok(Update::NoOffer) };
+            else { return Ok(Capture::NoOffer) };
         let evidence = match unsafe { self.vpp.convert(offer, slot.surface()) } {
             Ok(evidence) => evidence,
             Err(error) => {
@@ -159,11 +178,7 @@ impl Source {
             declared_tick: tick,
         }, Box::new(native))?;
         ensure!(self.epoch.is_current(), "R10 epoch revoked before publication");
-        match input.try_update(frame) {
-            Ok(()) => Ok(Update::Published { frame: evidence.frame, capture_id, vpp_ns: evidence.elapsed_ns }),
-            Err(InputError::Full(_)) => Ok(Update::InputFull),
-            Err(error) => Err(error.into()),
-        }
+        Ok(Capture::Ready { evidence, capture_id, frame })
     }
 }
 
@@ -178,4 +193,106 @@ mod tests {
         assert!(CODED.0 >= VISIBLE.0 && CODED.1 >= VISIBLE.1);
         assert_eq!(VaNv12Surface::KIND.0, "flestr.vaapi.surface.nv12/v1");
     }
+    /// An explicit operator-run, isolated hardware diagnostic. No network,
+    /// decoded pixels, frame files, OBS, or scheduler. Opens QSV before R10
+    /// reads and verifies the actual direct offer, one real AU, and lease drain.
+    #[test]
+    #[ignore = "requires isolated authorized R10 game and Intel QSV runtime"]
+    fn isolated_qsv_probe() -> Result<()> {
+        use flestr::{FrameRate, media::VideoLayout};
+        use flestr_media::{
+            AsyncVideoEncoder, CompletionToken, EncodeInput, EncodeKey,
+            EncodeResult, EncodeTransfer, EncoderSubmission, GopPolicy,
+            H264Parser, RefreshIntent, VideoCodec, VideoDirection,
+            VideoParser, VideoPreparation, VideoTransferStats,
+        };
+        use std::{path::PathBuf, sync::mpsc, thread, time::Duration};
+
+        ensure!(std::env::var("ZC_ISOLATED_PROBE").as_deref() == Ok("1"),
+            "close OBS; launch a disposable osu-lazer-capture game; set ZC_ISOLATED_PROBE=1 explicitly");
+
+        let config = VideoConfig {
+            codec: VideoCodec::H264,
+            backend: BackendChoice::Require(VideoBackend::QSV),
+            bitrate_limit_bps: 12_000_000,
+            gop: GopPolicy::default(),
+        };
+        let registry = flestr::video_provider_registry();
+        let mut adapters = Vec::new();
+        for probe in registry.probe_video_backends() {
+            if probe.backend == VideoBackend::QSV && probe.codec == config.codec
+                && probe.direction == VideoDirection::Encode {
+                println!("QSV_DISCOVERY {probe:?}");
+                if let Some(id) = probe.adapter {
+                    if !adapters.contains(&id) { adapters.push(id); }
+                }
+            }
+        }
+        ensure!(adapters.len() == 1, "expected exactly one Intel QSV adapter; no R10 read attempted");
+        let display = IntelVaDisplay::for_adapter(adapters[0])?;
+        let layout = VideoLayout::new(VISIBLE.0, VISIBLE.1, FrameRate::new(60, 1)?)?;
+        let mut encoder = registry.open_encoder_for_target(config, layout, Arc::new(Target(display.clone())))?;
+        let offer = encoder.offer();
+        ensure!(offer.adapter == Some(display.adapter())
+            && offer.input == EncodeInput::Native(VaNv12Surface::KIND, PixelFormat::NV12)
+            && offer.transfer == EncodeTransfer::Direct,
+            "QSV did not negotiate direct same-display NV12");
+        println!("QSV_OPENED {offer:?}");
+
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR")?;
+        let epoch = Epoch::open(PathBuf::from(runtime).join("splitcast-zero-obs"))?;
+        let mut source = Source::new(display, epoch)?;
+        let mut captured = None;
+        // Bounded diagnostic retry ONLY for no grant. No retry after R or
+        // GPU fault; no such loop exists in the adapter.
+        for _ in 0..8 {
+            match source.capture_one(0, splitcast_zero_encoding::now_ns() + 6_000_000)? {
+                Capture::Ready { evidence, capture_id, frame } => {
+                    captured = Some((evidence, capture_id, frame));
+                    break;
+                }
+                Capture::NoOffer => thread::sleep(Duration::from_millis(20)),
+                Capture::PoolBusy => anyhow::bail!("unexpected busy pool on first frame"),
+            }
+        }
+        let (evidence, capture_id, frame) = captured.context("NO_GRANT: no GPU read; inconclusive")?;
+        ensure!(source.epoch.is_current(), "source lost before encode");
+        println!("R10_VPP_OK session={} generation={} capture_id={} vpp_ns={} writer_fence=0->1",
+            evidence.frame.session, evidence.frame.generation, capture_id, evidence.elapsed_ns);
+        let (tx, rx) = mpsc::sync_channel(1);
+        encoder.submit(EncoderSubmission {
+            key: EncodeKey { stream_generation: 0, tick: 0 },
+            pts_us: 0,
+            refresh_intent: RefreshIntent::Gop,
+            target_video_bps: config.bitrate_limit_bps,
+            max_au_bytes_hint: None,
+            frame,
+        }, CompletionToken::new(move |result, evidence, _| {
+            let _ = tx.send((result, evidence));
+        }));
+        let (result, native) = rx.recv_timeout(Duration::from_secs(5))?;
+        let native = native.context("missing native QSV completion evidence")?;
+        let au = match result {
+            EncodeResult::Au(au) => au,
+            EncodeResult::Failed(error) => return Err(error),
+            _ => anyhow::bail!("QSV produced no access unit"),
+        };
+        ensure!(source.epoch.is_current(), "source lost during encode");
+        let bytes = au.bytes.len();
+        let mut parser = H264Parser::for_dimensions(VISIBLE.0, VISIBLE.1);
+        let VideoPreparation::Picture(picture) = parser.prepare_access_unit(0, au.bytes)
+            else { anyhow::bail!("H264 parser rejected access unit") };
+        ensure!(picture.as_join().is_some(), "missing initial random-access picture");
+        ensure!(native.original_inline_parameter_sets == Some(true), "missing original headers");
+        encoder.begin_drain()?;
+        ensure!(encoder.poll_drain()?, "encoder drain incomplete");
+        let transfers = encoder.transfer_stats();
+        ensure!(transfers == VideoTransferStats::default(), "unexpected encoder transfer counters: {transfers:?}");
+        drop(encoder);
+        ensure!(source.slots.iter().all(|slot| Arc::strong_count(slot) == 1),
+            "native NV12 reader retained after encoder drain");
+        println!("QSV_PROBE_OK bytes={} native={native:?} transfers={transfers:?} pool_released=2/2", bytes);
+        Ok(())
+    }
+
 }

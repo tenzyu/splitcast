@@ -53,3 +53,21 @@ reestablishment/receiver epoch isolation still need implementation.
 - Only then decide whether an existing demand notification is enough or
   whether a small upstream async demand hook is warranted.
 - No streaming activation, host config, or stable release changes.
+
+## Operator hardware diagnostic
+
+Run only on the Intel capture host, with OBS closed and a disposable
+explicitly authorized osu-lazer-capture process. Build first, before the game.
+The test opens the existing QSV provider and selects a direct same-display
+NV12 offer before any R10 request. It then converts one original RGB BO,
+verifies the genuine VPP fence, produces a native H.264 random-access AU,
+checks the upstream transfer counters, and drains the encoder to verify that
+both NV12 allocations are free. No media is written, sent, or decoded. This
+does not establish decoded color, sustained cadence, or gameplay acceptance.
+
+    ZC_ISOLATED_PROBE=1 cargo test --locked --offline --manifest-path upstream/Cargo.toml -p splitcast-zero-flestr isolated_qsv_probe -- --ignored --nocapture
+
+No grant is inconclusive. A post-R error may stop the game/capture; do not
+retry uncertain work. The test remains ignored by normal CI. QSV runtime
+availability on the Comet Lake host is not assumed; the standalone VPP probe
+remains the independent alternative when QSV cannot open before acquisition.
