@@ -314,20 +314,12 @@ mod tests {
     #[ignore = "requires isolated authorized R10 game and Intel VAAPI hardware"]
     fn isolated_vaapi_persistent_probe() -> Result<()> {
         use flestr::{FrameRate, media::VideoLayout};
-        use flestr_media::{AdapterId, AsyncVideoEncoder, CompletionToken, EncodeKey,
+        use flestr_media::{AsyncVideoEncoder, CompletionToken, EncodeKey,
             EncodeResult, EncoderSubmission, GopPolicy, H264Parser, RefreshIntent,
             VideoCodec, VideoPreparation};
         use std::{path::PathBuf,sync::mpsc,thread,time::{Duration,Instant}};
         ensure!(std::env::var("ZC_ISOLATED_PROBE").as_deref()==Ok("1"),"isolated test only");
-        let node=std::env::var("ZC_DRM_RENDER_NODE").unwrap_or_else(|_|"renderD128".into());
-        ensure!(node.starts_with("renderD") && node[7..].chars().all(|c|c.is_ascii_digit()),"invalid DRM node");
-        let pci=std::fs::canonicalize(format!("/sys/class/drm/{node}/device"))?;
-        let bdf=pci.file_name().and_then(|s|s.to_str()).context("PCI BDF")?;
-        let parts=bdf.split([':', '.']).map(|s|u32::from_str_radix(s,16)).collect::<std::result::Result<Vec<_>,_>>()?;
-        ensure!(parts.len()==4,"invalid BDF");
-        let mut value=[0;16];
-        for (part,chunk) in parts.into_iter().zip(value.chunks_exact_mut(4)) {chunk.copy_from_slice(&part.to_le_bytes());}
-        let display=IntelVaDisplay::for_adapter(AdapterId{namespace:"pci-bdf",value})?;
+        let display=diagnostic_display()?;
         let registry=av_provider::registry(display.clone())?;
         let config=VideoConfig{codec:VideoCodec::H264,backend:BackendChoice::Require(av_provider::BACKEND),
             bitrate_limit_bps:12_000_000,gop:GopPolicy::default()};
@@ -386,3 +378,20 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+fn diagnostic_display() -> Result<Arc<IntelVaDisplay>> {
+    use flestr_media::AdapterId;
+        let node=std::env::var("ZC_DRM_RENDER_NODE").unwrap_or_else(|_|"renderD128".into());
+        ensure!(node.starts_with("renderD") && node[7..].chars().all(|c|c.is_ascii_digit()),"invalid DRM node");
+        let pci=std::fs::canonicalize(format!("/sys/class/drm/{node}/device"))?;
+        let bdf=pci.file_name().and_then(|s|s.to_str()).context("PCI BDF")?;
+        let parts=bdf.split([':', '.']).map(|s|u32::from_str_radix(s,16)).collect::<std::result::Result<Vec<_>,_>>()?;
+        ensure!(parts.len()==4,"invalid BDF");
+        let mut value=[0;16];
+        for (part,chunk) in parts.into_iter().zip(value.chunks_exact_mut(4)) {chunk.copy_from_slice(&part.to_le_bytes());}
+        IntelVaDisplay::for_adapter(AdapterId{namespace:"pci-bdf",value})
+}
+
+#[cfg(test)]
+mod managed_probe;

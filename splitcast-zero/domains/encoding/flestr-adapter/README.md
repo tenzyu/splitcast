@@ -135,3 +135,32 @@ After pulling, rebuild staged adapter source without discarding the verified
 upstream source: cp src/lib.rs src/av_provider.rs upstream/splitcast-zero-adapter/src/
 and cp Cargo.toml.in upstream/splitcast-zero-adapter/Cargo.toml; run build-pinned.sh.
 The existing staging path and lock remain otherwise unchanged.
+
+## Physical persistent provider evidence (2026-12-01 JST)
+
+Actual neko5: direct native offer negotiated; 12/12 AUs, 11 fresh, 1
+intentional repeat, two requested IDRs, 191180 coded bytes and 2/2 pool
+allocations released. VPP median/max 0.849128/3.082859 ms (n=11), non-IDR
+encode 2.981038/3.475651 ms (n=10), IDR encode 9.0538065/10.691721 ms (n=2).
+Paired service sum median/max 3.9324905/13.774580 ms (n=12; repeat has no
+VPP). Excludes demand wait, IPC overhead, transport and gameplay stress.
+No decoded pixel/black-frame claim, no sustained fps claim. Raw logs and
+source generation identifiers not committed.
+
+## Managed loopback discriminator
+
+After the usual build-pinned.sh, run the ignored test
+managed_probe::isolated_vaapi_managed_probe in the isolated menu session.
+It binds only ephemeral 127.0.0.1 UDP sockets, uses ephemeral peer keys,
+upstream managed sender/receiver, fixed 12 Mbps encoder cap, manual 100 Mbps
+pacer and 250 ms deadline, synthetic paced PCM silence, count-only compressed
+receiver. No game audio, files, OBS or external network. Existing
+VideoTickBudget watch triggers at most one opportunity per observed eligible
+tick; this is advisory and deliberately NOT a demand reservation. Audit
+counts unique sampled updates, published updates, gaps and actual admitted
+AUs. The three-second test is a discriminator, not a product scheduler.
+Require minimum coverage, monotonic receive timestamps, no failed encode or
+audit drops, complete tick accounting, wire End and pool release; no claim
+of continuous 60fps, adaptive RC or zero-black. If the rate plan does not
+support the fixed encoder, report the observed coverage failure instead of
+silently overriding the upstream admission. No new independent timer.
