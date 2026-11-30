@@ -27,7 +27,7 @@ jobs:
         run: cargo build --locked --offline --features ffmpeg-probe --bin vpp-probe --manifest-path splitcast-zero/domains/encoding/Cargo.toml
   pinned-flestr:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -41,4 +41,7 @@ jobs:
       - name: Build and verify pinned dependency graph
         working-directory: splitcast-zero/domains/encoding/flestr-adapter
         run: |
-          bash build-pinned.sh
+          bash build-pinned.sh --release
+      - name: Build pinned upstream peer tools
+        working-directory: splitcast-zero/domains/encoding/flestr-adapter
+        run: bash build-peer-tools.sh

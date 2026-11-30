@@ -1,7 +1,7 @@
 # Pinned flestr integration (experimental)
 
 This is a compile target and a same-display integration library, not a streaming CLI.
-No external source is redistributed here. Pin: c9eb0bfb68148d38ad9128bde56774533eb7f67e.
+No external source is redistributed here. Pin: 9f61540f41ce53fc9e4ffbd00c5ff1b069e2f9fc (canonical values in upstream-pin.sh).
 Stage a verified user archive or fetch that exact public revision. No credentials
 are sent. The staged source and generated lock are ignored; the adapter is copied into
 the disposable upstream workspace and the original upstream lock seeds Cargo resolution and verify-lock.py rejects dependency drift.
@@ -9,7 +9,7 @@ A checked-in adapter lock is deferred until actual pinned-source build evidence.
 
 From this directory, when Rust and the libva/libdrm headers are available:
 
-    bash prepare-upstream.sh /absolute/path/to/flestr-pinned.tar.gz
+    bash prepare-upstream.sh /absolute/path/to/flestr-9f61540.tar.gz
     bash build-pinned.sh
 
 On NixOS, use a shell containing cargo, rustc, gcc, binutils, pkg-config,
@@ -248,3 +248,30 @@ the upstream handshake is bounded. The sender emits VAAPI_TAILNET_SENDER_OK
 only for sender coverage, End ACK and local ownership; actual receiver
 playout/decoded quality is separately unobservable until receiver evidence.
 This is not a production service or physical Triple-Zero acceptance.
+
+## Upstream pin migration — 9f61540
+
+The old validated integration baseline remains at 2ea2658 (optimized loopback)
+and the last old-pin branch head at 5ad8ac8. Do not treat its physical evidence
+as new-pin acceptance. The user-supplied archive has Git tar comment equal to
+9f61540f41ce53fc9e4ffbd00c5ff1b069e2f9fc and SHA-256
+d3ed6a12980befce82e2c38aec3b1ff25fb59a3f6aa90b694b44adf9b03e409c.
+The new upstream source refactors managed sender/receiver around transport
+bindings, adds WebRTC/wasm and CaptureSession/CaptureTarget/VideoCaptureSink/
+ClockedAudioSink abstractions, replaces mailbox signaling with encrypted
+pub-sub, and retains UDP direct peer and the existing live-slot admission.
+The entire flestr-media tree and Intel platform subtree are unchanged between
+the supplied snapshots. No VAAPI provider, transport selection, scheduler,
+pool or recovery change is needed for this pin migration. Do not deploy
+external signaling or WebRTC for the Tailnet diagnostic.
+
+A staged old workspace must not silently satisfy the new build. Both build
+scripts check the pin marker and original lock SHA before Cargo. Preparation
+verifies the pristine snapshot and publishes the staged directory only after
+all staging steps succeed. Preserve the previous directory (including its
+build artifacts) by moving it to upstream-c9eb0fb, then prepare the new pin
+using the uploaded archive or exact git fetch. No old source is deleted.
+The generated directory and its retained backup are ignored by git.
+Run the optimized local rate and fixed managed loopback diagnostics again
+before attempting the private two-host probe. New pin compile and physical
+evidence are separate gates; do not mix sender/receiver revisions.

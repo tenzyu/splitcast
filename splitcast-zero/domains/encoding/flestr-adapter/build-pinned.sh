@@ -2,7 +2,8 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
 # Refresh only adapter-owned generated files; retain verified upstream and lock.
-test -f upstream/Cargo.lock.pinned
+source ./upstream-pin.sh
+check_staged_pin
 test -d upstream/splitcast-zero-adapter/src
 cp Cargo.toml.in upstream/splitcast-zero-adapter/Cargo.toml
 cp -r src/. upstream/splitcast-zero-adapter/src/
