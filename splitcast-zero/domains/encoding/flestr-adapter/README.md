@@ -71,3 +71,35 @@ No grant is inconclusive. A post-R error may stop the game/capture; do not
 retry uncertain work. The test remains ignored by normal CI. QSV runtime
 availability on the Comet Lake host is not assumed; the standalone VPP probe
 remains the independent alternative when QSV cannot open before acquisition.
+
+### NixOS operator procedure (no system activation)
+
+From the Splitcast checkout root, use its pinned flake devShell to compile
+both diagnostics before launching the game:
+
+    nix develop .#zero-encoding -c bash -euc '
+      cargo build --locked --offline --features vaapi --bin vpp-probe --manifest-path splitcast-zero/domains/encoding/Cargo.toml
+      cd splitcast-zero/domains/encoding/flestr-adapter
+      if [ ! -d upstream ]; then bash prepare-upstream.sh; fi
+      bash build-pinned.sh
+    '
+
+Close OBS and ordinary osu! first, launch osu-lazer-capture in an isolated
+menu session (not a real play), and leave its authorized SOURCE available.
+From the same checkout root:
+
+    nix develop .#zero-encoding -c env LIBVA_DRIVER_NAME=iHD LIBVA_DRIVERS_PATH=/run/opengl-driver/lib/dri ZC_ISOLATED_PROBE=1 cargo test --locked --offline --manifest-path splitcast-zero/domains/encoding/flestr-adapter/upstream/Cargo.toml -p splitcast-zero-flestr isolated_qsv_probe -- --ignored --nocapture
+
+If QSV fails before QSV_OPENED (no R10 read attempted), the independent
+standalone VPP diagnostic can be used in the same isolated session:
+
+    nix develop .#zero-encoding -c env LIBVA_DRIVER_NAME=iHD LIBVA_DRIVERS_PATH=/run/opengl-driver/lib/dri splitcast-zero/domains/encoding/target/debug/vpp-probe --isolated-game /dev/dri/renderD128
+
+If QSV_OPENED is present but R10_VPP_OK is absent, stop and report the
+complete error; do not blindly run another probe. Preserve the existing
+installed graphics driver, no sudo, no nixos-rebuild, no stream or recording.
+A post-R uncertainty can end the isolated capture/game. Exit the game after
+the diagnostic. The shell includes libvpl but does not permit the insecure
+EOL Intel Media SDK; existing compatible host runtimes may still be detected.
+The Comet Lake runtime choice requires actual host evidence. Shell evaluation
+and execution on this particular NixOS closure are separate from Ubuntu CI.

@@ -32,6 +32,14 @@
       default = pkgs.mkShell {
         packages = with pkgs; [cargo rustc rustfmt clippy gcc pkg-config pulseaudio pipewire wireplumber python3 ffmpeg-full openssh coreutils cargo-audit cargo-deny];
       };
+      # Disposable Zero hardware probe environment; no host/service activation.
+      # Do not opt into the EOL intel-media-sdk package. Check the installed
+      # runtime first; VPP is independent of QSV discovery.
+      zero-encoding = pkgs.mkShell {
+        nativeBuildInputs = with pkgs; [cargo rustc gcc binutils pkg-config git python3];
+        buildInputs = with pkgs; [libva libdrm libvpl];
+        LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (with pkgs; [libva libdrm libvpl]) + ":/run/opengl-driver/lib";
+      };
       media-test = pkgs.mkShell {
         inputsFrom = [self.devShells.${system}.default];
         packages = with pkgs; [
