@@ -106,7 +106,6 @@ int zc_offer(int s, int dmabuf, const struct zc_frame *frame) {
     if (fstat(dmabuf, &st) || (uint64_t)st.st_dev != frame->device ||
         (uint64_t)st.st_ino != frame->inode) return -1;
     if (send_packet(s, frame, sizeof(*frame), dmabuf)) return -1;
-    (void)shutdown(s, SHUT_WR);
     return 0;
 }
 static bool wait_until(int fd, uint64_t deadline_ns) {
@@ -138,22 +137,27 @@ int zc_receive(int s, struct zc_frame *f, int *fd, uint64_t deadline_ns) {
 int zc_no_read(int s){return send_packet(s,"C",1,-1);}
 int zc_begin_read(int s){return send_packet(s,"R",1,-1);}
 int zc_done(int s,int fence){return fence>=0?send_packet(s,"F",1,fence):-1;}
-static int receive_control(int s,char *c,int *fd){
+int zc_pin_alive(int s) {
+    char c; ssize_t r;
+    do { r=recv(s,&c,1,MSG_PEEK|MSG_DONTWAIT); } while(r<0 && errno==EINTR);
+    return r<0 && (errno==EAGAIN || errno==EWOULDBLOCK);
+}
+static int receive_control(int s,char *c,int *fd,int timeout){
     struct pollfd p={.fd=s,.events=POLLIN};
-    int r=poll(&p,1,ZC_WATCHDOG_MS);
+    int r; do { r=poll(&p,1,timeout); } while (r<0 && errno==EINTR);
     if(r<=0)return -1;
     return receive_packet(s,c,1,fd);
 }
 int zc_finish(int lease){
     char c=0;int fd=-1,result=-1;
-    int r=receive_control(lease,&c,&fd);
+    int r=receive_control(lease,&c,&fd,ZC_WATCHDOG_MS);
     /* A cooperative receiver MUST consume the sole outbound packet and enqueue R
        before touching the GPU. No server packet remains unread after R. Linux
        AF_UNIX seqpacket delivers queued messages in order before EOF. An early
        EOF/reset before R is therefore a no-read cancellation, not a release timeout. */
     if(r==-2 || (r==0 && c=='C' && fd<0))result=0;
     else if(r==0 && c=='R' && fd<0){
-        if(receive_control(lease,&c,&fd)==0 && c=='F' && fd>=0 && wait_read(fd,POLLIN,ZC_WATCHDOG_MS)==1){
+        if(receive_control(lease,&c,&fd,-1)==0 && c=='F' && fd>=0 && wait_read(fd,POLLIN,ZC_WATCHDOG_MS)==1){
             struct sync_file_info info={0};
             if(ioctl(fd,SYNC_IOC_FILE_INFO,&info)==0 && info.status==1)result=1;
         }

@@ -1,8 +1,10 @@
 //! Splitcast Zero native capture PoC entrypoint. No encoder.
 mod authority;
+mod deferred;
+mod proxy;
 mod wayland;
 use std::{ffi::{CString, c_char}, os::fd::{FromRawFd, OwnedFd}, path::PathBuf, process::{Command, exit}, thread, time::{Duration, Instant}};
-use wl_proxy::{baseline::Baseline, simple::{SimpleProxy, SimpleCommandExt}};
+use wl_proxy::{acceptor::Acceptor, simple::SimpleCommandExt};
 use authority::Shared;
 unsafe extern "C" { fn zc_listen(path: *const c_char) -> i32; }
 fn main() {
@@ -12,9 +14,24 @@ fn main() {
     let fd = unsafe { zc_listen(path.as_ptr()) };
     if fd < 0 { eprintln!("BLOCKED: listener: {}", std::io::Error::last_os_error()); exit(2); }
     let shared = Shared::new(unsafe { OwnedFd::from_raw_fd(fd) }, PathBuf::from(&args[2]));
-    let proxy = SimpleProxy::new(Baseline::ALL_OF_THEM).expect("proxy setup");
-    let mut child = Command::new("osu-lazer").with_wayland_display(proxy.display())
-        .env_remove("WAYLAND_SOCKET").spawn().expect("launch osu-lazer");
+    let acceptor = Acceptor::new(1000, false).expect("proxy setup");
+    let mut game = Command::new("osu-lazer");
+    game.with_wayland_display(acceptor.display()).env_remove("WAYLAND_SOCKET");
+    if let Some(root) = std::env::var_os("ZC_MESA_RESERVE") {
+        let root = std::fs::canonicalize(root).expect("Mesa reserve path");
+        let manifest = root.join("share/glvnd/egl_vendor.d/50_mesa.json");
+        if !root.starts_with("/nix/store") || !root.join("share/zc-mesa-reserve").is_file()
+            || !manifest.is_file() || !root.join("lib/dri/iris_dri.so").is_file() {
+            eprintln!("BLOCKED invalid isolated Mesa reserve"); exit(2);
+        }
+        game.env("__EGL_VENDOR_LIBRARY_FILENAMES", manifest)
+            .env("LIBGL_DRIVERS_PATH", root.join("lib/dri"));
+        eprintln!("ZC_MESA_RESERVE {}", root.display());
+    } else if std::env::var("ZC_ALLOW_STOCK_POOL").as_deref() != Ok("1") {
+        eprintln!("BLOCKED choose isolated Mesa reserve or explicitly allow stock-pool diagnostic"); exit(2);
+    }
+    let mut child = game.spawn().expect("launch osu-lazer");
+    eprintln!("ZC_GAME_PID {}", child.id());
     let monitor = shared.clone();
     thread::spawn(move || {
         let status = child.wait().expect("wait for osu-lazer");
@@ -26,7 +43,5 @@ fn main() {
         eprintln!("ZC_EXIT active={active} child={status}");
         exit(if status.success() && !active { 0 } else { 3 });
     });
-    let err = proxy.run(move || shared.clone());
-    eprintln!("BLOCKED: proxy terminated: {err}");
-    exit(2);
+    proxy::run(acceptor, shared);
 }

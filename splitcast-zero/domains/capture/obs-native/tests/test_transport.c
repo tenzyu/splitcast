@@ -77,6 +77,6 @@ int main(void) {
         l = offer(); assert(!pthread_join(t, NULL));
         if (l >= 0) { grants++; assert(zc_finish(l) == 0); }
     }
-    printf("PASS: wire v2 identity, CLOEXEC, cancellation race (%d grants), invalid fence, missing ACK\n", grants);
+    printf("PASS: wire v3 identity, CLOEXEC, cancellation race (%d grants), invalid fence, missing ACK\n", grants);
     close(file); close(listener); unlink(path); rmdir(dir);
 }
