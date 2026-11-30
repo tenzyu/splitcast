@@ -127,9 +127,9 @@ impl Allocation {
     }
 }
 impl Drop for Allocation { fn drop(&mut self) { unsafe { zc_broker_unregister(self.slot) }; } }
-pub fn trace_enabled() -> bool {
+pub fn dispatch_trace_enabled() -> bool {
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *TRACE.get_or_init(|| std::env::var("ZC_TRACE").as_deref() == Ok("1"))
+    *TRACE.get_or_init(|| std::env::var("ZC_TRACE_DISPATCH").as_deref() == Ok("1"))
 }
 pub fn now_ns() -> u64 { unsafe { zc_now_ns() } }
 pub fn active() -> bool { unsafe { zc_broker_active() != 0 } }

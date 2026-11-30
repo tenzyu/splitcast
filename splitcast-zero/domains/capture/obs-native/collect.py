@@ -108,13 +108,13 @@ def decode(path):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('proxy_log');p.add_argument('obs_log');p.add_argument('recording')
+    p.add_argument('proxy_log');p.add_argument('obs_log');p.add_argument('recording', nargs='?', help='omit to inspect existing logs without decoding')
     a=p.parse_args()
-    result={'source_evidence':join(a.proxy_log,a.obs_log),'decoded_output':decode(a.recording),
+    result={'source_evidence':join(a.proxy_log,a.obs_log),'decoded_output':decode(a.recording) if a.recording else None,
             'acceptance':'OPEN: no encoded frame to source content proof, Phase4ms comparison, gameplay, resource, scanout or physical A/V evidence.'}
     print(json.dumps(result,indent=2))
     s=result['source_evidence']
-    if not s['draws'] or s['fatal_proxy_lines'] or s['draw_without_matching_successful_lease'] or s['successful_lease_without_draw_log'] or s['mixed_generation_ticks'] or not result['decoded_output']['decoded_frames']:
+    if not s['draws'] or s['fatal_proxy_lines'] or s['draw_without_matching_successful_lease'] or s['successful_lease_without_draw_log'] or s['mixed_generation_ticks'] or (a.recording and not result['decoded_output']['decoded_frames']):
         return 2
     return 0
 

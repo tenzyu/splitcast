@@ -1,4 +1,4 @@
-import pathlib, tempfile, unittest, sys
+import pathlib, tempfile, unittest, sys, subprocess, json
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent.parent))
 from collect import join
 class JoinTests(unittest.TestCase):
@@ -39,4 +39,15 @@ class JoinTests(unittest.TestCase):
             self.assertEqual(result['obs_misses'],{'no_offer':1,'connect':1})
             self.assertEqual(result['ticks_with_draw_and_miss'],1)
             self.assertEqual(result['ticks_with_only_logged_miss'],1)
+    def test_logs_only_cli(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d)/'proxy'; o=pathlib.Path(d)/'obs'
+            p.write_text('ZC_LEASE session=9 generation=2 dev=3 inode=4 commit_ns=100 result=1 lease_ms=1.0\n')
+            o.write_text('[splitcast-zero] draw session=9 generation=2 dev=3 inode=4 commit_ns=100 admission_ns=110 request_ns=105 tick_ns=90 fence_submit_ns=120\n')
+            command=[sys.executable,str(pathlib.Path(__file__).resolve().parents[1]/'collect.py'),str(p),str(o)]
+            result=json.loads(subprocess.check_output(command))
+            self.assertIsNone(result['decoded_output'])
+            self.assertEqual(result['source_evidence']['draws'],1)
+            o.write_text('')
+            self.assertEqual(subprocess.run(command,capture_output=True).returncode,2)
 if __name__=='__main__': unittest.main()

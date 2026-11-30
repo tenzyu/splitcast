@@ -1,7 +1,7 @@
 //! Wayland protocol adapter. It establishes eligibility and retires ownership
 //! before forwarding release; it does not select consumer deadlines or import textures.
 use std::{cell::RefCell, fs::File, os::{fd::OwnedFd, unix::fs::MetadataExt}, rc::{Rc, Weak}};
-use crate::authority::{Allocation, Shared, APP, Key, now_ns, trace_enabled};
+use crate::authority::{Allocation, Shared, APP, Key, now_ns, dispatch_trace_enabled};
 use wl_proxy::{object::{Object,ObjectCoreApi,ObjectRcUtils,ObjectUtils}, protocols::{ObjectInterface,
     wayland::{wl_display::{WlDisplay,WlDisplayHandler},wl_registry::{WlRegistry,WlRegistryHandler},wl_compositor::{WlCompositor,WlCompositorHandler},wl_surface::{WlSurface,WlSurfaceHandler},wl_buffer::{WlBuffer,WlBufferHandler},wl_callback::WlCallback},
     linux_dmabuf_v1::{zwp_linux_dmabuf_v1::{ZwpLinuxDmabufV1,ZwpLinuxDmabufV1Handler},zwp_linux_buffer_params_v1::{ZwpLinuxBufferParamsV1,ZwpLinuxBufferParamsV1Handler,ZwpLinuxBufferParamsV1Flags}},
@@ -16,7 +16,7 @@ struct Buffer {
 }
 impl WlBufferHandler for Buffer {
     fn handle_release(&mut self, slf: &Rc<WlBuffer>) {
-        let trace = self.allocation.is_some() && trace_enabled();
+        let trace = self.allocation.is_some() && dispatch_trace_enabled();
         let received = if trace { now_ns() } else { 0 };
         let generation = self.allocation.as_ref().map_or(0, Allocation::retire);
         let before_send = if trace { now_ns() } else { 0 };
@@ -49,7 +49,7 @@ impl WlSurfaceHandler for Surface {
         slf.send_attach(buffer, x, y);
     }
     fn handle_commit(&mut self, slf: &Rc<WlSurface>) {
-        let trace = trace_enabled();
+        let trace = dispatch_trace_enabled();
         let observed = if trace { now_ns() } else { 0 };
         let mut generation = None;
         if let Some(pending) = self.pending.take() {
