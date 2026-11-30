@@ -1,0 +1,56 @@
+name: Splitcast Zero release
+on:
+  push:
+    branches: [release/splitcast-zero-v0.1.0]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: splitcast-zero-v0.1.0
+  cancel-in-progress: true
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/release/splitcast-zero-v0.1.0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+        with:
+          enable_kvm: false
+          extra_nix_config: |
+            accept-flake-config = false
+            max-jobs = 2
+      - name: Verify native and adapter behavior
+        run: |
+          cd splitcast-zero/domains/capture/obs-native
+          nix develop --impure --expr 'let p = (builtins.getFlake "github:NixOS/nixpkgs/f68407657ad294471eb4b2e65d193df26edf729f").legacyPackages.x86_64-linux; in p.mkShell { packages = [ p.gcc p.python3 p.ffmpeg p.cargo p.rustc ]; }' -c bash -euc 'bash tests/run.sh; python3 -m unittest discover -s tests -p "test_*.py"; cargo metadata --locked --format-version 1 > /dev/null'
+      - name: Build proxy and exact-package OBS plugin
+        run: |
+          nix build --impure --no-link --print-out-paths --expr 'let p = (builtins.getFlake "github:NixOS/nixpkgs/f68407657ad294471eb4b2e65d193df26edf729f").legacyPackages.x86_64-linux; s = ./splitcast-zero/domains/capture/obs-native; in [ (p.callPackage (s + "/proxy.nix") {}) (p.callPackage (s + "/plugin.nix") {}) ]'
+      - name: Record consumer source identity
+        run: nix flake prefetch --json "github:$GITHUB_REPOSITORY/$GITHUB_SHA"
+  publish:
+    needs: verify
+    if: github.ref == 'refs/heads/release/splitcast-zero-v0.1.0'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Publish immutable Zero release (not the Splitcast product)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=splitcast-zero-v0.1.0
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to change it"
+            exit 1
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --title "Splitcast Zero 0.1.0 (R10)" --notes-file splitcast-zero/RELEASE.md --latest=false
