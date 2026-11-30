@@ -64,3 +64,22 @@ adaptive recreation is opt-in, not verified in-place rate control. No
 duplicate scheduler or transport. Revocation terminates the experimental
 session; receiver epoch barrier and automatic recovery remain open.
 No changes to stable or nixfiles activation.
+
+## Nix packages / distributed builds
+
+The standalone Cargo manifests and locks remain authoritative for Rust.
+The root flake exposes `flestr` (upstream peer CLI) and
+`zero-encoding-probes` (the existing compiled test harness). The latter
+does not perform hardware tests inside the build; only normal unit tests
+run there. Build with the configured Nix remote builder on neko5:
+
+    nix build --max-jobs 0 --no-link .#flestr .#zero-encoding-probes
+    nix run .#flestr -- --help
+    ZC_ISOLATED_PROBE=1 ZC_MANAGED_SECONDS=10 LIBVA_DRIVER_NAME=iHD nix run .#zero-encoding-probes -- isolated_vaapi_managed_probe --ignored --nocapture
+
+The same `flestr` package runs on neko7; no Cargo install, extra staging
+workspace, host activation or system service. Use the existing Tailnet
+and authenticated peer instructions. Do not run hardware tests in Nix
+builds or with ordinary gameplay. Initial Nix dependency hash and full
+build validation are pending; do not substitute fake hashes or bypass
+sandboxing for a deployed package. This is a package-only migration.

@@ -5,6 +5,10 @@ on:
       - 'splitcast-zero/domains/encoding/**'
       - 'splitcast-zero/domains/capture/obs-native/transport.*'
       - '.github/workflows/zero-encoding.yml'
+      - 'splitcast-zero/nix/flestr.nix'
+      - 'splitcast-zero/nix/encoding-probes.nix'
+      - 'flake.nix'
+      - 'flake.lock'
 permissions:
   contents: read
 jobs:
@@ -45,3 +49,18 @@ jobs:
       - name: Build upstream peer tools using Cargo install
         run: |
           cargo install --git https://git.yuki.rs/yuki/flestr.git --rev 9f61540f41ce53fc9e4ffbd00c5ff1b069e2f9fc --locked --no-default-features --bin flestr-sender --bin flestr-receiver --root "$RUNNER_TEMP/flestr" flestr-cli
+  nix-packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+        with:
+          enable_kvm: false
+          extra_nix_config: |
+            accept-flake-config = false
+            max-jobs = 2
+      - name: Build receiver and hardware probe package
+        run: nix build --no-link --keep-going -L .#flestr .#zero-encoding-probes

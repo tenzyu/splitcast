@@ -21,6 +21,8 @@
     packages.${system} = {
       default = splitcast;
       inherit splitcast;
+      flestr = pkgs.callPackage ./splitcast-zero/nix/flestr.nix {};
+      zero-encoding-probes = pkgs.callPackage ./splitcast-zero/nix/encoding-probes.nix {};
       splitcast-rs-core = splitcast;
       splitcast-web = splitcast;
       splitcast-obs = splitcast.obs;
