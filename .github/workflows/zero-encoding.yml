@@ -37,13 +37,6 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y libva-dev libdrm-dev pkg-config libavcodec-dev libavutil-dev
-      - name: Generate native Cargo lock (one-time migration)
-        working-directory: splitcast-zero/domains/encoding/flestr-adapter
-        run: |
-          cargo generate-lockfile
-          echo ZC_LOCK_BEGIN
-          cat Cargo.lock
-          echo ZC_LOCK_END
       - name: Build and verify native Cargo dependency graph
         working-directory: splitcast-zero/domains/encoding/flestr-adapter
         run: |
