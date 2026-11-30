@@ -7,7 +7,8 @@
 #include <libavutil/hwcontext_vaapi.h>
 #include <libavutil/opt.h>
 
-int zc_av_open(void *display, int w, int h, int cw, int ch, AVCodecContext **out) {
+static int open_codec(void *display, int w, int h, int cw, int ch, int64_t rate,
+                      int gop, int persistent, AVCodecContext **out) {
     AVBufferRef *device = NULL, *frames = NULL;
     AVCodecContext *ctx = NULL;
     const AVCodec *codec = avcodec_find_encoder_by_name("h264_vaapi");
@@ -35,10 +36,11 @@ int zc_av_open(void *display, int w, int h, int cw, int ch, AVCodecContext **out
     if (!ctx) goto done;
     ctx->width = w; ctx->height = h;
     ctx->pix_fmt = AV_PIX_FMT_VAAPI;
-    ctx->time_base = (AVRational){1,60};
+    ctx->time_base = (AVRational){1,persistent ? 1000000 : 60};
     ctx->framerate = (AVRational){60,1};
-    ctx->gop_size = 60; ctx->max_b_frames = 0;
-    ctx->bit_rate = 12000000;
+    ctx->gop_size = gop; ctx->max_b_frames = 0;
+    ctx->bit_rate = rate;
+    if (persistent) ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
     ctx->color_primaries = AVCOL_PRI_BT709;
     ctx->color_trc = AVCOL_TRC_BT709;
     ctx->colorspace = AVCOL_SPC_BT709;
@@ -56,6 +58,15 @@ done:
     av_buffer_unref(&device);
     return r;
 }
+int zc_av_open(void *display, int w, int h, int cw, int ch, AVCodecContext **out) {
+    return open_codec(display,w,h,cw,ch,12000000,60,0,out);
+}
+int zc_av_open_persistent(void *display, int w, int h, int cw, int ch,
+                          int64_t rate, int gop, AVCodecContext **out) {
+    if (rate <= 0 || gop <= 0) return AVERROR(EINVAL);
+    return open_codec(display,w,h,cw,ch,rate,gop,1,out);
+}
+int zc_av_available(void) { return avcodec_find_encoder_by_name("h264_vaapi") != NULL; }
 static void borrowed_surface(void *opaque, uint8_t *data) {
     (void)opaque; (void)data;
 }
@@ -105,3 +116,60 @@ done:
     return r;
 }
 void zc_av_close(AVCodecContext *ctx) { avcodec_free_context(&ctx); }
+
+/* One native input, one immediate coded AU; never drain/reopen on a normal
+ * submission. A retained AVBuffer reference is an explicit negative result.
+ * On ANY error the caller must close the codec before releasing the input.
+ * The caller also synchronizes the VA surface before releasing its owner. */
+struct zc_av_packet {
+    AVPacket *packet;
+    const uint8_t *data;
+    size_t size;
+    int64_t pts, dts;
+};
+int zc_av_picture(AVCodecContext *ctx, uint32_t id, int64_t pts, int force,
+                  struct zc_av_packet *out) {
+    AVFrame *frame = av_frame_alloc();
+    AVPacket *packet = av_packet_alloc();
+    AVBufferRef *guard = NULL;
+    int r = AVERROR(ENOMEM);
+    *out = (struct zc_av_packet){0};
+    if (!frame || !packet) goto done;
+    frame->format = AV_PIX_FMT_VAAPI;
+    frame->width = ctx->width; frame->height = ctx->height;
+    frame->pts = pts; frame->pict_type = force ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+    frame->color_primaries = ctx->color_primaries;
+    frame->color_trc = ctx->color_trc;
+    frame->colorspace = ctx->colorspace;
+    frame->color_range = ctx->color_range;
+    frame->hw_frames_ctx = av_buffer_ref(ctx->hw_frames_ctx);
+    frame->buf[0] = av_buffer_create((uint8_t *)(uintptr_t)id, sizeof(id),
+        borrowed_surface, NULL, AV_BUFFER_FLAG_READONLY);
+    if (!frame->hw_frames_ctx || !frame->buf[0]) goto done;
+    guard = av_buffer_ref(frame->buf[0]);
+    if (!guard) goto done;
+    frame->data[3] = frame->buf[0]->data;
+    r = avcodec_send_frame(ctx, frame);
+    if (r < 0) goto done;
+    av_frame_free(&frame);
+    r = avcodec_receive_packet(ctx, packet);
+    if (r < 0) goto done;
+    if (packet->size <= 0 || packet->pts != pts || packet->dts != pts ||
+        av_buffer_get_ref_count(guard) != 1) {
+        r = AVERROR_INVALIDDATA; goto done;
+    }
+    out->packet = packet; packet = NULL;
+    out->data = out->packet->data;
+    out->size = (size_t)out->packet->size;
+    out->pts = out->packet->pts; out->dts = out->packet->dts;
+    r = 0;
+done:
+    av_buffer_unref(&guard);
+    av_packet_free(&packet);
+    av_frame_free(&frame);
+    return r;
+}
+void zc_av_packet_free(struct zc_av_packet *p) {
+    av_packet_free(&p->packet);
+    *p = (struct zc_av_packet){0};
+}

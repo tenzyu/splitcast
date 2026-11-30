@@ -23,7 +23,7 @@ static void close_export(VADRMPRIMESurfaceDescriptor *e) {
     for (uint32_t i=0; i<e->num_objects && i<4; ++i)
         if (e->objects[i].fd>=0) close(e->objects[i].fd);
 }
-int zc_va_nv12(VADisplay d, uint32_t w, uint32_t h, VASurfaceID *id, int *fd) {
+int zc_va_nv12(VADisplay d, uint32_t w, uint32_t h, VASurfaceID *id, int *fd, uint32_t *bytes) {
     VASurfaceAttrib attr={0};
     attr.type=VASurfaceAttribPixelFormat;
     attr.flags=VA_SURFACE_ATTRIB_SETTABLE;
@@ -35,11 +35,12 @@ int zc_va_nv12(VADisplay d, uint32_t w, uint32_t h, VASurfaceID *id, int *fd) {
     r=vaExportSurfaceHandle(d,*id,VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
         VA_EXPORT_SURFACE_READ_ONLY|VA_EXPORT_SURFACE_COMPOSED_LAYERS,&e);
     if(r==VA_STATUS_SUCCESS) {
-        if(e.num_objects==1 && e.objects[0].fd>=0 && e.width==w && e.height==h &&
+        if(e.num_objects==1 && e.objects[0].fd>=0 && e.objects[0].size>0 && e.width==w && e.height==h &&
            e.num_layers==1 && e.layers[0].drm_format==DRM_FORMAT_NV12 &&
            e.layers[0].num_planes==2 && e.layers[0].object_index[0]==0 &&
            e.layers[0].object_index[1]==0) {
             *fd=e.objects[0].fd;
+            *bytes=e.objects[0].size;
             return 0;
         }
         close_export(&e);

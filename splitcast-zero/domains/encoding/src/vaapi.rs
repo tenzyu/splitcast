@@ -10,7 +10,7 @@ unsafe extern "C" {
     fn vaDestroyBuffer(d: *mut c_void, id: u32) -> c_int;
     fn vaSyncSurface(d: *mut c_void, id: u32) -> c_int;
     fn zc_va_vpp_config(d: *mut c_void, w: u32, h: u32, c: *mut u32, v: *mut u32) -> c_int;
-    fn zc_va_nv12(d: *mut c_void, w: u32, h: u32, id: *mut u32, fd: *mut c_int) -> c_int;
+    fn zc_va_nv12(d: *mut c_void, w: u32, h: u32, id: *mut u32, fd: *mut c_int, bytes: *mut u32) -> c_int;
     fn zc_va_import_rgb(d: *mut c_void, f: *const Frame, fd: c_int, id: *mut u32) -> c_int;
     fn zc_va_submit_vpp(d: *mut c_void, v: u32, rgb: u32, dst: u32, w: u16, h: u16, b: *mut u32) -> c_int;
     fn zc_va_writer_fence(fd: c_int) -> c_int;
@@ -34,17 +34,19 @@ fn status(fd: &OwnedFd) -> c_int { unsafe { zc_va_fence_status(fd.as_raw_fd()) }
 pub struct Nv12 {
     id: u32,
     fd: OwnedFd,
+    bytes: u32,
 }
 impl Nv12 {
     pub fn id(&self) -> u32 { self.id }
+    pub fn allocation_bytes(&self) -> usize { self.bytes as usize }
 
     /// # Safety
     /// display is a live initialized VA display and remains live through destroy.
     pub unsafe fn allocate(display: *mut c_void) -> io::Result<Self> {
-        let (mut id, mut fd) = (u32::MAX, -1);
-        check("NV12 allocation/export", unsafe { zc_va_nv12(display, CODED.0, CODED.1, &mut id, &mut fd) })?;
+        let (mut id, mut fd, mut bytes) = (u32::MAX, -1, 0);
+        check("NV12 allocation/export", unsafe { zc_va_nv12(display, CODED.0, CODED.1, &mut id, &mut fd, &mut bytes) })?;
         if fd < 0 { return Err(io::Error::other("missing NV12 DMA-BUF")); }
-        Ok(Self { id, fd: unsafe { OwnedFd::from_raw_fd(fd) } })
+        Ok(Self { id, fd: unsafe { OwnedFd::from_raw_fd(fd) }, bytes })
     }
 
     /// # Safety

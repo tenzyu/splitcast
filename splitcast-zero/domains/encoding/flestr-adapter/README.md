@@ -105,3 +105,33 @@ The Comet Lake runtime choice requires actual host evidence. Shell evaluation
 and execution on this particular NixOS closure are separate from Ubuntu CI.
 
 Observed Comet Lake QSV runtime mismatch; standalone VPP physical probe passed. See ../README.md for the direct VAAPI diagnostic. QSV remains a candidate on supported hardware, not a requirement for neko5.
+
+## Direct VAAPI provider candidate, after successful physical one-shot
+
+Comet Lake QSV failed before capture; direct same-display h264_vaapi one-shot
+on the actual original game allocation succeeded (4.200345 ms VPP service,
+writer fence 0->1, 133583-byte key packet, one packet, current epoch).
+No raw log committed. The experimental provider registers the namespaced
+backend splitcast-zero.vaapi through flestr's VideoProvider registry, uses the
+existing encoder worker, and shares the same NV12 pool with the capture
+adapter. VaNv12Surface hides its native ID, so the external provider uses a
+private typed PlatformSurface owning the existing slot and epoch. No
+intermediate GPU copy or CPU plane mapping. Actual allocation byte size is
+taken from the exported descriptor. A single persistent FFmpeg context uses
+no B frames, one in-flight submission, verifies exact packet PTS/DTS,
+checks AVBuffer reference count and synchronizes the surface before release.
+If an immediate AU is unavailable, close the codec before releasing the
+input, not a hidden drain/reopen on each frame. Failed sync quarantines slot.
+
+Rate control is deliberately FIXED for this experiment: select_bitrate
+declines requests below the opened rate. No claim of adaptive rate support
+or readiness for WAN. Dynamic RC and genuine demand propagation are open
+gates. The actual physical test runs 12 ticks, verifies fresh generations,
+an intentional retained-frame reuse, two requested IDRs and pool drain.
+It is not a throughput, decoded quality or gameplay acceptance test.
+All post-R uncertain faults remain fail-closed; isolated game only.
+
+After pulling, rebuild staged adapter source without discarding the verified
+upstream source: cp src/lib.rs src/av_provider.rs upstream/splitcast-zero-adapter/src/
+and cp Cargo.toml.in upstream/splitcast-zero-adapter/Cargo.toml; run build-pinned.sh.
+The existing staging path and lock remain otherwise unchanged.

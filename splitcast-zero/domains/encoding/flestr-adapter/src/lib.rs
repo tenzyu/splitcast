@@ -2,11 +2,12 @@
 //! No independent scheduler, encoder, network stack, or service.
 //! Do not use for normal gameplay before physical acceptance.
 use anyhow::{Result, ensure, Context};
+pub mod av_provider;
 use flestr::{LiveCaptureInput, SenderHandle, VideoMode};
 use flestr_media::{
     AdapterPreference, BackendChoice, CaptureMetadata, ColorMetadata, CropRect,
     EncodeCaps, EncodeTarget, FenceState, FrameDesc, InputError, NativePreference,
-    NativeSurfaceKind, NativeTransfer, PixelFormat, VideoBackend, VideoConfig, VideoFrame,
+    NativeSurfaceKind, NativeTransfer, PixelFormat, PlatformSurface, VideoBackend, VideoConfig, VideoFrame,
 };
 use flestr_platform::{IntelVaDisplay, VaNv12Surface};
 use splitcast_zero_encoding::{Epoch, Frame, vaapi::{CODED, VISIBLE, Evidence, Nv12, Vpp}};
@@ -84,6 +85,7 @@ pub struct Source {
     previous: Option<Frame>,
     next_id: u64,
     terminal: bool,
+    backend: VideoBackend,
 }
 
 impl Source {
@@ -91,19 +93,28 @@ impl Source {
     /// A busy native reader prevents reuse; there is no extra allocation or
     /// producer backpressure when the pool is exhausted.
     pub fn new(display: Arc<IntelVaDisplay>, epoch: Arc<Epoch>) -> Result<Self> {
+        Self::new_for(display, epoch, VideoBackend::QSV)
+    }
+    pub fn new_vaapi(display: Arc<IntelVaDisplay>, epoch: Arc<Epoch>) -> Result<Self> {
+        Self::new_for(display, epoch, av_provider::BACKEND)
+    }
+    fn new_for(display: Arc<IntelVaDisplay>, epoch: Arc<Epoch>, backend: VideoBackend) -> Result<Self> {
         ensure!(epoch.is_current(), "R10 source epoch revoked");
         let slots = (0..2).map(|_| Slot::new(display.clone()).map(Arc::new))
             .collect::<Result<Vec<_>>>()?;
         let vpp = unsafe { Vpp::new(display.handle())? };
-        Ok(Self { vpp, display, slots, epoch, previous: None, next_id: 1, terminal: false })
+        Ok(Self { vpp, display, slots, epoch, previous: None, next_id: 1, terminal: false, backend })
     }
 
     /// Pass this to SenderMedia.video and use spawn_live_capture with the
     /// upstream registry. Reject fallback to CPU or a different adapter.
     pub fn video_mode(&self, config: VideoConfig) -> Result<VideoMode> {
-        ensure!(config.backend == BackendChoice::Require(VideoBackend::QSV),
-            "native R10 adapter requires QSV, no software fallback");
-        Ok(VideoMode::BuiltIn { config, target: Arc::new(Target(self.display.clone())) })
+        ensure!(config.backend == BackendChoice::Require(self.backend),
+            "native R10 adapter requires explicit backend, no fallback");
+        let target: Arc<dyn EncodeTarget> = if self.backend==av_provider::BACKEND {
+            Arc::new(av_provider::Target(self.display.clone()))
+        } else { Arc::new(Target(self.display.clone())) };
+        Ok(VideoMode::BuiltIn { config, target })
     }
 
     /// Execute a single caller-supplied opportunity. deadline_ns belongs to
@@ -144,7 +155,7 @@ impl Source {
         ensure!(self.epoch.is_current(), "R10 source epoch revoked");
         // Only the source owns a strong reference when a slot is free.
         // No external Weak reference exists and no caller can acquire one.
-        let Some(slot) = self.slots.iter().find(|slot| Arc::strong_count(slot) == 1).cloned()
+        let Some(slot) = self.slots.iter().find(|slot| Arc::strong_count(slot) == 1 && !slot.uncertain.load(Ordering::Acquire)).cloned()
             else { return Ok(Capture::PoolBusy) };
         let Some(offer) = self.epoch.acquire(self.previous.as_ref(), deadline_ns)?
             else { return Ok(Capture::NoOffer) };
@@ -168,15 +179,19 @@ impl Source {
         let id = slot.surface().id();
         // VPP completion was verified synchronously on this consumer thread.
         // The slot stays read-only until flestr drops the retained owner.
-        let native = unsafe { VaNv12Surface::retain(self.display.clone(), id, desc,
-            slot, Arc::new(|| Ok(FenceState::Ready)))? };
+        let native: Box<dyn PlatformSurface> = if self.backend==av_provider::BACKEND {
+            Box::new(av_provider::NativeSurface {slot,epoch:self.epoch.clone(),desc})
+        } else {
+            Box::new(unsafe { VaNv12Surface::retain(self.display.clone(), id, desc,
+                slot, Arc::new(|| Ok(FenceState::Ready)))? })
+        };
         let frame = VideoFrame::from_platform(CaptureMetadata {
             capture_id,
             // The broker's commit_ns is not sender-relative source time.
             // Preserve raw evidence separately; let upstream use arrival time.
             source_timestamp_us: None,
             declared_tick: tick,
-        }, Box::new(native))?;
+        }, native)?;
         ensure!(self.epoch.is_current(), "R10 epoch revoked before publication");
         Ok(Capture::Ready { evidence, capture_id, frame })
     }
@@ -292,6 +307,81 @@ mod tests {
         ensure!(source.slots.iter().all(|slot| Arc::strong_count(slot) == 1),
             "native NV12 reader retained after encoder drain");
         println!("QSV_PROBE_OK bytes={} native={native:?} transfers={transfers:?} pool_released=2/2", bytes);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated authorized R10 game and Intel VAAPI hardware"]
+    fn isolated_vaapi_persistent_probe() -> Result<()> {
+        use flestr::{FrameRate, media::VideoLayout};
+        use flestr_media::{AdapterId, AsyncVideoEncoder, CompletionToken, EncodeKey,
+            EncodeResult, EncoderSubmission, GopPolicy, H264Parser, RefreshIntent,
+            VideoCodec, VideoPreparation};
+        use std::{path::PathBuf,sync::mpsc,thread,time::{Duration,Instant}};
+        ensure!(std::env::var("ZC_ISOLATED_PROBE").as_deref()==Ok("1"),"isolated test only");
+        let node=std::env::var("ZC_DRM_RENDER_NODE").unwrap_or_else(|_|"renderD128".into());
+        ensure!(node.starts_with("renderD") && node[7..].chars().all(|c|c.is_ascii_digit()),"invalid DRM node");
+        let pci=std::fs::canonicalize(format!("/sys/class/drm/{node}/device"))?;
+        let bdf=pci.file_name().and_then(|s|s.to_str()).context("PCI BDF")?;
+        let parts=bdf.split([':', '.']).map(|s|u32::from_str_radix(s,16)).collect::<std::result::Result<Vec<_>,_>>()?;
+        ensure!(parts.len()==4,"invalid BDF");
+        let mut value=[0;16];
+        for (part,chunk) in parts.into_iter().zip(value.chunks_exact_mut(4)) {chunk.copy_from_slice(&part.to_le_bytes());}
+        let display=IntelVaDisplay::for_adapter(AdapterId{namespace:"pci-bdf",value})?;
+        let registry=av_provider::registry(display.clone())?;
+        let config=VideoConfig{codec:VideoCodec::H264,backend:BackendChoice::Require(av_provider::BACKEND),
+            bitrate_limit_bps:12_000_000,gop:GopPolicy::default()};
+        let layout=VideoLayout::new(VISIBLE.0,VISIBLE.1,FrameRate::new(60,1)?)?;
+        let mut encoder=registry.open_encoder_for_target(config,layout,Arc::new(av_provider::Target(display.clone())))?;
+        ensure!(encoder.select_bitrate(6_000_000,[None,None]).is_none(),"fixed rate must not silently exceed requested rate");
+        println!("VAAPI_PROVIDER_OPENED {:?}",encoder.offer());
+        let runtime=std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR")?;
+        let epoch=Epoch::open(PathBuf::from(runtime).join("splitcast-zero-obs"))?;
+        let mut source=Source::new_vaapi(display,epoch)?;
+        let mut parser=H264Parser::for_dimensions(VISIBLE.0,VISIBLE.1);
+        let mut held:Option<VideoFrame>=None;
+        let (mut fresh,mut repeats,mut joins,mut bytes)=(0,0,0,0usize);
+        let start=Instant::now();
+        // A bounded diagnostic only, no runtime capture scheduler.
+        for tick in 0..12u64 {
+            let due=start+Duration::from_nanos(tick*1_000_000_000/60);
+            thread::sleep(due.saturating_duration_since(Instant::now()));
+            // Inject one missed acquisition to exercise the retained image path.
+            if tick!=4 {
+                match source.capture_one(tick,splitcast_zero_encoding::now_ns()+6_000_000)? {
+                    Capture::Ready{evidence,frame,..}=>{
+                        println!("VAAPI_FRESH tick={tick} generation={} vpp_ns={}",evidence.frame.generation,evidence.elapsed_ns);
+                        held=Some(frame);fresh+=1;
+                    }
+                    Capture::NoOffer|Capture::PoolBusy=>{repeats+=1;}
+                }
+            } else {repeats+=1;}
+            let frame=held.as_ref().context("no initial grant; inconclusive")?.for_tick(tick);
+            let force=tick==0||tick==6;
+            let (tx,rx)=mpsc::sync_channel(1);
+            encoder.submit(EncoderSubmission{key:EncodeKey{stream_generation:0,tick},pts_us:layout.frame_rate.pts_us(tick),
+                refresh_intent:if force {RefreshIntent::Gop}else{RefreshIntent::None},
+                target_video_bps:config.bitrate_limit_bps,max_au_bytes_hint:None,frame},
+                CompletionToken::new(move|r,e,_|{let _=tx.send((r,e));}));
+            let (r,e)=rx.recv_timeout(Duration::from_secs(5))?;
+            let au=match r {EncodeResult::Au(au)=>au,EncodeResult::Failed(err)=>return Err(err),
+                _=>anyhow::bail!("missing native AU at tick {tick}")};
+            let len=au.bytes.len();
+            let VideoPreparation::Picture(pic)=parser.prepare_access_unit(tick,au.bytes)
+                else {anyhow::bail!("parser rejected tick {tick}")};
+            if force {ensure!(pic.as_join().is_some(),"missing IDR at tick {tick}"); joins+=1;}
+            let e=e.context("missing completion evidence")?;
+            println!("VAAPI_AU tick={tick} bytes={len} encode_ns={} join={}",e.callback_latency.as_nanos(),pic.as_join().is_some());
+            bytes+=len;
+        }
+        drop(held);
+        encoder.begin_drain()?;
+        ensure!(encoder.poll_drain()?,"encoder drain incomplete");
+        drop(encoder);
+        ensure!(source.slots.iter().all(|s|Arc::strong_count(s)==1 && !s.uncertain.load(Ordering::Acquire)),
+            "NV12 pool not released");
+        ensure!(fresh>=2 && repeats>=1 && joins==2,"insufficient diagnostic coverage");
+        println!("VAAPI_PERSISTENT_OK frames=12 fresh={fresh} repeated={repeats} requested_idrs={joins} bytes={bytes} pool_released=2/2");
         Ok(())
     }
 
