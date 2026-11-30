@@ -45,4 +45,44 @@ while not os.path.exists(os.environ['DONE']): time.sleep(.01)
                 if p.poll() is None: p.wait(timeout=5)
                 os.close(master)
 
+
+    def test_auto_no_terminal_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            bin_dir = base / 'bin'; bin_dir.mkdir()
+            osu = bin_dir / 'osu-lazer'; osu.write_text('#!/bin/sh\\nexit 0\\n'.replace('\\n','\n')); osu.chmod(0o755)
+            proxy = bin_dir / 'fake-proxy'
+            proxy.write_text("""#!/usr/bin/env python3
+import os, pathlib, socket, sys, time
+assert os.environ['ZC_AUTO_ARM'] == '1'
+arm = pathlib.Path(sys.argv[2])
+assert arm.is_file()
+s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+s.bind(sys.argv[1]); s.listen(1)
+while arm.exists(): time.sleep(.01)
+""")
+            proxy.chmod(0o755)
+            env = dict(os.environ, XDG_RUNTIME_DIR=tmp, WAYLAND_DISPLAY='test',
+                       ZC_OBS_PROXY=str(proxy), PATH=str(bin_dir)+':'+os.environ['PATH'])
+            for k in ('LD_PRELOAD','OBS_VKCAPTURE','OBS_VKCAPTURE_GL_FPS','OBS_VKCAPTURE_GL_SYNC'): env.pop(k,None)
+            runtime=base/'splitcast-zero-obs'
+            p=subprocess.Popen(['bash','launch.sh','auto'],cwd=ROOT,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            try:
+                limit=time.monotonic()+5
+                while not (runtime/'socket').is_socket() and time.monotonic()<limit and p.poll() is None: time.sleep(.01)
+                self.assertTrue((runtime/'socket').is_socket())
+                self.assertTrue((runtime/'ARM').is_file())
+                # Duplicate launch cannot disarm or take over the original session.
+                duplicate=subprocess.run(['bash','launch.sh','auto'],cwd=ROOT,env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=5)
+                self.assertNotEqual(duplicate.returncode,0)
+                self.assertTrue((runtime/'ARM').is_file())
+                subprocess.run(['bash','launch.sh','stop'],cwd=ROOT,env=env,check=True,timeout=5)
+                p.communicate(timeout=5)
+                self.assertEqual(p.returncode,0)
+                self.assertFalse(runtime.exists())
+            finally:
+                (runtime/'ARM').unlink(missing_ok=True)
+                if p.poll() is None: p.kill()
+                p.communicate(timeout=5)
+
 if __name__ == '__main__': unittest.main()
