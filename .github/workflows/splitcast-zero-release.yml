@@ -1,16 +1,16 @@
 name: Splitcast Zero release
 on:
   push:
-    branches: [release/splitcast-zero-v0.1.2]
+    branches: ['release/splitcast-zero-v*', release/splitcast-zero-next]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: splitcast-zero-v0.1.2
-  cancel-in-progress: true
+  group: splitcast-zero-release
+  cancel-in-progress: false
 jobs:
   verify:
-    if: github.ref == 'refs/heads/release/splitcast-zero-v0.1.2'
+    if: startsWith(github.ref, 'refs/heads/release/splitcast-zero-v') || github.ref == 'refs/heads/release/splitcast-zero-next'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -36,9 +36,11 @@ jobs:
           grep -Fx 'Terminal=false' "$launcher/share/applications/osu-lazer-capture.desktop"
       - name: Record consumer source identity
         run: nix flake prefetch --json "github:$GITHUB_REPOSITORY/$GITHUB_SHA"
+      - name: Check release promotion script syntax
+        run: bash -n splitcast-zero/release/promote.sh
   publish:
     needs: verify
-    if: github.ref == 'refs/heads/release/splitcast-zero-v0.1.2'
+    if: startsWith(github.ref, 'refs/heads/release/splitcast-zero-v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -46,15 +48,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Publish immutable Zero release (not the Splitcast product)
+          fetch-depth: 0
+      - name: Publish verified immutable release and fast-forward stable
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          tag=splitcast-zero-v0.1.2
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "Release already exists; refusing to change it"
-            exit 1
-          fi
-          gh release create "$tag" --target "$GITHUB_SHA" --title "Splitcast Zero 0.1.2 (process-scoped capture)" --notes-file splitcast-zero/RELEASE.md --latest=false
+        run: bash splitcast-zero/release/promote.sh
