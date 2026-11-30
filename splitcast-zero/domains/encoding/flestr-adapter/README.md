@@ -45,14 +45,23 @@ check direct connectivity independently. Receiver options: --headless,
 --bind, --peer, --key-file, --peer-key-file. Local NUT consumer only; no
 public output. Verify the upstream CLI help for the exact pin.
 
-The ignored isolated_vaapi_tailnet_probe requires Release, ZC_ISOLATED_PROBE=1,
-ZC_MANAGED_SECONDS (3..30), ZC_TAILNET_PEER (neko7 Tailnet IPv4),
-ZC_KEY_FILE (local Noise private key, mode 0600), and ZC_PEER_KEY_FILE
-(trusted receiver public key). It binds the actual local Tailscale IP
-and uses upstream automatic pacing/deadline plus experimental rate
-recreation. Run only after local rate and managed probes pass.
-No public bind, external signaling, WebRTC or game audio yet.
-Sender End ACK is not proof of remote playout. Receiver evidence is required.
+The ignored isolated_vaapi_ice_probe replaces static Tailnet media.
+It starts the existing receiver CLI over an authenticated SSH connection
+to neko7, forwards only encrypted stdio signaling envelopes, and waits for
+remote drain. It uses the same local Noise keys and the receiver's existing
+local.key / peer.pub in ~/.local/share/splitcast-zero.
+ZC_SIGNAL_PEER is the receiver's Tailnet IPv4 (SSH only).
+ZC_ICE_BIND and ZC_PEER_ICE_BIND are explicit RFC1918 host IPv4 addresses,
+not Tailnet addresses. ZC_STUN is an explicitly selected non-Tailnet IPv4:port.
+Both peers use upstream ICE and ephemeral UDP sockets; no public listener,
+permanent firewall opening, relay, or static Tailnet media fallback is added.
+Native ICE needs a viable direct UDP mapping; failure is not a reason to
+bypass the firewall. The authorized peer's transient NAT mapping is used.
+Use existing host keys, never disable SSH host verification.
+Receiver logs and playout evidence are stored on neko7; attach a single NUT
+consumer on 127.0.0.1:4570 before media arrives. No game audio yet.
+Initial nomination is checked; subsequent physical-route acceptance needs
+packet capture. No receiver playout claim from sender End ACK alone.
 
 ## Design boundaries
 
@@ -80,6 +89,4 @@ run there. Build with the configured Nix remote builder on neko5:
 The same `flestr` package runs on neko7; no Cargo install, extra staging
 workspace, host activation or system service. Use the existing Tailnet
 and authenticated peer instructions. Do not run hardware tests in Nix
-builds or with ordinary gameplay. Initial Nix dependency hash and full
-build validation are pending; do not substitute fake hashes or bypass
-sandboxing for a deployed package. This is a package-only migration.
+builds or with ordinary gameplay. Nix packages were built in CI before the ICE change; revalidate this revision. This is a package-only migration.

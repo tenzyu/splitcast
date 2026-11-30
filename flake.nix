@@ -38,7 +38,7 @@
       # Do not opt into the EOL intel-media-sdk package. Check the installed
       # runtime first; VPP is independent of QSV discovery.
       zero-encoding = pkgs.mkShell {
-        nativeBuildInputs = with pkgs; [cargo rustc gcc binutils pkg-config git python3];
+        nativeBuildInputs = with pkgs; [cargo rustc gcc binutils pkg-config git python3 openssh];
         buildInputs = with pkgs; [libva libdrm libvpl ffmpeg];
         LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (with pkgs; [libva libdrm libvpl]) + ":/run/opengl-driver/lib";
       };

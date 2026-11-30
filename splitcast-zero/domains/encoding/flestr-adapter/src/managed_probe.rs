@@ -1,6 +1,7 @@
-//! Managed loopback and explicitly authorized Tailnet sender diagnostics.
+//! Managed loopback and native ICE sender diagnostics.
 //! No public bind, disk media, or independent capture cadence.
 use super::*;
+mod ice;
 use flestr::{
     AudioConfig, AudioMode, Change, Control, Cut, FrameRate, LiveCaptureParts,
     LiveVideoAuditEvent, LiveEncodeOutcome, MediaReceivePolicy, PeerKeys, PlayoutDeadline,
@@ -82,9 +83,9 @@ fn isolated_vaapi_managed_probe() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires explicit Tailnet peer, pinned Noise keys and isolated R10 game"]
-fn isolated_vaapi_tailnet_probe() -> Result<()> {
-    ensure!(!cfg!(debug_assertions), "Tailnet diagnostic requires --release");
+#[ignore = "requires SSH signaling, explicit native ICE binds, pinned Noise keys and isolated R10 game"]
+fn isolated_vaapi_ice_probe() -> Result<()> {
+    ensure!(!cfg!(debug_assertions), "ICE diagnostic requires --release");
     managed_probe(true)
 }
 
@@ -116,19 +117,6 @@ fn read_key(var:&str, private:bool)->Result<Vec<u8>> {
     Ok(key)
 }
 
-fn tailnet_sender()->Result<(Driver,PeerKeys)> {
-    let peer:Ipv4Addr=std::env::var("ZC_TAILNET_PEER").context("ZC_TAILNET_PEER required")?.parse()?;
-    let output=std::process::Command::new("tailscale").args(["ip","-4"]).output()?;
-    ensure!(output.status.success(),"tailscale ip -4 failed");
-    let local:Ipv4Addr=std::str::from_utf8(&output.stdout)?.trim().parse()?;
-    ensure!(tailnet_ip(local) && tailnet_ip(peer) && local!=peer,"distinct Tailnet IPv4 endpoints required");
-    let keys=PeerKeys::new(read_key("ZC_KEY_FILE",true)?,read_key("ZC_PEER_KEY_FILE",false)?);
-    keys.local_public()?;
-    let socket=UdpSocket::bind((local,45000))?;
-    println!("TAILNET_BIND local={local}:45000 peer={peer}:45001");
-    Ok((Driver::from_socket(socket,(peer,45001).into(),DEFAULT_BUFFER_BYTES)?,keys))
-}
-
 fn managed_probe(remote:bool) -> Result<()> {
     ensure!(std::env::var("ZC_ISOLATED_PROBE").as_deref()==Ok("1"),"isolated test only");
     let runtime=std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR")?;
@@ -146,9 +134,9 @@ fn managed_probe(remote:bool) -> Result<()> {
     let seconds=std::env::var("ZC_MANAGED_SECONDS").unwrap_or_else(|_|"3".into()).parse::<u64>()?;
     ensure!((3..=30).contains(&seconds),"diagnostic duration must be 3..30 seconds");
     let sink=Counter::default();
-    let (sender,sender_keys,rx)=if remote {
-        let (driver,keys)=tailnet_sender()?;
-        (driver,keys,None)
+    let (sender,sender_keys,rx,mut remote_receiver)=if remote {
+        let (driver,keys,receiver)=ice::connect()?;
+        (driver,keys,None,Some(receiver))
     } else {
         let tx=UdpSocket::bind("127.0.0.1:0")?;
         let rx=UdpSocket::bind("127.0.0.1:0")?;
@@ -160,7 +148,7 @@ fn managed_probe(remote:bool) -> Result<()> {
         let sender_keys=PeerKeys::new(tx_key.private,rx_key.public);
         let rx=ReceiverHandle::spawn(receiver,receiver_keys,ReceiverConfig::default(),
             MediaReceivePolicy::compressed(),sink.clone(),None)?;
-        (sender,sender_keys,Some(rx))
+        (sender,sender_keys,Some(rx),None)
     };
     let transport=SenderConfig::default()
         .with_video_bitrate_limit(VideoBitRateLimit::from_bps(RATE)?);
@@ -173,7 +161,13 @@ fn managed_probe(remote:bool) -> Result<()> {
             audio:AudioMode::PacedSilence(AudioConfig::pcm()),extent:SenderExtent::Live},registry)?;
     let LiveCaptureParts{handle,mut video,..}=parts;
     let mut budget=handle.video_tick_budget();
-    let clock=handle.started().wait_timeout(Duration::from_secs(6)).context("sender start timeout")??;
+    let clock=match handle.started().wait_timeout(Duration::from_secs(if remote {12} else {6})) {
+        Some(Ok(clock))=>clock,
+        outcome=>{
+            let _=handle.abort().wait_timeout(Duration::from_secs(6));
+            anyhow::bail!("sender start failed after UDP connection: {outcome:?}");
+        }
+    };
     let verbose=std::env::var("ZC_MANAGED_VERBOSE").as_deref()==Ok("1");
     println!("MANAGED_OPENED loopback={} rate_cap={RATE} adaptive_recreation={remote} seconds={seconds} debug_assertions={} layout={layout:?}",!remote,cfg!(debug_assertions));
     let end=Instant::now()+Duration::from_secs(seconds);
@@ -248,7 +242,7 @@ fn managed_probe(remote:bool) -> Result<()> {
         println!("LOOPBACK_RECEIVED received={} joins={} audio_blocks={} bytes={} nonmonotonic={}",
             r.video,r.joins,r.audio,r.bytes,r.nonmonotonic);
     } else {
-        println!("TAILNET_RECEIVED unobservable_on_sender=true");
+        println!("ICE_RECEIVED unobservable_on_sender=true");
     }
     println!("MANAGED_ENCODER_STATUS {:?}",handle.video_encoder_status().snapshot());
     println!("MANAGED_TIMING vpp_p50_p95_max_ns={:?} request_p50_p95_max_ns={:?} budget_already_due={budget_late} published_after_due={publish_late}",
@@ -268,7 +262,8 @@ fn managed_probe(remote:bool) -> Result<()> {
     ensure!(published>=10 && audit.used.len()>=10 && audit.admitted>=30,
         "insufficient managed sender coverage; not a sustained FPS gate");
     if remote {
-        println!("VAAPI_TAILNET_SENDER_OK pool_released=2/2 receiver_playout_unverified=true");
+        remote_receiver.as_mut().context("missing SSH receiver")?.finish()?;
+        println!("VAAPI_ICE_SENDER_OK pool_released=2/2 receiver_playout_unverified=true");
     } else {
         ensure!(r.video>=30 && r.joins>=1 && r.audio>0,"insufficient loopback receiver coverage");
         println!("VAAPI_MANAGED_OK pool_released=2/2 loopback_only=true");

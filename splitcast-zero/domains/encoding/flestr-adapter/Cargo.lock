@@ -750,11 +750,14 @@ name = "splitcast-zero-flestr"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "flestr",
  "flestr-core",
  "flestr-media",
  "flestr-platform",
+ "getrandom 0.4.3",
  "hex",
+ "serde_json",
  "splitcast-zero-encoding",
 ]
 

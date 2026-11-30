@@ -8,7 +8,7 @@
   libdrm,
   libvpl,
   ffmpeg,
-  tailscale,
+  openssh,
 }: let
   domain = ../domains/encoding;
   adapter = domain + "/flestr-adapter";
@@ -59,7 +59,7 @@ in
       runHook preInstall
       install -Dm755 "$(cat probe-executables)" "$out/bin/zero-encoding-probes"
       wrapProgram "$out/bin/zero-encoding-probes" \
-        --prefix PATH : ${lib.makeBinPath [tailscale]} \
+        --prefix PATH : ${lib.makeBinPath [openssh]} \
         --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [libva libdrm libvpl]} \
         --suffix LD_LIBRARY_PATH : /run/opengl-driver/lib \
         --set-default LIBVA_DRIVERS_PATH /run/opengl-driver/lib/dri
