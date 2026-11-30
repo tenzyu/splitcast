@@ -1,6 +1,9 @@
 //! R10 consumer-side ownership boundary. No scheduler, GPU copy or network.
 #![cfg(target_os = "linux")]
 
+#[cfg(feature = "vaapi")]
+pub mod vaapi;
+
 use std::{
     ffi::{CString, c_char},
     fs::{self, File, Metadata, OpenOptions},

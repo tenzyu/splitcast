@@ -58,3 +58,15 @@ From this directory, with the actual iHD runtime already working:
     nix shell nixpkgs#cargo nixpkgs#rustc nixpkgs#gcc nixpkgs#binutils nixpkgs#pkg-config nixpkgs#libva nixpkgs#libdrm -c cargo run --locked --offline --features vaapi --bin vpp-probe -- --isolated-game /dev/dri/renderD128
 
 The output reports a real generation, visible/coded dimensions, pending->signaled fence, elapsed monotonic time, and epoch status. No grant is an inconclusive test; a post-R fault must be investigated, not retried blindly. No claim of physical acceptance until actual output and ownership, color, freshness, gameplay and fence evidence are collected. This optional probe uses its own display only for diagnosis; final integration must share flestr's display and native surface lifetime, rather than keep a second VA device or encoder.
+
+## Same-display integration candidate
+
+The reusable VPP conversion is now in src/vaapi.rs and shared by vpp-probe
+and the experimental [pinned flestr adapter](flestr-adapter/README.md).
+The latter selects direct native QSV on the supplied IntelVaDisplay, uses
+two bounded NV12 slots, retains the slot through upstream VaNv12Surface,
+and keeps the latest slot on a capture miss. It does not contain a periodic
+scheduler, encoder implementation, or network stack. Its API is deliberately
+not a runnable streaming service. The strict fence discriminator, physical
+GPU execution, actual pinned-source build, lifecycle/recovery and upstream
+admission/demand integration are separate open acceptance gates.

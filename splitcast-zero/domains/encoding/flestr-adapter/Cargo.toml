@@ -1,0 +1,14 @@
+[package]
+name = "splitcast-zero-flestr"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+splitcast-zero-encoding = { path = "..", features = ["vaapi"] }
+flestr = { path = "upstream/crates/flestr", default-features = false, features = ["qsv", "live-capture"] }
+flestr-media = { path = "upstream/crates/flestr-media", default-features = false }
+flestr-platform = { path = "upstream/crates/flestr-platform", default-features = false, features = ["qsv"] }
