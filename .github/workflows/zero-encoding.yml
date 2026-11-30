@@ -1,0 +1,20 @@
+name: Zero encoding boundary
+on:
+  pull_request:
+    paths:
+      - 'splitcast-zero/domains/encoding/**'
+      - 'splitcast-zero/domains/capture/obs-native/transport.*'
+      - '.github/workflows/zero-encoding.yml'
+permissions:
+  contents: read
+jobs:
+  encoding:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustc --version && cargo --version
+      - run: cargo test --locked --offline --manifest-path splitcast-zero/domains/encoding/Cargo.toml
+      - run: bash splitcast-zero/domains/capture/obs-native/tests/run.sh
