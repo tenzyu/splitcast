@@ -207,7 +207,10 @@ int zc_broker_unregister(int slot) {
     int pinned = a->pinned;
     if (a->registered) {
         a->registered = a->valid = a->live = a->deferred = false;
-        if (a->pinned) a->closing = true; else clear(a);
+        if (a->pinned) {
+            a->closing = true;
+            broker.disabled = true; /* revoke admission atomically, retain storage */
+        } else clear(a);
     }
     pthread_mutex_unlock(&broker.lock); return pinned;
 }

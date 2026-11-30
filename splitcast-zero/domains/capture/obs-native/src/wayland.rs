@@ -28,7 +28,28 @@ impl WlBufferHandler for Buffer {
     }
 }
 #[derive(Default)]
-struct Role { token: u64, toplevel: bool, active: bool, app: String }
+struct Fullscreen {
+    pending: bool,
+    configured: Option<(u32, bool)>,
+    acknowledged: Option<bool>,
+    committed: bool,
+}
+impl Fullscreen {
+    fn toplevel(&mut self, states: &[u8]) {
+        self.pending = states.len() % 4 == 0 &&
+            states.chunks_exact(4).any(|x| u32::from_ne_bytes(x.try_into().unwrap()) == 2);
+    }
+    fn configure(&mut self, serial: u32) { self.configured = Some((serial, self.pending)); }
+    fn ack(&mut self, serial: u32) {
+        // An older/untracked configure is not sufficient authorization.
+        self.acknowledged = Some(self.configured.is_some_and(|(s, f)| s == serial && f));
+    }
+    fn commit(&mut self) {
+        if let Some(f) = self.acknowledged.take() { self.committed = f; }
+    }
+}
+#[derive(Default)]
+struct Role { token: u64, toplevel: bool, active: bool, app: String, fullscreen: Fullscreen }
 struct Surface {
     shared: Shared,
     role: Rc<RefCell<Role>>,
@@ -48,11 +69,20 @@ impl WlSurfaceHandler for Surface {
         slf.send_attach(buffer, x, y);
     }
     fn handle_commit(&mut self, slf: &Rc<WlSurface>) {
+        {
+            let mut r = self.role.borrow_mut();
+            let was = r.fullscreen.committed;
+            r.fullscreen.commit();
+            if self.shared.auto_arm() && was && !r.fullscreen.committed {
+                self.shared.source_lost(r.token);
+            }
+        }
         if let Some(pending) = self.pending.take() {
             self.role.borrow_mut().active = pending.is_some();
             let (token, selected) = {
                 let r = self.role.borrow();
-                (r.token, r.active && r.toplevel && r.app == APP)
+                (r.token, r.active && r.toplevel && r.app == APP &&
+                    (!self.shared.auto_arm() || r.fullscreen.committed))
             };
             if let Some(buffer) = pending {
                 if let Ok(mut b) = buffer.try_get_handler_mut::<Buffer>() {
@@ -88,6 +118,14 @@ impl WlSurfaceHandler for Surface {
 }
 struct Xdg(Shared, Rc<RefCell<Role>>);
 impl XdgSurfaceHandler for Xdg {
+    fn handle_configure(&mut self, slf: &Rc<XdgSurface>, serial: u32) {
+        self.1.borrow_mut().fullscreen.configure(serial);
+        slf.send_configure(serial);
+    }
+    fn handle_ack_configure(&mut self, slf: &Rc<XdgSurface>, serial: u32) {
+        self.1.borrow_mut().fullscreen.ack(serial);
+        slf.send_ack_configure(serial);
+    }
     fn handle_get_toplevel(&mut self, slf: &Rc<XdgSurface>, id: &Rc<XdgToplevel>) {
         self.1.borrow_mut().toplevel = true;
         id.set_handler(Toplevel(self.0.clone(), self.1.clone()));
@@ -96,6 +134,10 @@ impl XdgSurfaceHandler for Xdg {
 }
 struct Toplevel(Shared, Rc<RefCell<Role>>);
 impl XdgToplevelHandler for Toplevel {
+    fn handle_configure(&mut self, slf: &Rc<XdgToplevel>, width: i32, height: i32, states: &[u8]) {
+        self.1.borrow_mut().fullscreen.toplevel(states);
+        slf.send_configure(width, height, states);
+    }
     fn handle_set_app_id(&mut self, slf: &Rc<XdgToplevel>, app_id: &str) {
         let mut role = self.1.borrow_mut();
         if role.app != app_id && !role.app.is_empty() {
@@ -192,5 +234,31 @@ impl ZwpLinuxBufferParamsV1Handler for Params {
         }
         self.plane = None;
         slf.send_create_immed(buffer, width, height, format, flags);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Fullscreen;
+    #[test]
+    fn fullscreen_requires_matching_ack_and_commit() {
+        let mut f = Fullscreen::default();
+        f.toplevel(&2u32.to_ne_bytes());
+        f.configure(10);
+        f.commit();
+        assert!(!f.committed);
+        f.ack(9);
+        f.commit();
+        assert!(!f.committed);
+        f.ack(10);
+        assert!(!f.committed);
+        f.commit();
+        assert!(f.committed);
+        f.toplevel(&1u32.to_ne_bytes());
+        f.configure(11);
+        f.ack(11);
+        assert!(f.committed);
+        f.commit();
+        assert!(!f.committed);
     }
 }

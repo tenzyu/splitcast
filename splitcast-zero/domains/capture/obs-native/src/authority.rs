@@ -29,6 +29,7 @@ struct Selection {
 struct Inner {
     _listener: OwnedFd,
     armed: PathBuf,
+    auto_arm: bool,
     seq: AtomicU64,
     state: Mutex<Selection>,
 }
@@ -43,8 +44,9 @@ impl Shared {
             eprintln!("BLOCKED: lease broker startup");
             exit(2);
         }
-        Self(Arc::new(Inner { _listener: listener, armed, seq: AtomicU64::new(1), state: Mutex::new(Selection::default()) }))
+        Self(Arc::new(Inner { _listener: listener, armed, auto_arm: std::env::var("ZC_AUTO_ARM").as_deref() == Ok("1"), seq: AtomicU64::new(1), state: Mutex::new(Selection::default()) }))
     }
+    pub fn auto_arm(&self) -> bool { self.0.auto_arm }
     pub fn next(&self) -> u64 { self.0.seq.fetch_add(1, Ordering::Relaxed) }
     fn stop_locked(&self, state: &mut Selection, protocol: bool) {
         state.stopped = true;
@@ -112,11 +114,11 @@ impl Shared {
         let s = self.0.state.lock().unwrap();
         if s.stopped || s.seen.get(&key) != Some(&false) { return None; }
         let slot = unsafe { zc_broker_register(fd.as_raw_fd(), stride, offset, modifier, key.0, key.1, crate::deferred::fd()) };
-        if slot >= 0 { Some(Allocation { slot, key }) } else { None }
+        if slot >= 0 { Some(Allocation { slot, key, shared: self.clone() }) } else { None }
     }
 }
 
-pub struct Allocation { slot: i32, key: Key }
+pub struct Allocation { slot: i32, key: Key, shared: Shared }
 impl Allocation {
     pub fn retire(&self) -> bool {
         match unsafe { zc_broker_retire(self.slot) } {
@@ -125,11 +127,7 @@ impl Allocation {
         }
     }
     pub fn slot(&self) -> i32 { self.slot }
-    pub fn destroy(mut self) {
-        let pinned = unsafe { zc_broker_unregister(self.slot) };
-        self.slot = -1;
-        if pinned != 0 { eprintln!("FATAL producer destroyed a capture-pinned buffer"); exit(1); }
-    }
+    pub fn destroy(self) { drop(self); }
     pub fn invalidate(&self) {
         if unsafe { zc_broker_alias(self.key.0, self.key.1) } < 0 {
             eprintln!("FATAL ambiguous owner of leased allocation");
@@ -137,6 +135,15 @@ impl Allocation {
         }
     }
 }
-impl Drop for Allocation { fn drop(&mut self) { if self.slot >= 0 { unsafe { zc_broker_unregister(self.slot) }; } } }
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        if self.slot >= 0 && unsafe { zc_broker_unregister(self.slot) } != 0 {
+            // No release is legal for a destroyed protocol object. The broker
+            // keeps the original storage pinned until the real completion.
+            self.shared.disarm();
+            eprintln!("CAPTURE_STOP producer destroyed pinned buffer; draining");
+        }
+    }
+}
 pub fn active() -> bool { unsafe { zc_broker_active() != 0 } }
 pub fn summary() { unsafe { zc_broker_summary() }; }

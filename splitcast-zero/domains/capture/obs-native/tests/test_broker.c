@@ -79,13 +79,17 @@ static void run(const char *dir) {
     assert(!zc_broker_publish(a, 13, zc_now_ns()));
     assert(demand(session == 1 ? 2 : 1, 12, &f) < 0);
     int s = demand(session, 12, &f); assert(s >= 0 && f.generation == 13);
-    assert(zc_broker_disable() == 1);
-    assert(demand(0, 0, &f) < 0);
     assert(zc_broker_retire(a) == 1);
-    cancel(s); notification(0);
-    /* Source disconnection can discard the protocol object while retaining the
-       allocation until the pin ends. Explicit destroy while pinned is fatal at adapter. */
-    assert(!zc_broker_active());
+    assert(zc_broker_unregister(a) == 1); /* destroyed object, still pinned */
+    assert(zc_broker_active() == 1 && zc_pin_alive(s));
+    assert(demand(0, 0, &f) < 0);
+    assert(!zc_broker_release_ready(a)); no_notification(0);
+    struct stat identity; assert(!stat(files[0], &identity));
+    assert(zc_broker_alias(identity.st_dev, identity.st_ino) < 0);
+    cancel(s);
+    for (int i = 0; i < 1000 && zc_broker_active(); i++) usleep(1000);
+    assert(!zc_broker_active()); no_notification(0);
+    assert(!zc_broker_release_ready(a)); /* never release a destroyed object */
     for (int i = 0; i < 3; i++) { assert(!zc_broker_unregister(slots[i])); close(wake[i]); }
     zc_broker_summary();
     puts("PASS: deferred release, distinct wake targets, exactly-once forwarding, two-pin cap, strict freshness, disarm");

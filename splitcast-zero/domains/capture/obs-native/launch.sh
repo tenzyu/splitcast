@@ -12,8 +12,8 @@ dir=$XDG_RUNTIME_DIR/splitcast-zero-obs
 case ${1:-} in
   arm) [[ -d "$dir" && -S "$dir/socket" && ! -L "$dir" && ! -e "$dir/BLOCKED" ]] || { echo "Trial unavailable or blocked; restart osu! via trial" >&2; exit 2; }; touch "$dir/ARM"; exit;;
   stop) [[ -d "$dir" && ! -L "$dir" ]] && rm -f -- "$dir/ARM"; exit 0;;
-  ''|session) ;;
-  *) echo 'usage: launch.sh [session|arm|stop]'; exit 2;;
+  ''|session|auto) ;;
+  *) echo 'usage: launch.sh [auto|session|arm|stop]'; exit 2;;
 esac
 mode=${1:-}
 if [[ "$mode" == session && ! -t 0 ]]; then echo 'session requires a terminal' >&2; exit 2; fi
@@ -25,13 +25,20 @@ trap cleanup EXIT
 trap 'rm -f -- "$dir/ARM"; interrupted=1; echo "Disarmed; close osu! normally." >&2' INT TERM
 printf 'Evidence: %s\n' "$work"
 interrupted=0
-if [[ "$mode" == session ]]; then
+if [[ "$mode" == auto ]]; then
+    # Choosing the capture launcher is the explicit authorization.
+    export ZC_AUTO_ARM=1
+    touch "$dir/ARM"
+    printf 'Capture authorized; waiting for confirmed fullscreen osu!\n'
+elif [[ "$mode" == session ]]; then
+    unset ZC_AUTO_ARM
     printf 'Start fullscreen osu! replay, then return here and press Enter to arm.\n'
 else
+    unset ZC_AUTO_ARM
     printf 'After fullscreen local replay starts, run: bash %q arm\nStop: bash %q stop\n' "$PWD/launch.sh" "$PWD/launch.sh"
 fi
 set +e
-if [[ "$mode" == session ]]; then
+if [[ "$mode" == session || "$mode" == auto ]]; then
     "$proxy" "$dir/socket" "$dir/ARM" >"$work/proxy.log" 2>&1 &
 else
     "$proxy" "$dir/socket" "$dir/ARM" > >(tee "$work/proxy.log") 2>&1 &
