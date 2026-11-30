@@ -21,8 +21,8 @@ jobs:
       - name: Install VAAPI development headers for compile-only probe
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y libva-dev libdrm-dev pkg-config
-      - run: cargo test --locked --offline --features vaapi --manifest-path splitcast-zero/domains/encoding/Cargo.toml
+          sudo apt-get install --no-install-recommends -y libva-dev libdrm-dev pkg-config libavcodec-dev libavutil-dev
+      - run: cargo test --locked --offline --features ffmpeg-probe --manifest-path splitcast-zero/domains/encoding/Cargo.toml
   pinned-flestr:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

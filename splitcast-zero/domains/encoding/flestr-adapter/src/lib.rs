@@ -204,7 +204,7 @@ mod tests {
             AsyncVideoEncoder, CompletionToken, EncodeInput, EncodeKey,
             EncodeResult, EncodeTransfer, EncoderSubmission, GopPolicy,
             H264Parser, RefreshIntent, VideoCodec, VideoDirection,
-            VideoParser, VideoPreparation, VideoTransferStats,
+            VideoPreparation, VideoTransferStats,
         };
         use std::{path::PathBuf, sync::mpsc, thread, time::Duration};
 

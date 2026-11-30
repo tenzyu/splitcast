@@ -46,6 +46,29 @@ fn main() {
             }
         }
     }
+    if env::var_os("CARGO_FEATURE_FFMPEG_PROBE").is_some() {
+        println!("cargo:rerun-if-changed=av_abi.c");
+        let pkg = |flag: &str| {
+            let result = Command::new("pkg-config")
+                .args([flag, "libavcodec", "libavutil"]).output()
+                .expect("pkg-config for FFmpeg");
+            assert!(result.status.success(), "FFmpeg development files required");
+            String::from_utf8(result.stdout).unwrap()
+        };
+        let av = out.join("av_abi.o");
+        run(Command::new(env::var_os("CC").unwrap_or_else(|| "cc".into()))
+            .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-c"])
+            .args(pkg("--cflags").split_whitespace()).arg("av_abi.c")
+            .arg("-o").arg(&av));
+        objects.push(av);
+        for flag in pkg("--libs").split_whitespace() {
+            if let Some(path) = flag.strip_prefix("-L") {
+                println!("cargo:rustc-link-search=native={path}");
+            } else if let Some(lib) = flag.strip_prefix("-l") {
+                println!("cargo:rustc-link-lib=dylib={lib}");
+            }
+        }
+    }
     run(Command::new(env::var_os("AR").unwrap_or_else(|| "ar".into()))
         .arg("crs").arg(&archive).args(&objects));
     println!("cargo:rustc-link-search=native={}", out.display());

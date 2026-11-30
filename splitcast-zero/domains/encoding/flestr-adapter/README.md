@@ -103,3 +103,5 @@ the diagnostic. The shell includes libvpl but does not permit the insecure
 EOL Intel Media SDK; existing compatible host runtimes may still be detected.
 The Comet Lake runtime choice requires actual host evidence. Shell evaluation
 and execution on this particular NixOS closure are separate from Ubuntu CI.
+
+Observed Comet Lake QSV runtime mismatch; standalone VPP physical probe passed. See ../README.md for the direct VAAPI diagnostic. QSV remains a candidate on supported hardware, not a requirement for neko5.

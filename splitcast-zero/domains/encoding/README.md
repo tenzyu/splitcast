@@ -70,3 +70,29 @@ scheduler, encoder implementation, or network stack. Its API is deliberately
 not a runnable streaming service. The strict fence discriminator, physical
 GPU execution, actual pinned-source build, lifecycle/recovery and upstream
 admission/demand integration are separate open acceptance gates.
+
+## Comet Lake physical evidence, 2026-12-01 JST
+
+The operator built the Nix shell and pinned adapter. iHD VA-API 1.23.0 initialized,
+but QSV failed before R10 acquisition: no matching oneVPL implementation and
+missing libmfx.so.1. No insecure EOL SDK override. Intel VPL GPU runtime begins
+with Tiger Lake; keep QSV for supported hardware, not as a requirement here.
+The independent original-allocation VPP test then passed on the actual host:
+1366x768 visible, 1376x768 coded, writer fence 0->1, service time 3.934241 ms,
+epoch current. One sample, no decoded output or sustained interference claim.
+No raw private log or session identifier committed.
+
+The optional ffmpeg-probe feature reuses the existing h264_vaapi encoder,
+borrowing the same VADisplay and native NV12 ID. No pixel upload/download or
+second encoder. It opens the codec before acquisition, submits one native
+frame, drains one key packet, closes the codec, checks native completion and
+then destroys the output surface. No file or network output. Compile-only
+CI is not a physical pass. Same strict VPP fence rule applies. This is not
+a flestr provider yet; validate direct encode before integrating the upstream
+provider interface or coded ingress. Dynamic bitrate, IDR, actual decoded
+crop/color and sustained pool/lease correctness remain open.
+
+    nix develop .#zero-encoding -c cargo build --locked --offline --features ffmpeg-probe --bin vpp-probe --manifest-path splitcast-zero/domains/encoding/Cargo.toml
+
+Use the same isolated vpp-probe command with --encode appended after the
+render node. Stop on any post-R uncertainty. No normal gameplay use yet.
