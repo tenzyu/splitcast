@@ -8,7 +8,7 @@ int zc_broker_register(int fd, uint32_t stride, uint32_t offset, uint64_t modifi
 /* Publish only while producer owns an unreleased generation. -1: conflicting active lease. */
 int zc_broker_publish(int slot, uint64_t generation, uint64_t commit_ns);
 /* Invalidate before forwarding release/destroy. Wait only for an already granted read. */
-void zc_broker_retire(int slot);
+uint64_t zc_broker_retire(int slot);
 void zc_broker_unregister(int slot);
 /* An alias may never acquire. -1: alias while active (fatal protocol conflict). */
 int zc_broker_alias(uint64_t device, uint64_t inode);

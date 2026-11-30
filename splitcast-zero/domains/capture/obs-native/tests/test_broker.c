@@ -87,6 +87,38 @@ static void run(void) {
     fflush(stdout);
     _exit(0); /* production broker lifetime equals process lifetime */
 }
+static void prior_run(void) {
+    char dir[] = "/tmp/zc-prior.XXXXXX", x[108], y[108];
+    assert(mkdtemp(dir));
+    snprintf(path, sizeof(path), "%s/socket", dir);
+    snprintf(arm, sizeof(arm), "%s/ARM", dir);
+    snprintf(x, sizeof(x), "%s/a", dir);
+    snprintf(y, sizeof(y), "%s/b", dir);
+    assert(setenv("ZC_SELECTION", "prior", 1) == 0);
+    int armfd = open(arm, O_CREAT | O_WRONLY, 0600); assert(armfd >= 0); close(armfd);
+    int listener = zc_listen(path); assert(listener >= 0 && zc_broker_start(listener, arm) == 0);
+    a = allocation(x); b = allocation(y);
+    struct zc_frame f;
+    assert(zc_broker_publish(a, 10, zc_now_ns()) == 0);
+    assert(demand(0, 0, &f) < 0); /* no superseded BO */
+    assert(zc_broker_publish(b, 11, zc_now_ns()) == 0);
+    int s = demand(0, 0, &f); assert(s >= 0 && f.generation == 10);
+    uint64_t session = f.session; cancel(s);
+    assert(demand(session, 11, &f) < 0); /* exact cannot bypass policy */
+    s = demand(session, 10, &f); assert(s >= 0 && f.generation == 10); cancel(s);
+    assert(zc_broker_retire(a) == 10);
+    assert(zc_broker_retire(a) == 0);
+    assert(demand(session, 10, &f) < 0);
+    assert(demand(0, 0, &f) < 0); /* newest remains excluded */
+    assert(zc_broker_publish(a, 12, zc_now_ns()) == 0);
+    s = demand(0, 0, &f); assert(s >= 0 && f.generation == 11); cancel(s);
+    zc_broker_retire(a);
+    s = demand(0, 0, &f); assert(s >= 0 && f.generation == 11); cancel(s);
+    zc_broker_retire(b); assert(demand(0, 0, &f) < 0);
+    zc_broker_unregister(a); zc_broker_unregister(b);
+    unlink(arm); unlink(x); unlink(y); unlink(path); rmdir(dir);
+    puts("PASS: prior-only admission, exact policy, no released BO reuse"); fflush(stdout); _exit(0);
+}
 static void fatal_run(const char *dir) {
     char x[108];
     snprintf(path, sizeof(path), "%s/socket", dir);
@@ -105,8 +137,11 @@ static void fatal_run(const char *dir) {
     _exit(99); /* A release must never be forwarded after an invalid fence. */
 }
 int main(void) {
+    assert(unsetenv("ZC_SELECTION") == 0);
     pid_t p = fork(); assert(p >= 0); if (!p) run();
     int st; assert(waitpid(p,&st,0)==p); assert(WIFEXITED(st)&&WEXITSTATUS(st)==0);
+    p = fork(); assert(p >= 0); if (!p) prior_run();
+    assert(waitpid(p,&st,0)==p); assert(WIFEXITED(st)&&WEXITSTATUS(st)==0);
     char dir[] = "/tmp/zc-fatal.XXXXXX"; assert(mkdtemp(dir));
     p = fork(); assert(p >= 0); if (!p) fatal_run(dir);
     assert(waitpid(p,&st,0)==p); assert(WIFEXITED(st)&&WEXITSTATUS(st)==1);

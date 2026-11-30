@@ -15,7 +15,7 @@ import subprocess
 def rows(path, marker):
     for line in pathlib.Path(path).read_text(errors='replace').splitlines():
         if marker in line:
-            yield dict(re.findall(r'(\w+)=([0-9.]+)', line.split(marker, 1)[1]))
+            yield dict(re.findall(r'(\w+)=([\w.-]+)', line.split(marker, 1)[1]))
 
 
 def stats(values):
@@ -34,6 +34,32 @@ def diff_ms(values):
     return [(b-a)/1e6 for a,b in zip(values,values[1:])]
 
 
+def dispatch(proxy, obs):
+    commits = list(rows(proxy, 'ZC_COMMIT_DISPATCH '))
+    releases = list(rows(proxy, 'ZC_RELEASE_DISPATCH '))
+    broker_misses = list(rows(proxy, 'ZC_MISS '))
+    obs_misses = list(rows(obs, '[splitcast-zero] miss '))
+    by_tick = collections.defaultdict(set)
+    for row in rows(obs, '[splitcast-zero] draw '):
+        by_tick[int(row['tick_ns'])].add('draw')
+    for row in obs_misses:
+        by_tick[int(row['tick_ns'])].add('miss')
+    def delta(records, a, b):
+        return stats([(int(r[b])-int(r[a]))/1e6 for r in records])
+    return {
+        'commit_dispatch_count': len(commits),
+        'commit_before_send_ms': delta(commits, 'observed_ns', 'before_send_ns'),
+        'commit_send_call_ms': delta(commits, 'before_send_ns', 'send_return_ns'),
+        'release_dispatch_count': len(releases),
+        'release_before_send_ms': delta(releases, 'received_ns', 'before_send_ns'),
+        'release_send_call_ms': delta(releases, 'before_send_ns', 'send_return_ns'),
+        'broker_misses': dict(collections.Counter(r['reason'] for r in broker_misses)),
+        'obs_misses': dict(collections.Counter(r['reason'] for r in obs_misses)),
+        'ticks_with_draw_and_miss': sum(x == {'draw', 'miss'} for x in by_tick.values()),
+        'ticks_with_only_logged_miss': sum(x == {'miss'} for x in by_tick.values()),
+        'warning': 'Dispatch send return is not socket flush or KMS presentation; miss counts are render attempts, not encoded black frames.'}
+
+
 def join(proxy, obs):
     leases = list(rows(proxy, 'ZC_LEASE '))
     draws = list(rows(obs, '[splitcast-zero] draw '))
@@ -48,6 +74,7 @@ def join(proxy, obs):
     commits = [int(x['commit_ns']) for x in draws]
     admissions = [int(x['admission_ns']) for x in draws]
     return {
+        'dispatch': dispatch(proxy, obs),
         'draws': len(draws), 'successful_fenced_leases': sum(success.values()),
         'cancelled_leases': sum(x['result']=='0' for x in leases),
         'unique_draw_identities': len(read),

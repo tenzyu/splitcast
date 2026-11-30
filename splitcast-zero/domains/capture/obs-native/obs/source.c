@@ -105,6 +105,11 @@ static bool draw_sdr(gs_texture_t *texture) {
     gs_enable_framebuffer_srgb(previous);
     return drawn;
 }
+static void miss(struct source *s, uint64_t tick, uint64_t target, const char *reason) {
+    s->missed++;
+    if (s->trace) blog(LOG_DEBUG, "[splitcast-zero] miss tick_ns=%"PRIu64" target=%"PRIu64" reason=%s end_ns=%"PRIu64,
+        tick, target, reason, zc_now_ns());
+}
 static void render(void *data, gs_effect_t *ignored) {
     (void)ignored;
     struct source *s = data;
@@ -121,7 +126,7 @@ static void render(void *data, gs_effect_t *ignored) {
     uint64_t request_ns = zc_now_ns();
     uint64_t deadline_ns = request_ns + s->wait_ms * UINT64_C(1000000);
     int conn = zc_connect(path);
-    if (conn < 0) { s->missed++; return; }
+    if (conn < 0) { miss(s, tick_ns, target, "connect"); return; }
     struct zc_frame frame;
     int fd = -1;
     int got = zc_request_frame(conn, target ? s->epoch.session : 0, target, deadline_ns) == 0 ?
@@ -129,15 +134,18 @@ static void render(void *data, gs_effect_t *ignored) {
     uint64_t waited = zc_now_ns() - request_ns;
     s->wait_ns += waited;
     if (waited > s->wait_max_ns) s->wait_max_ns = waited;
-    if (got != 1 || !armed_path(path, sizeof(path)) || zc_now_ns() >= deadline_ns || !zc_epoch_accept(&s->epoch, tick_ns, &frame)) {
+    const char *reason = got == 0 ? "no_offer" : got != 1 ? "wire_error" :
+        !armed_path(path, sizeof(path)) ? "disarmed" : zc_now_ns() >= deadline_ns ? "deadline" :
+        !zc_epoch_accept(&s->epoch, tick_ns, &frame) ? "epoch" : NULL;
+    if (reason) {
         if (got == 1 && !zc_epoch_accept(&s->epoch, tick_ns, &frame)) s->incoherent++;
         if (fd >= 0) close(fd);
         (void)zc_no_read(conn);
         close(conn);
-        s->missed++;
+        miss(s, tick_ns, target, reason);
         return;
     }
-    if (zc_begin_read(conn) != 0) { close(fd); close(conn); s->missed++; return; }
+    if (zc_begin_read(conn) != 0) { close(fd); close(conn); miss(s, tick_ns, target, "begin_read"); return; }
     if (s->epoch.valid && s->epoch.session != frame.session) clear_cache(s);
     gs_texture_t *texture = zc_cache_get(&s->cache, &frame, fd, texture_import, texture_destroy);
     close(fd);

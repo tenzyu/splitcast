@@ -1,7 +1,7 @@
 //! Wayland protocol adapter. It establishes eligibility and retires ownership
 //! before forwarding release; it does not select consumer deadlines or import textures.
 use std::{cell::RefCell, fs::File, os::{fd::OwnedFd, unix::fs::MetadataExt}, rc::{Rc, Weak}};
-use crate::authority::{Allocation, Shared, APP, Key};
+use crate::authority::{Allocation, Shared, APP, Key, now_ns, trace_enabled};
 use wl_proxy::{object::{Object,ObjectCoreApi,ObjectRcUtils,ObjectUtils}, protocols::{ObjectInterface,
     wayland::{wl_display::{WlDisplay,WlDisplayHandler},wl_registry::{WlRegistry,WlRegistryHandler},wl_compositor::{WlCompositor,WlCompositorHandler},wl_surface::{WlSurface,WlSurfaceHandler},wl_buffer::{WlBuffer,WlBufferHandler},wl_callback::WlCallback},
     linux_dmabuf_v1::{zwp_linux_dmabuf_v1::{ZwpLinuxDmabufV1,ZwpLinuxDmabufV1Handler},zwp_linux_buffer_params_v1::{ZwpLinuxBufferParamsV1,ZwpLinuxBufferParamsV1Handler,ZwpLinuxBufferParamsV1Flags}},
@@ -16,8 +16,12 @@ struct Buffer {
 }
 impl WlBufferHandler for Buffer {
     fn handle_release(&mut self, slf: &Rc<WlBuffer>) {
-        if let Some(a) = &self.allocation { a.retire(); }
+        let trace = self.allocation.is_some() && trace_enabled();
+        let received = if trace { now_ns() } else { 0 };
+        let generation = self.allocation.as_ref().map_or(0, Allocation::retire);
+        let before_send = if trace { now_ns() } else { 0 };
         slf.send_release();
+        if trace { eprintln!("ZC_RELEASE_DISPATCH generation={generation} received_ns={received} before_send_ns={before_send} send_return_ns={}", now_ns()); }
     }
     fn handle_destroy(&mut self, slf: &Rc<WlBuffer>) {
         drop(self.allocation.take());
@@ -45,6 +49,9 @@ impl WlSurfaceHandler for Surface {
         slf.send_attach(buffer, x, y);
     }
     fn handle_commit(&mut self, slf: &Rc<WlSurface>) {
+        let trace = trace_enabled();
+        let observed = if trace { now_ns() } else { 0 };
+        let mut generation = None;
         if let Some(pending) = self.pending.take() {
             self.role.borrow_mut().active = pending.is_some();
             let (token, selected) = {
@@ -63,13 +70,17 @@ impl WlSurfaceHandler for Surface {
                         }
                     } else { b.owner = Some(owner); }
                     if selected {
-                        if let Some(a) = &b.allocation { self.shared.publish(token, a); }
+                        if let Some(a) = &b.allocation { generation = self.shared.publish(token, a); }
                         else { self.shared.source_lost(token); }
                     }
                 } else if selected { self.shared.source_lost(token); }
             } else { self.shared.source_lost(token); }
         }
+        let before_send = if trace && generation.is_some() { now_ns() } else { 0 };
         slf.send_commit();
+        if let Some(generation) = generation.filter(|_| trace) {
+            eprintln!("ZC_COMMIT_DISPATCH generation={generation} observed_ns={observed} before_send_ns={before_send} send_return_ns={}", now_ns());
+        }
     }
     fn handle_destroy(&mut self, slf: &Rc<WlSurface>) {
         self.role.borrow_mut().active = false;

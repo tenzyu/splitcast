@@ -6,7 +6,7 @@ unsafe extern "C" {
     fn zc_broker_start(listener: i32, arm_path: *const c_char) -> i32;
     fn zc_broker_register(fd: i32, stride: u32, offset: u32, modifier: u64, device: u64, inode: u64) -> i32;
     fn zc_broker_publish(slot: i32, generation: u64, commit_ns: u64) -> i32;
-    fn zc_broker_retire(slot: i32);
+    fn zc_broker_retire(slot: i32) -> u64;
     fn zc_broker_unregister(slot: i32);
     fn zc_broker_alias(device: u64, inode: u64) -> i32;
     fn zc_broker_disable() -> i32;
@@ -75,13 +75,13 @@ impl Shared {
     }
     // All selection/alias changes and publication serialize here. The broker never
     // enters this lock; release waits do not hold it.
-    pub fn publish(&self, token: u64, allocation: &Allocation) {
+    pub fn publish(&self, token: u64, allocation: &Allocation) -> Option<u64> {
         let mut s = self.0.state.lock().unwrap();
-        if s.stopped || s.eligible.len() != 1 || !s.eligible.contains(&token) { return; }
+        if s.stopped || s.eligible.len() != 1 || !s.eligible.contains(&token) { return None; }
         match s.selected {
-            Some(selected) if selected != token => return,
+            Some(selected) if selected != token => return None,
             None => {
-                if !self.0.armed.is_file() { return; }
+                if !self.0.armed.is_file() { return None; }
                 s.selected = Some(token);
                 eprintln!("SELECTED_SOURCE token={token} app={APP:?}");
             }
@@ -93,6 +93,7 @@ impl Shared {
             eprintln!("FATAL reattach of leased allocation");
             exit(1);
         }
+        Some(generation)
     }
     pub fn note_plane(&self, key: Key) -> bool {
         let mut s = self.0.state.lock().unwrap();
@@ -117,7 +118,7 @@ impl Shared {
 
 pub struct Allocation { slot: i32, key: Key }
 impl Allocation {
-    pub fn retire(&self) { unsafe { zc_broker_retire(self.slot) }; }
+    pub fn retire(&self) -> u64 { unsafe { zc_broker_retire(self.slot) } }
     pub fn invalidate(&self) {
         if unsafe { zc_broker_alias(self.key.0, self.key.1) } < 0 {
             eprintln!("FATAL ambiguous owner of leased allocation");
@@ -126,5 +127,10 @@ impl Allocation {
     }
 }
 impl Drop for Allocation { fn drop(&mut self) { unsafe { zc_broker_unregister(self.slot) }; } }
+pub fn trace_enabled() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var("ZC_TRACE").as_deref() == Ok("1"))
+}
+pub fn now_ns() -> u64 { unsafe { zc_now_ns() } }
 pub fn active() -> bool { unsafe { zc_broker_active() != 0 } }
 pub fn summary() { unsafe { zc_broker_summary() }; }

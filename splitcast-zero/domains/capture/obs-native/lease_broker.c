@@ -27,7 +27,8 @@ static struct {
     pthread_cond_t changed;
     struct allocation allocations[CAPACITY];
     int listener, active;
-    bool disabled, waiting, trace;
+    bool disabled, waiting, trace, prior_only;
+    uint64_t newest_generation;
     char *arm;
     uint64_t session, accepted, cancelled, missed, releases, gate_max_ns;
 } broker = {.lock = PTHREAD_MUTEX_INITIALIZER, .active = -1};
@@ -37,12 +38,15 @@ static bool armed(void) {
     return !broker.disabled && !lstat(broker.arm, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid();
 }
 
-static int choose(uint64_t generation) {
+static int choose(uint64_t generation, const char **reason) {
     int best = -1;
+    *reason = "no_eligible";
     for (int i = 0; i < CAPACITY; i++) {
         const struct allocation *a = &broker.allocations[i];
         if (!a->registered || !a->valid || !a->live ||
-            (generation && a->frame.generation != generation) || !zc_ready(a->fd)) continue;
+            (generation && a->frame.generation != generation) ||
+            (broker.prior_only && a->frame.generation >= broker.newest_generation)) continue;
+        if (!zc_ready(a->fd)) { *reason = "not_ready"; continue; }
         if (best < 0 || a->frame.generation > broker.allocations[best].frame.generation) best = i;
     }
     return best;
@@ -72,20 +76,21 @@ static void *serve(void *unused) {
         if (conn < 0) continue;
         pthread_mutex_lock(&broker.lock);
         int slot = -1;
+        const char *reason = "deadline_or_disarmed";
         struct zc_frame frame = {0};
         broker.waiting = true;
         while (armed() && (!request.session || request.session == broker.session) && zc_now_ns() < request.deadline_ns) {
-            slot = choose(request.generation);
+            slot = choose(request.generation, &reason);
             if (slot >= 0) {
                 frame = broker.allocations[slot].frame;
                 frame.admission_ns = zc_now_ns();
                 if (frame.admission_ns >= request.deadline_ns ||
-                    zc_offer(conn, broker.allocations[slot].fd, &frame)) slot = -1;
+                    zc_offer(conn, broker.allocations[slot].fd, &frame)) { slot = -1; reason = "offer_failed_or_expired"; }
                 else { broker.active = slot; broker.allocations[slot].grants++; }
                 break;
             }
             /* Exact retired generations can never be published again. */
-            if (request.generation && !target_live(request.generation)) break;
+            if (request.generation && !target_live(request.generation)) { reason = "exact_retired"; break; }
             /* Commit/release notifications wake the waiter. GPU readiness can change
                without a Wayland event, so recheck at most once per 0.5 ms of live demand. */
             uint64_t until = zc_now_ns() + 500000;
@@ -94,9 +99,19 @@ static void *serve(void *unused) {
             pthread_cond_timedwait(&broker.changed, &broker.lock, &ts);
         }
         broker.waiting = false;
-        if (slot < 0) broker.missed++;
+        if (slot < 0) {
+            broker.missed++;
+            if (broker.trace) {
+                if (!armed()) reason = "disarmed";
+                else if (request.session && request.session != broker.session) reason = "session_mismatch";
+            }
+        }
         pthread_mutex_unlock(&broker.lock);
-        if (slot < 0) {close(conn);continue;}
+        if (slot < 0) {
+            if (broker.trace) fprintf(stderr, "ZC_MISS target=%" PRIu64 " session=%" PRIu64 " deadline_ns=%" PRIu64 " end_ns=%" PRIu64 " reason=%s\n",
+                request.generation, request.session, request.deadline_ns, zc_now_ns(), reason);
+            close(conn);continue;
+        }
         int result = zc_finish(conn);
         if (result < 0) {
             fprintf(stderr, "FATAL ownership uncertain; no release generation=%" PRIu64 "\n", frame.generation);
@@ -127,6 +142,10 @@ int zc_broker_start(int listener, const char *arm_path) {
     if (getrandom(&broker.session, sizeof(broker.session), 0) != sizeof(broker.session) || !broker.session) return -1;
     const char *trace = getenv("ZC_TRACE");
     broker.trace = trace && !strcmp(trace, "1");
+    const char *policy = getenv("ZC_SELECTION");
+    if (policy && strcmp(policy, "latest") && strcmp(policy, "prior")) return -1;
+    broker.prior_only = policy && !strcmp(policy, "prior");
+    fprintf(stderr, "ZC_POLICY %s\n", broker.prior_only ? "prior" : "latest");
     pthread_t thread;
     if (pthread_create(&thread, NULL, serve, NULL)) return -1;
     pthread_detach(thread);
@@ -166,6 +185,7 @@ int zc_broker_publish(int slot, uint64_t generation, uint64_t commit_ns) {
     else if (a->registered && a->valid && !broker.disabled) {
         a->grants = 0;
         a->frame.generation = generation;
+        if (generation > broker.newest_generation) broker.newest_generation = generation;
         a->frame.commit_ns = commit_ns;
         a->live = true;
         wake_waiter();
@@ -174,9 +194,9 @@ int zc_broker_publish(int slot, uint64_t generation, uint64_t commit_ns) {
     return r;
 }
 
-static void retire_locked(int slot) {
+static uint64_t retire_locked(int slot) {
     struct allocation *a = &broker.allocations[slot];
-    if (!a->registered) return;
+    if (!a->registered) return 0;
     bool was_live = a->live;
     a->live = false;
     uint64_t generation = a->frame.generation;
@@ -193,12 +213,14 @@ static void retire_locked(int slot) {
             " release_gate_ms=%.6f\n", a->frame.session, generation, a->grants, elapsed / 1e6);
     }
     a->grants = 0;
+    return was_live ? generation : 0;
 }
-void zc_broker_retire(int slot) {
-    if (slot < 0 || slot >= CAPACITY) return;
+uint64_t zc_broker_retire(int slot) {
+    if (slot < 0 || slot >= CAPACITY) return 0;
     pthread_mutex_lock(&broker.lock);
-    retire_locked(slot);
+    uint64_t generation = retire_locked(slot);
     pthread_mutex_unlock(&broker.lock);
+    return generation;
 }
 void zc_broker_unregister(int slot) {
     if (slot < 0 || slot >= CAPACITY) return;

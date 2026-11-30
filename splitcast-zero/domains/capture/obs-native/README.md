@@ -42,3 +42,7 @@ Disarm, stop recording, close game and OBS normally. From the saved working R7 d
 One selected osu! surface, XR24 1366x768, stride 5504, Intel Y_TILED, no explicit sync, one live read lease, no separate capture copy/readback/encoder. Latest-ready live allocation selection changes R7's prior-commit admission and needs physical interference verification. No capture on released BO. Single-source tick coherence only; source miss may still be black. Cache maximum four import objects with retained FD pins; no contents cache. R8 is intended to grow toward two-host integration PoCs before any Splitcast product generalization.
 
 R7's successful recording and subsequent second recording are documented in `verification.txt`; raw media and host logs remain private. `plugin.nix` builds against caller's exact OBS package. Reproducible Rust Nix packaging still requires the working lockfile and vendor hash.
+
+## Display-primary diagnostic candidate
+
+See [DISPLAY-PRIMARY.md](DISPLAY-PRIMARY.md) for controlled latest/prior comparison and trace interpretation. Default selection retains R8 behavior.
