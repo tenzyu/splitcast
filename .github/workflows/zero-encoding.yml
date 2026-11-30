@@ -23,6 +23,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y libva-dev libdrm-dev pkg-config libavcodec-dev libavutil-dev
       - run: cargo test --locked --offline --features ffmpeg-probe --manifest-path splitcast-zero/domains/encoding/Cargo.toml
+      - name: Link actual diagnostic executable
+        run: cargo build --locked --offline --features ffmpeg-probe --bin vpp-probe --manifest-path splitcast-zero/domains/encoding/Cargo.toml
   pinned-flestr:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
