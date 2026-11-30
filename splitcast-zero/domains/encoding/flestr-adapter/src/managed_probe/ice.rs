@@ -73,7 +73,7 @@ pub(super) fn connect() -> Result<(Driver, PeerKeys, ReceiverProcess)> {
     let room = hex::encode(random_16()?);
     let topic = SignalingSession::derive_topic("open.flestr-", &keys.local_public()?,
         &keys.remote_public()?, room.as_bytes());
-    let mut session = SignalingSession::new(&keys, SignalingRole::Initiator, &topic, random_16()?)?;
+    let session = SignalingSession::new(&keys, SignalingRole::Initiator, &topic, random_16()?)?;
     let pending = Driver::prepare_ice(IceGatherConfig {
         binds: &[(local, 0).into()], stun_servers: &[stun.into()],
         buffer_bytes: DEFAULT_BUFFER_BYTES, is_sender: true,
@@ -94,6 +94,38 @@ awk '/"envelope":/ {{print; fflush(); next}} {{print >> "receiver.log"; fflush("
             "-o", "ConnectTimeout=5", "-o", &format!("HostName={signal_ip}"),
             "neko7", &command])
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?);
+    let driver = exchange(pending, session, &mut receiver)?;
+    ensure!(media_endpoint(driver.local_addr()?) && media_endpoint(driver.peer_addr()),
+        "ICE nominated a prohibited Tailnet or non-unicast endpoint");
+    println!("ICE_NOMINATED local={} peer={} stats={:?}",driver.local_addr()?,driver.peer_addr(),driver.ice_stats());
+    Ok((driver, keys, receiver))
+}
+
+#[test]
+fn endpoint_policy() {
+    assert!(private_bind("192.168.1.5".parse().unwrap()));
+    assert!(private_bind("10.4.2.181".parse().unwrap()));
+    for ip in ["100.64.0.1","0.0.0.0","127.0.0.1","8.8.8.8"] {
+        assert!(!private_bind(ip.parse().unwrap()));
+    }
+    for addr in ["100.64.0.1:1","127.0.0.1:1","0.0.0.0:1","224.0.0.1:1"] {
+        assert!(!media_endpoint(addr.parse().unwrap()));
+    }
+    assert!(media_endpoint("192.168.1.5:1".parse().unwrap()));
+    assert!(media_endpoint("8.8.8.8:1".parse().unwrap()));
+}
+
+#[test]
+fn envelope_wire_shape() {
+    let bytes = [7; 32];
+    let line = serde_json::json!({"envelope":URL_SAFE_NO_PAD.encode(bytes)}).to_string();
+    assert_eq!(read_envelope(&line).unwrap(), bytes);
+    assert!(read_envelope(r#"{"connected":true}"#).is_err());
+}
+
+// Exercise the same stdio edge with the real upstream CLI in CI.
+fn exchange(pending: flestr::net::PendingIce, mut session: SignalingSession,
+    receiver: &mut ReceiverProcess) -> Result<Driver> {
     let stdout = receiver.0.stdout.take().context("missing SSH stdout")?;
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -126,30 +158,41 @@ awk '/"envelope":/ {{print; fflush(); next}} {{print >> "receiver.log"; fflush("
     drop(rx);
     // Keep SSH alive for remote lifetime only. The driver owns its own UDP socket.
     let driver = pending.complete(remote).context("native ICE nomination failed")?;
-    ensure!(media_endpoint(driver.local_addr()?) && media_endpoint(driver.peer_addr()),
-        "ICE nominated a prohibited Tailnet or non-unicast endpoint");
-    println!("ICE_NOMINATED local={} peer={} stats={:?}",driver.local_addr()?,driver.peer_addr(),driver.ice_stats());
-    Ok((driver, keys, receiver))
+    Ok(driver)
 }
 
 #[test]
-fn endpoint_policy() {
-    assert!(private_bind("192.168.1.5".parse().unwrap()));
-    assert!(private_bind("10.4.2.181".parse().unwrap()));
-    for ip in ["100.64.0.1","0.0.0.0","127.0.0.1","8.8.8.8"] {
-        assert!(!private_bind(ip.parse().unwrap()));
-    }
-    for addr in ["100.64.0.1:1","127.0.0.1:1","0.0.0.0:1","224.0.0.1:1"] {
-        assert!(!media_endpoint(addr.parse().unwrap()));
-    }
-    assert!(media_endpoint("192.168.1.5:1".parse().unwrap()));
-    assert!(media_endpoint("8.8.8.8:1".parse().unwrap()));
-}
-
-#[test]
-fn envelope_wire_shape() {
-    let bytes = [7; 32];
-    let line = serde_json::json!({"envelope":URL_SAFE_NO_PAD.encode(bytes)}).to_string();
-    assert_eq!(read_envelope(&line).unwrap(), bytes);
-    assert!(read_envelope(r#"{"connected":true}"#).is_err());
+#[ignore = "requires the pinned upstream flestr-receiver executable, no hardware"]
+fn ice_cli_interop() -> Result<()> {
+    use flestr::net::KeyPair;
+    let bin = std::env::var_os("ZC_TEST_RECEIVER").context("ZC_TEST_RECEIVER required")?;
+    let tx_key = KeyPair::generate()?;
+    let rx_key = KeyPair::generate()?;
+    let keys = PeerKeys::new(tx_key.private, rx_key.public.clone());
+    let room = hex::encode(random_16()?);
+    let topic = SignalingSession::derive_topic("open.flestr-", &keys.local_public()?,
+        &keys.remote_public()?, room.as_bytes());
+    let session = SignalingSession::new(&keys, SignalingRole::Initiator, &topic, random_16()?)?;
+    let temp = std::env::temp_dir().join(format!("splitcast-ice-{room}"));
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(&temp)?;
+    struct Temp(std::path::PathBuf);
+    impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    let _temp = Temp(temp.clone());
+    std::fs::write(temp.join("local.key"), hex::encode(rx_key.private))?;
+    std::fs::write(temp.join("peer.pub"), hex::encode(tx_key.public))?;
+    let pending = Driver::prepare_ice(IceGatherConfig {
+        binds: &["127.0.0.1:0".parse()?], stun_servers: &[],
+        buffer_bytes: DEFAULT_BUFFER_BYTES, is_sender: true,
+    })?;
+    let mut receiver = ReceiverProcess(Command::new(bin).current_dir(&temp)
+        .args(["--transport","udp","--signaling","stdio","--headless","--signal-room",&room,
+            "--bind","127.0.0.1:0","--key-file","local.key","--peer-key-file","peer.pub",
+            "--stream-port","0","--exit-after-stream"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?);
+    let driver = exchange(pending, session, &mut receiver)?;
+    ensure!(driver.local_addr()?.ip().is_loopback() && driver.peer_addr().ip().is_loopback());
+    ensure!(driver.ice_stats().is_some());
+    println!("ICE_CLI_INTEROP_OK");
+    Ok(())
 }

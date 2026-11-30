@@ -49,6 +49,10 @@ jobs:
       - name: Build upstream peer tools using Cargo install
         run: |
           cargo install --git https://git.yuki.rs/yuki/flestr.git --rev 9f61540f41ce53fc9e4ffbd00c5ff1b069e2f9fc --locked --no-default-features --bin flestr-sender --bin flestr-receiver --root "$RUNNER_TEMP/flestr" flestr-cli
+      - name: Verify adapter signaling against the actual upstream receiver
+        working-directory: splitcast-zero/domains/encoding/flestr-adapter
+        run: |
+          ZC_TEST_RECEIVER="$RUNNER_TEMP/flestr/bin/flestr-receiver" cargo test --release --locked --offline ice_cli_interop -- --ignored --nocapture
   nix-packages:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
