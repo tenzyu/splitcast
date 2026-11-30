@@ -1,5 +1,6 @@
 //! Isolated one-shot VPP diagnostic; optional direct VAAPI encode, no publication.
-use splitcast_zero_encoding::{Epoch, now_ns, vaapi::{CODED, Nv12, Vpp}};
+use splitcast_zero_capture_lease::{Epoch, now_ns};
+use splitcast_zero_encoding::vaapi::{CODED, Nv12, Vpp};
 use std::{ffi::{c_int, c_void}, fs::OpenOptions, io::{self, ErrorKind},
     os::fd::AsRawFd, path::PathBuf};
 

@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "splitcast-zero-capture-lease"
+version = "0.1.0"
+
+[[package]]
 name = "splitcast-zero-encoding"
 version = "0.1.0"
+dependencies = [
+ "splitcast-zero-capture-lease",
+]

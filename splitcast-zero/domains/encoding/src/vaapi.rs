@@ -1,6 +1,6 @@
 //! Experimental VAAPI conversion boundary. No scheduling, encoder or transport.
 //! Both the isolated diagnostic and the pinned flestr adapter use this code.
-use crate::{Frame, Offered, now_ns};
+use splitcast_zero_capture_lease::{Frame, Offered, now_ns};
 use std::{ffi::{c_int, c_void}, io, os::fd::{AsRawFd, FromRawFd, OwnedFd}};
 
 unsafe extern "C" {

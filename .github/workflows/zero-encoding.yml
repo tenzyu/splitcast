@@ -1,17 +1,34 @@
-name: Zero encoding boundary
+name: Zero domain boundaries
 on:
   pull_request:
     paths:
-      - 'splitcast-zero/domains/encoding/**'
-      - 'splitcast-zero/domains/capture/obs-native/**'
+      - 'splitcast-zero/**'
       - '.github/workflows/zero-encoding.yml'
-      - 'splitcast-zero/nix/flestr.nix'
-      - 'splitcast-zero/nix/encoding-probes.nix'
       - 'flake.nix'
       - 'flake.lock'
 permissions:
   contents: read
 jobs:
+  capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 splitcast-zero/verification/check-boundaries.py
+      - run: bash splitcast-zero/domains/capture/lease/tests/run.sh
+      - run: cargo test --locked --offline --manifest-path splitcast-zero/domains/capture/lease/Cargo.toml
+      - run: python3 -m unittest discover -s splitcast-zero/scenarios/osu-lazer/tests -p 'test_*.py'
+      - run: python3 -m unittest discover -s splitcast-zero/verification/tests -p 'test_*.py'
+  obs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: bash splitcast-zero/adapters/obs/tests/run.sh
   encoding:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -19,17 +36,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: rustc --version && cargo --version
-      - run: cargo test --locked --offline --manifest-path splitcast-zero/domains/encoding/Cargo.toml
-      - run: bash splitcast-zero/domains/capture/obs-native/tests/run.sh
-      - name: Install VAAPI development headers for compile-only probe
-        run: |
+      - run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y libva-dev libdrm-dev pkg-config libavcodec-dev libavutil-dev
       - run: cargo test --locked --offline --features ffmpeg-probe --manifest-path splitcast-zero/domains/encoding/Cargo.toml
-      - name: Link actual diagnostic executable
-        run: cargo build --locked --offline --features ffmpeg-probe --bin vpp-probe --manifest-path splitcast-zero/domains/encoding/Cargo.toml
-  pinned-flestr:
+      - run: cargo build --locked --offline --features ffmpeg-probe --bin vpp-probe --manifest-path splitcast-zero/domains/encoding/Cargo.toml
+  transport:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -38,24 +50,31 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y libva-dev libdrm-dev pkg-config libavcodec-dev libavutil-dev
-      - name: Build and verify native Cargo dependency graph
-        working-directory: splitcast-zero/domains/encoding/flestr-adapter
+      - run: cargo test --release --locked --manifest-path splitcast-zero/domains/transport/Cargo.toml
+      - run: cargo test --release --locked --offline --manifest-path splitcast-zero/domains/transport/Cargo.toml
+      - name: Build pinned upstream receiver CLI
         run: |
-          cargo test --release --locked
-          cargo test --release --locked --offline
-      - name: Build upstream peer tools using Cargo install
-        run: |
-          cargo install --git https://git.yuki.rs/yuki/flestr.git --rev 750a70f1dc05d91aab5fa3fe7367466112914851 --locked --no-default-features --bin flestr-sender --bin flestr-receiver --root "$RUNNER_TEMP/flestr" flestr-cli
-      - name: Verify adapter signaling against the actual upstream receiver
-        working-directory: splitcast-zero/domains/encoding/flestr-adapter
-        run: |
-          ZC_TEST_RECEIVER="$RUNNER_TEMP/flestr/bin/flestr-receiver" cargo test --release --locked --offline ice_cli_interop -- --ignored --nocapture
+          rev=$(python3 -c 'import tomllib; print(tomllib.load(open("splitcast-zero/domains/transport/Cargo.toml","rb"))["dependencies"]["flestr-net"]["rev"])')
+          cargo install --git https://git.yuki.rs/yuki/flestr.git --rev "$rev" --locked --no-default-features --bin flestr-receiver --root "$RUNNER_TEMP/flestr" flestr-cli
+      - name: Actual CLI interoperability without GPU
+        run: ZC_TEST_RECEIVER="$RUNNER_TEMP/flestr/bin/flestr-receiver" cargo test --release --locked --offline --manifest-path splitcast-zero/domains/transport/Cargo.toml ice_cli_interop -- --ignored --nocapture
   nix-packages:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - owner: capture
+            installables: .#zero-capture-lease .#zero-capture-proxy .#zero-capture-launcher
+          - owner: obs
+            installables: .#zero-obs-plugin
+          - owner: encoding
+            installables: .#zero-vpp-probe .#zero-encoder-probes
+          - owner: transport
+            installables: .#flestr .#zero-transport-probes
+          - owner: integration
+            installables: .#zero-native-ice-probes
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -66,5 +85,4 @@ jobs:
           extra_nix_config: |
             accept-flake-config = false
             max-jobs = 2
-      - name: Build receiver, capture launcher and hardware probe package
-        run: nix build --no-link --keep-going -L .#flestr .#zero-encoding-probes .#zero-capture-launcher
+      - run: nix build --no-link --keep-going -L ${{ matrix.installables }}

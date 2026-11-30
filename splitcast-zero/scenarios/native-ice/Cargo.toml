@@ -1,0 +1,16 @@
+[package]
+name = "splitcast-zero-native-ice"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+splitcast-zero-capture-lease = { path = "../../domains/capture/lease" }
+splitcast-zero-encoding = { path = "../../domains/encoding", features = ["ffmpeg-probe"] }
+splitcast-zero-flestr = { path = "../../adapters/flestr" }
+splitcast-zero-transport = { path = "../../domains/transport" }
+flestr = { git = "https://git.yuki.rs/yuki/flestr.git", rev = "750a70f1dc05d91aab5fa3fe7367466112914851", default-features = false, features = ["qsv", "live-capture"] }
+flestr-media = { git = "https://git.yuki.rs/yuki/flestr.git", rev = "750a70f1dc05d91aab5fa3fe7367466112914851", default-features = false }

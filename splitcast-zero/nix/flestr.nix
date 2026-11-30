@@ -6,7 +6,7 @@
   nasm,
   pkg-config,
 }: let
-  dependency = (builtins.fromTOML (builtins.readFile ../domains/encoding/flestr-adapter/Cargo.toml)).dependencies.flestr;
+  dependency = (builtins.fromTOML (builtins.readFile ../adapters/flestr/Cargo.toml)).dependencies.flestr;
 in
   rustPlatform.buildRustPackage {
     pname = "flestr";

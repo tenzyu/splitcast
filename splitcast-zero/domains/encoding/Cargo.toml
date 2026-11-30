@@ -7,6 +7,9 @@ publish = false
 # Independent experiment; no product or capture workspace membership.
 [workspace]
 
+[dependencies]
+splitcast-zero-capture-lease = { path = "../capture/lease" }
+
 [features]
 vaapi = []
 ffmpeg-probe = ["vaapi"]

@@ -23,7 +23,14 @@
       default = splitcast;
       inherit splitcast;
       flestr = pkgs.callPackage ./splitcast-zero/nix/flestr.nix {};
-      zero-encoding-probes = pkgs.callPackage ./splitcast-zero/nix/encoding-probes.nix {};
+      zero-native-ice-probes = pkgs.callPackage ./splitcast-zero/nix/encoding-probes.nix {};
+      zero-encoding-probes = self.packages.${system}.zero-native-ice-probes;
+      zero-encoder-probes = pkgs.callPackage ./splitcast-zero/nix/encoding-probes.nix { probeKind = "encoder"; };
+      zero-transport-probes = pkgs.callPackage ./splitcast-zero/nix/encoding-probes.nix { probeKind = "transport"; };
+      zero-vpp-probe = pkgs.callPackage ./splitcast-zero/nix/local-probes.nix {};
+      zero-capture-lease = pkgs.callPackage ./splitcast-zero/nix/local-probes.nix { probeKind = "lease"; };
+      zero-capture-proxy = zero.splitcast-zero-obs-proxy;
+      zero-obs-plugin = zero.obs-studio-plugins.splitcast-zero;
       zero-capture-launcher = zero.osu-lazer-capture;
       splitcast-rs-core = splitcast;
       splitcast-web = splitcast;

@@ -1,7 +1,7 @@
 /* Header-checked libva and Linux UAPI marshaling. Rust owns the lease and
  * sequencing. Derived from the R2 direct VPP experiment; no encoder here. */
 #define _GNU_SOURCE
-#include "../capture/obs-native/transport.h"
+#include "../capture/lease/lease_protocol.h"
 #include <drm_fourcc.h>
 #include <va/va.h>
 #include <va/va_drmcommon.h>

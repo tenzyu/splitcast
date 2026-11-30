@@ -1,33 +1,39 @@
 # Splitcast Zero
 
-**Current direction:** [Capture-to-encode research contract revision 2](domains/capture/RESEARCH-CONTRACT.md) refines the initial work order below. Cross-domain copy/ownership optimization is permitted as a research candidate, with existing gates unchanged.
+Independent domain and integration PoC for future Splitcast. R10 is the
+operator-selected capture baseline; this candidate is not a production release.
+No service registration, nixfiles activation, public listener or fallback.
 
-An integration PoC environment for the future Splitcast product. Start with the deliberately constrained osu! / Jay / native Wayland capture host and designated studio host, establish end-to-end private two-host streaming, and generalize into Splitcast only after the domain PoCs and their integration are validated. Minimizing capture-host work remains a goal, not the definition of Splitcast Zero. Root engineering, security and physical acceptance policies apply. No workspace membership, service registration or host activation is added. Splitcast Zero has an independent local capture release track; it is not the Splitcast product.
+## Ownership and entry points
 
-## Working baseline — R10 (2026-11-30)
-
-R10 (`63f3b39a7edd30f1c366d907c86fcd8aa4598db0`) is the operator-selected working baseline. A 193.92 s recording contained 0 near-black frames in 11,633 decoded frames, OBS rendering and encoding each reported 2 lagged/skipped frames, and the operator reported the lowest gameplay spike frequency so far. Stock Mesa was used. This is not proof of physical zero-interference or full private two-host acceptance. Version 0.1.2 exposes the package overlay and an automatically authorized process-scoped capture launcher. See [release status](RELEASE.md) and [retained capture](domains/capture/obs-native/README.md). Phase4ms is historical only, preserved [here](domains/capture/legacy/phase4ms/README.md).
-
-## Domain boundaries
-
-| Domain | Owns | Independent evidence |
+| Owner | Contract | Independent build/test |
 | --- | --- | --- |
-| Capture | Source identity, request admission, frame lifetime and timestamps | Fewer actual acquisition requests, fresh frames and preserved game performance |
-| Encoder | Color conversion, hardware encode, rate control and bitstream | Matched acquisition input, resource interference, quality, cadence and bitrate |
-| Transport | Encoded units, private delivery, bounded age and recovery | Loss/jitter tests, age bounds, authentication and cleanup |
+| domains/capture/lease | DMA-BUF identity, admission, lease IPC, authorization, pin and release | `nix build .#zero-capture-lease`; `bash splitcast-zero/domains/capture/lease/tests/run.sh` |
+| domains/capture/wayland | Wayland mediation, producer lifetime, deferred release | `nix build .#zero-capture-proxy` |
+| domains/encoding | native VAAPI VPP, GPU completion, one-shot encoder probe | `nix build .#zero-vpp-probe` |
+| domains/transport | Native ICE, authenticated SSH signaling, receiver lifecycle | `nix build .#zero-transport-probes` |
+| adapters/obs | OBS import/cache/render and final read fence | `nix build .#zero-obs-plugin` |
+| adapters/flestr | same-display VAAPI/QSV provider and bounded NV12 pool | `nix build .#zero-encoder-probes` |
+| scenarios/osu-lazer | game selection, launch, authorization and diagnostic environment | `nix build .#zero-capture-launcher` |
+| scenarios/native-ice | managed sender, end-to-end gates | `nix build .#zero-native-ice-probes` |
+| verification | dependency rules and diagnostic evidence joins | `python3 splitcast-zero/verification/check-boundaries.py` |
+| research | historical experiments and evidence; never a runtime dependency | [capture evidence](research/capture/README.md) |
 
-These are responsibility and verification boundaries, not mandatory processes or crates. The original-allocation native capture PoC now supports a local OBS consumer; OBS alone encodes in that path. The earlier direct encoder consumer remains research evidence. Keep the proven DMA-BUF ownership contract and allow consumer-specific adapters. Avoid introducing a common frame ABI, bus, daemon, trait hierarchy or custom FEC in advance.
+Capture Lease IPC is local AF_UNIX/SCM_RIGHTS control, not Media Transport.
+The C wire ABI has one source in capture/lease. Its Rust client is independent
+of VAAPI and OBS. Encoding and OBS are separate lease consumers. Native ICE
+does not require OBS. The Flestr adapter uses the upstream provider and sender
+interfaces; the native-ice scenario alone assembles the independent components.
+Transport uses upstream flestr-net/core without a GPU backend.
 
-Capture admission must not be driven by unbounded downstream requests. No domain may accumulate stale work to conceal overload. Record timestamps with their clock domain; cross-host subtraction requires calibrated correspondence.
+Retain R10 original BOs, Triple-Zero and Gameplay Failure Isolation.
+[Capture contract](domains/capture/ARCHITECTURE.md) defines the ownership and
+quarantine invariants. [Native ICE procedure](scenarios/native-ice/README.md)
+defines end-to-end acceptance. No claim of physical acceptance from builds
+or mocks; physical forward progress under quarantine and safe BO reclamation
+remain open. No raw captures or private keys in the repository.
 
-## Work order
-
-1. Capture: nonblocking deadline admission on the local output-only diagnostic path.
-2. Capture: selected game toplevel, DMA-BUF, source-loss and privacy tests.
-3. Encoder: compare existing encoding/conversion mechanisms at the accepted acquisition cadence. Isolate encoder resource interference.
-4. Transport: evaluate existing flestr implementation as a candidate. Pin its source, inspect its ownership and FEC semantics, then measure private delivery. No transport adoption yet.
-5. Integrate the PoCs into private two-host streaming with capture, encoding, delivery, composition and end-to-end A/V acceptance. Product generalization follows validated integration; production activation requires separate authorization.
-
-Begin with [Capture](domains/capture/README.md). Existing R01/R04, gameplay/input/audio non-regression, Stop, source privacy and production gates remain open. A successful domain experiment is not a product acceptance.
-
-Develop is the integration branch. Use domain/capture, and later domain/encoder or domain/transport from an appropriate develop revision. Preserve history; do not merge diagnostic-only work into production. Store only reviewable source, reproducible procedures and sanitized evidence here. Never commit raw captures, secrets, personal machine aliases or private telemetry.
+The selected R10 baseline recorded 193.92 s, 0 near-black frames out of 11,633,
+and 2 OBS rendering/encoding lagged or skipped frames each on stock Mesa.
+See the historical [capture evidence](research/capture/r10/README.md) and
+[release status](RELEASE.md). Phase4ms remains archived, not a fallback.

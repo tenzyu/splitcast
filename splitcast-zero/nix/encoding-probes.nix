@@ -1,74 +1,80 @@
-{
-  lib,
-  rustPlatform,
-  pkg-config,
-  jq,
-  makeWrapper,
-  libva,
-  libdrm,
-  libvpl,
-  ffmpeg,
-  openssh,
-}: let
-  domain = ../domains/encoding;
-  adapter = domain + "/flestr-adapter";
-  transport = ../domains/capture/obs-native;
-in
-  rustPlatform.buildRustPackage {
-    pname = "splitcast-zero-encoding-probes";
-    version = "0.1.0";
-    src = lib.fileset.toSource {
-      root = ../domains;
-      fileset = lib.fileset.unions [
-        (domain + "/Cargo.toml")
-        (domain + "/Cargo.lock")
-        (domain + "/build.rs")
-        (domain + "/av_abi.c")
-        (domain + "/va_abi.c")
-        (domain + "/src")
-        (adapter + "/Cargo.toml")
-        (adapter + "/Cargo.lock")
-        (adapter + "/src")
-        (transport + "/transport.c")
-        (transport + "/transport.h")
-      ];
+{ lib, rustPlatform, pkg-config, jq, makeWrapper, libva, libdrm, libvpl, ffmpeg, openssh, probeKind ? "native-ice" }:
+let
+  root = ../.;
+  lease = ../domains/capture/lease;
+  encoding = ../domains/encoding;
+  adapter = ../adapters/flestr;
+  transport = ../domains/transport;
+  scenario = ../scenarios/native-ice;
+  rustSources = dir: [ (dir + "/Cargo.toml") (dir + "/Cargo.lock") (dir + "/src") ];
+  leaseSources = rustSources lease ++ [ (lease + "/build.rs") (lease + "/lease_protocol.c") (lease + "/lease_protocol.h") ];
+  encodingSources = rustSources encoding ++ [ (encoding + "/build.rs") (encoding + "/av_abi.c") (encoding + "/va_abi.c") ];
+  specs = {
+    native-ice = {
+      cargoRoot = "scenarios/native-ice";
+      target = "splitcast_zero_native_ice";
+      binary = "zero-native-ice-probes";
+      cargoHash = "sha256-HikzR7YhJ+dk/yynNtV9YixiVRfMPjs6Y2pqqzR2uRw=";
+      sources = leaseSources ++ encodingSources ++ rustSources adapter ++ rustSources transport ++ rustSources scenario;
+      gpu = true;
     };
-    cargoRoot = "encoding/flestr-adapter";
-    cargoHash = "sha256-3OZSO51Y4BGHANut71i81/VWbRih+KDwW2LjaFbsdsM=";
-    nativeBuildInputs = [pkg-config jq makeWrapper];
-    buildInputs = [libva libdrm libvpl ffmpeg];
-    # Only compile the existing test harness remotely. Hardware remains on
-    # the source host; no ignored test is run by the build sandbox.
-    auditable = false;
-    buildPhase = ''
-      runHook preBuild
-      cargo test --manifest-path "$cargoRoot/Cargo.toml" --release --locked --offline \
-        --lib --no-run --message-format=json-render-diagnostics > cargo-test.jsonl
-      jq -er 'select(.reason == "compiler-artifact" and .profile.test == true
-        and .target.name == "splitcast_zero_flestr" and .executable != null)
-        | .executable' cargo-test.jsonl > probe-executables
-      test "$(wc -l < probe-executables)" -eq 1
-      runHook postBuild
-    '';
-    checkPhase = ''
-      runHook preCheck
-      "$(cat probe-executables)"
-      cargo test --manifest-path encoding/Cargo.toml --release --locked --offline --features ffmpeg-probe --lib
-      runHook postCheck
-    '';
-    installPhase = ''
-      runHook preInstall
-      install -Dm755 "$(cat probe-executables)" "$out/bin/zero-encoding-probes"
-      wrapProgram "$out/bin/zero-encoding-probes" \
-        --prefix PATH : ${lib.makeBinPath [openssh]} \
+    encoder = {
+      cargoRoot = "adapters/flestr";
+      target = "splitcast_zero_flestr";
+      binary = "zero-encoder-probes";
+      cargoHash = "sha256-IRh+yrOzZw3xBsOVoWNJrloS5oegr80JnX0Icenz7Qc=";
+      sources = leaseSources ++ encodingSources ++ rustSources adapter;
+      gpu = true;
+    };
+    transport = {
+      cargoRoot = "domains/transport";
+      target = "splitcast_zero_transport";
+      binary = "zero-transport-probes";
+      cargoHash = "sha256-sIvhWDmUWwxYS9uk4jqP+w1pxASBDYe0ygOZH6qfp9A=";
+      sources = rustSources transport;
+      gpu = false;
+    };
+  };
+  spec = specs.${probeKind};
+in rustPlatform.buildRustPackage {
+  pname = "splitcast-zero-${probeKind}-probes";
+  version = "0.1.0";
+  src = lib.fileset.toSource { inherit root; fileset = lib.fileset.unions spec.sources; };
+  inherit (spec) cargoRoot cargoHash;
+  nativeBuildInputs = [ jq makeWrapper ] ++ lib.optionals spec.gpu [ pkg-config ];
+  buildInputs = lib.optionals spec.gpu [ libva libdrm libvpl ffmpeg ];
+  auditable = false;
+  buildPhase = ''
+    runHook preBuild
+    cargo test --manifest-path "$cargoRoot/Cargo.toml" --release --locked --offline \
+      --lib --no-run --message-format=json-render-diagnostics > cargo-test.jsonl
+    jq -er 'select(.reason == "compiler-artifact" and .profile.test == true
+      and .target.name == "${spec.target}" and .executable != null)
+      | .executable' cargo-test.jsonl > probe-executables
+    test "$(wc -l < probe-executables)" -eq 1
+    runHook postBuild
+  '';
+  checkPhase = ''
+    runHook preCheck
+    "$(cat probe-executables)"
+    runHook postCheck
+  '';
+  installPhase = ''
+    runHook preInstall
+    install -Dm755 "$(cat probe-executables)" "$out/bin/${spec.binary}"
+    wrapProgram "$out/bin/${spec.binary}" \
+      --prefix PATH : ${lib.makeBinPath [openssh]} ${lib.optionalString spec.gpu ''
         --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [libva libdrm libvpl]} \
         --suffix LD_LIBRARY_PATH : /run/opengl-driver/lib \
-        --set-default LIBVA_DRIVERS_PATH /run/opengl-driver/lib/dri
-      runHook postInstall
-    '';
-    meta = {
-      description = "Compiled Splitcast Zero isolated hardware test harness";
-      mainProgram = "zero-encoding-probes";
-      platforms = ["x86_64-linux"];
-    };
-  }
+        --set-default LIBVA_DRIVERS_PATH /run/opengl-driver/lib/dri''}
+    ${lib.optionalString (probeKind == "native-ice") ''
+      ln -s zero-native-ice-probes "$out/bin/zero-encoding-probes"
+    ''}
+    runHook postInstall
+  '';
+  meta = {
+    description = "Splitcast Zero ${probeKind} diagnostic harness";
+    mainProgram = spec.binary;
+    platforms = ["x86_64-linux"];
+  };
+}

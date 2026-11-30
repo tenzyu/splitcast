@@ -1,8 +1,8 @@
 final: prev:
 let
-  source = ../domains/capture/obs-native;
-  proxy = final.callPackage (source + "/proxy.nix") {};
-  plugin = final.callPackage (source + "/plugin.nix") {};
+  source = ../scenarios/osu-lazer;
+  proxy = final.callPackage ../domains/capture/wayland/proxy.nix {};
+  plugin = final.callPackage ../adapters/obs/plugin.nix {};
   launcher = final.writeShellScriptBin "osu-lazer-capture" ''
     export PATH="${final.lib.makeBinPath [ final.coreutils final.bash ]}:$PATH"
     export SDL_EGL_LIBRARY="${final.lib.getLib final.libGL}/lib/libEGL.so.1"

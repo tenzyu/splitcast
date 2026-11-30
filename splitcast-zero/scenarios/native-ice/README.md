@@ -1,0 +1,38 @@
+# Native ICE integration
+
+Owns managed sender orchestration and the end-to-end test. It connects
+Capture Lease, native Encoding/Flestr provider and Media Transport. It owns no
+producer buffer, GPU synchronization primitive or alternate transport.
+
+Build matching candidate packages on the source host:
+
+    nix build --max-jobs 0 .#zero-capture-launcher --out-link result-capture
+    nix build --max-jobs 0 .#zero-native-ice-probes --out-link result-ice
+    ./result-capture/bin/osu-lazer-capture
+
+Use the pinned `flestr` CLI on the receiver host. Keep OBS closed on the
+source; use an isolated replay/menu session. Exchange only Noise public keys.
+The sender requires:
+- ZC_SIGNAL_PEER: authenticated Tailnet IPv4 for SSH only.
+- ZC_ICE_BIND and ZC_PEER_ICE_BIND: explicit RFC1918 IPv4 addresses.
+- ZC_STUN: explicitly chosen non-Tailnet IPv4:port.
+- ZC_PEER_RECEIVER: absolute path of pinned flestr-receiver on receiver host.
+- ZC_KEY_FILE and ZC_PEER_KEY_FILE: private/public Noise key files.
+
+The receiver reads local.key and peer.pub from ~/.local/share/splitcast-zero.
+Use the existing trusted SSH host keys. Attach a single NUT consumer on
+127.0.0.1:4570 at the receiver. No public listener, persistent activation or
+ordinary gameplay.
+
+    ZC_ISOLATED_PROBE=1 ZC_MANAGED_SECONDS=30 LIBVA_DRIVER_NAME=iHD ./result-ice/bin/zero-native-ice-probes isolated_vaapi_ice_probe --ignored --nocapture
+
+`isolated_vaapi_managed_probe` is the independent managed loopback scenario
+with no WAN. The old `zero-encoding-probes` package/binary aliases the Native
+ICE scenario for existing operator scripts; use the explicit new names.
+
+Acceptance requires a 30 s clean decoded recording, synchronized VPP >0,
+released NV12 pool 2/2, authenticated receiver drain and no quarantine.
+Collect actual receiver logs and recording; End ACK is not playout evidence.
+Then test bounded quarantine and gameplay forward progress in an isolated
+fault-injection session. Triple-Zero, physical failure isolation and BO
+reclamation remain open. [Prior adapter evidence](../../research/flestr-baseline.md).

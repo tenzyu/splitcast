@@ -1,30 +1,18 @@
-# Capture — demand-driven acquisition
+# Capture
 
-**Original-allocation OBS trial (2026-11-30):** [obs-native](obs-native/README.md) recorded successfully on neko5. SDR correction and single-terminal workflow await physical verification; Phase4ms remains the fallback.
+[Ownership and failure contract](ARCHITECTURE.md).
 
-**Current direction:** [Research contract revision 2](RESEARCH-CONTRACT.md) supersedes the fixed scheduler choice below; [A/B comparison](COMPARE.md). Keep the initial candidate as a baseline.
+- `lease/` owns the C wire ABI, Rust lease client, broker pin state and
+  protocol/broker tests. No compositor, OBS, encoder or WAN dependency.
+- `wayland/` owns producer connection, surface selection, buffer forwarding
+  and deferred release. It takes an explicit app ID and producer command.
+  The osu-lazer scenario supplies both. Neither component launches OBS.
 
-Status: design and source-level candidate; physical acceptance open.
+Run independently from the repository root:
 
-Scope: first establish local laziness evidence, then selected-game capture. Output capture is diagnostic only and never a fallback. Do not change Jay, activate services, expand privileges or publish media.
+    bash splitcast-zero/domains/capture/lease/tests/run.sh
+    cargo test --locked --offline --manifest-path splitcast-zero/domains/capture/lease/Cargo.toml
+    nix build .#zero-capture-proxy
 
-## Prior evidence
-
-Operator-reported observations, 2026-11-28, not raw telemetry: encoder limit 1 fps still yielded 4,649 capture request matches in 15 s (~310/s); completion parsing was inconclusive. An 8 ms blocking sleep before surface allocation supported Draw 480 ± 10 Hz versus 300 ± 30 Hz at 0 ms. Local recording yielded 3,614 frames at 59.25 fps. The blocking sleep is rejected as a production mechanism.
-
-Source: [wl-screenrec v0.3.2](https://github.com/rosalyntg/wl-screenrec/tree/73b589070f03b47d144ad16de5b65c611d037cea). Completion immediately allocates the next frame, and encoder max-fps acts after copying. Nixpkgs revision e21fec321d73511849707a7585e4ea155ee4bf40 provides version 0.3.2. Jay [v1.15.0 presentation](https://github.com/mahkoh/jay/blob/cc66acd1342d7f852d7e20120a54f19326447224/src/backends/metal/present.rs#L184-L319) supports asynchronous page flips; its [capture session](https://github.com/mahkoh/jay/blob/cc66acd1342d7f852d7e20120a54f19326447224/src/ifs/ext_image_copy/ext_image_copy_capture_session_v1.rs#L223-L256) performs copies only for pending capture. The running host advertises ext-image-copy-capture, foreign-toplevel source and DMA-BUF globals. Installed source identity and actual successful copy frequency remain unverified.
-
-## Contract
-
-- Preserve existing capture behavior unless an explicit experimental acquisition rate is supplied.
-- Reuse the existing event loop and frame state. Admission happens before RGB allocation, mapping and copy submission.
-- One in-flight copy. Absolute monotonic deadlines at 60 Hz, skip expired slots; no catch-up queue or blocking sleep.
-- Terminal source events and Stop prevent new admission. Physical release, failure, format renegotiation and actual signal handling remain separate tests.
-- Count request submissions, ready/failed callbacks and expired slots separately. These do not prove GPU completion or output uniqueness.
-- Do not conflate acquisition admission and the encoder-side temporal selection limiter.
-
-## Acceptance
-
-Use warmed-up, matched OFF/ON/OFF runs of 180 s per phase with repeated trials, same replay and game configuration. Draw 480 Hz, existing gameplay p99 increment <= 1 ms, input and audio non-regression and Direct Scanout remain required. Update P05 >= 90% of matched OFF is provisional. Measure actual acquisition requests, unique output frames, PTS gaps, freshness, temperature/power and throttling. Missing data are OPEN. Local recordings require explicit operator selection and stay outside the repository. A null muxer is the initial local diagnostic.
-
-Later, require explicit game toplevel identity, fail-closed source loss, no desktop fallback, then encoder and transport experiments. Preserve existing R01/R04 and production gates.
+The no-read probe is `nix run .#zero-capture-lease` in an explicitly authorized
+isolated producer session. It is not a physical performance test.
