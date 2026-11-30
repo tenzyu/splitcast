@@ -221,7 +221,7 @@ fn managed_probe(remote:bool) -> Result<()> {
     })();
     if let Err(e)=result {
         if let Some(receiver)=&mut remote_receiver { receiver.request_abort(); }
-        eprintln!("VPP_COMPLETION fast_verified={}",source.vpp.fast_completions());
+        eprintln!("VPP_COMPLETION synchronized={}",source.vpp.synchronized_completions());
         let _=video.try_unavailable();
         let _=handle.abort().wait_timeout(Duration::from_secs(6));
         if let Some(rx)=&rx {let _=rx.abort().wait_timeout(Duration::from_secs(6));}
@@ -245,7 +245,7 @@ fn managed_probe(remote:bool) -> Result<()> {
     } else {
         println!("ICE_RECEIVED unobservable_on_sender=true");
     }
-    println!("VPP_COMPLETION fast_verified={}",source.vpp.fast_completions());
+    println!("VPP_COMPLETION synchronized={}",source.vpp.synchronized_completions());
     println!("MANAGED_ENCODER_STATUS {:?}",handle.video_encoder_status().snapshot());
     println!("MANAGED_TIMING vpp_p50_p95_max_ns={:?} request_p50_p95_max_ns={:?} budget_already_due={budget_late} published_after_due={publish_late}",
         percentiles(vpp_times),percentiles(request_times));

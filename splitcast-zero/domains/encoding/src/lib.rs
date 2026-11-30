@@ -45,10 +45,13 @@ unsafe extern "C" {
     fn zc_now_ns() -> u64;
     fn zc_connect(path: *const c_char) -> i32;
     fn zc_request_frame(s: i32, session: u64, generation: u64, deadline_ns: u64) -> i32;
+    fn zc_request_frame_sync(s: i32, session: u64, generation: u64, deadline_ns: u64) -> i32;
     fn zc_receive(s: i32, frame: *mut Frame, fd: *mut i32, deadline_ns: u64) -> i32;
     fn zc_no_read(s: i32) -> i32;
     fn zc_begin_read(s: i32) -> i32;
     fn zc_done(s: i32, fence: i32) -> i32;
+    #[cfg(any(feature = "vaapi", test))]
+    fn zc_done_sync(s: i32) -> i32;
     fn zc_pin_alive(s: i32) -> i32;
 }
 
@@ -124,6 +127,20 @@ impl Epoch {
     pub fn acquire(self: &Arc<Self>, previous: Option<&Frame>, deadline_ns: u64)
         -> io::Result<Option<Offered>>
     {
+        self.acquire_mode(previous, deadline_ns, false)
+    }
+
+    /// Opt in to the synchronous completion capability. An old broker
+    /// rejects the request before R; never silently downgrade.
+    pub fn acquire_synchronized(self: &Arc<Self>, previous: Option<&Frame>, deadline_ns: u64)
+        -> io::Result<Option<Offered>>
+    {
+        self.acquire_mode(previous, deadline_ns, true)
+    }
+
+    fn acquire_mode(self: &Arc<Self>, previous: Option<&Frame>, deadline_ns: u64, synchronized: bool)
+        -> io::Result<Option<Offered>>
+    {
         if !self.is_current() { return Err(revoked()); }
         let start = now_ns();
         if start == 0 || deadline_ns <= start || deadline_ns - start > MAX_WAIT_NS {
@@ -140,7 +157,11 @@ impl Epoch {
         let (session, generation) = previous.map_or((0, 0), |f| (f.session, f.generation));
         let mut frame = Frame::default();
         let mut fd = -1;
-        let got = if unsafe { zc_request_frame(raw, session, generation, deadline_ns) } == 0 {
+        let requested = unsafe {
+            if synchronized { zc_request_frame_sync(raw, session, generation, deadline_ns) }
+            else { zc_request_frame(raw, session, generation, deadline_ns) }
+        };
+        let got = if requested == 0 {
             unsafe { zc_receive(raw, &mut frame, &mut fd, deadline_ns) }
         } else { -1 };
         // zc_receive owns validation and closes invalid ancillary FDs.
@@ -156,7 +177,7 @@ impl Epoch {
             return if authorized { Ok(None) } else { Err(revoked()) };
         }
         Ok(Some(Offered {
-            lease: Some(Lease { conn, dmabuf: dmabuf.unwrap(), frame, epoch: self.clone() }),
+            lease: Some(Lease { conn, dmabuf: dmabuf.unwrap(), frame, epoch: self.clone(), synchronized }),
             deadline_ns,
         }))
     }
@@ -167,6 +188,7 @@ struct Lease {
     dmabuf: OwnedFd,
     frame: Frame,
     epoch: Arc<Epoch>,
+    synchronized: bool,
 }
 
 impl Lease {
@@ -187,6 +209,8 @@ impl Offered {
         &self.lease.as_ref().expect("live offer").frame
     }
 
+    #[cfg(feature = "vaapi")]
+    pub(crate) fn synchronized(&self) -> bool { self.lease.as_ref().expect("live offer").synchronized }
     pub fn begin(mut self) -> io::Result<Reading> {
         let lease = self.lease.as_ref().expect("live offer");
         if !lease.current() { return Err(revoked()); }
@@ -209,9 +233,9 @@ impl Drop for Offered {
 }
 
 /// R was sent. No C path exists in this state. If the caller abandons this
-/// lease, the socket closes and R10 fails closed rather than forwarding a
-/// fabricated release. Revocation does not remove the duty to finish reads.
-#[must_use = "submit a real final GPU completion fence or fail closed"]
+/// lease, the socket closes and the broker quarantines rather than forwarding
+/// a fabricated release. Revocation does not remove the duty to finish reads.
+#[must_use = "prove final GPU completion or quarantine the lease"]
 pub struct Reading {
     lease: Lease,
 }
@@ -239,6 +263,23 @@ impl Reading {
     pub unsafe fn finish(self, fence: BorrowedFd<'_>) -> io::Result<()> {
         if unsafe { zc_done(self.lease.conn.as_raw_fd(), fence.as_raw_fd()) } != 0 {
             return Err(io::Error::new(ErrorKind::BrokenPipe, "R10 fence transfer failed; fail closed"));
+        }
+        Ok(())
+    }
+
+    /// A negotiated, trusted synchronous consumer has completed every GPU
+    /// read and destroyed the import. No future use may be submitted.
+    /// This is not a synthetic sync_file and is not available to legacy leases.
+    /// # Safety
+    /// Caller must have successful backend synchronization for all reads of
+    /// this BO, and must not retain any asynchronous native reader.
+    #[cfg(any(feature = "vaapi", test))]
+    pub(crate) unsafe fn finish_synchronized(self) -> io::Result<()> {
+        if !self.lease.synchronized {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "synchronous completion was not negotiated"));
+        }
+        if unsafe { zc_done_sync(self.lease.conn.as_raw_fd()) } != 0 {
+            return Err(io::Error::new(ErrorKind::BrokenPipe, "synchronous completion transfer failed; quarantine"));
         }
         Ok(())
     }
@@ -273,7 +314,7 @@ mod tests {
             let offer = Offered {
                 lease: Some(Lease { conn: client.into(),
                     dmabuf: File::open("/dev/null").unwrap().into(),
-                    frame: Frame::default(), epoch: self.epoch() }),
+                    frame: Frame::default(), epoch: self.epoch(), synchronized: false }),
                 deadline_ns: now_ns() + 1_000_000_000,
             };
             (offer, peer)
@@ -326,6 +367,22 @@ mod tests {
         let mut bytes = Vec::new();
         peer.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"R");
+    }
+
+    #[test]
+    fn synchronous_completion_requires_negotiated_lease() {
+        let f = Fixture::new();
+        let (offer, mut peer) = f.offer();
+        assert!(unsafe { offer.begin().unwrap().finish_synchronized() }.is_err());
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"R");
+        let (mut offer, mut peer) = f.offer();
+        offer.lease.as_mut().unwrap().synchronized = true;
+        unsafe { offer.begin().unwrap().finish_synchronized().unwrap(); }
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"RS");
     }
 
     #[test]

@@ -10,7 +10,7 @@ let
     export OSU_GRAPHICS_RENDERER=gl
     export OSU_GRAPHICS_SURFACE=OpenGL
     export ZC_ALLOW_STOCK_POOL=1
-    export ZC_TRACE=0
+    export ZC_TRACE="''${ZC_TRACE:-0}"
     export ZC_OBS_PROXY="${final.lib.getExe proxy}"
     case "''${1:-}" in
       "") exec ${final.bash}/bin/bash ${source}/launch.sh auto ;;

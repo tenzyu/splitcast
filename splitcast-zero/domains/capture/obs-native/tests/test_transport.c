@@ -15,10 +15,11 @@ static int connect_request(const char *path) {
     assert(s >= 0 && zc_request_frame(s, 0, 0, zc_now_ns() + ZC_WAIT_MS * UINT64_C(1000000)) == 0);
     return s;
 }
-static int offer(void) {
+static int offer_mode(uint32_t flags) {
     struct zc_request req;
     int s = zc_accept(listener, &req);
     if (s < 0) return -1;
+    assert(req.reserved == flags);
     struct zc_frame f = {.session = 42, .generation = 1, .device = st.st_dev, .inode = st.st_ino,
         .commit_ns = zc_now_ns(), .modifier = ZC_MODIFIER, .width = ZC_WIDTH, .height = ZC_HEIGHT,
         .stride = ZC_STRIDE, .format = ZC_FORMAT, .version = ZC_WIRE_VERSION};
@@ -26,6 +27,7 @@ static int offer(void) {
     if (zc_offer(s, file, &f)) { close(s); return -1; }
     return s;
 }
+static int offer(void) { return offer_mode(0); }
 static void *cancel(void *arg) {
     int s = *(int *)arg;
     struct zc_frame f;
@@ -56,6 +58,20 @@ int main(void) {
     s = connect_request(path); l = offer(); assert(l >= 0);
     assert(zc_receive(s, &f, &fd, zc_now_ns() + ZC_WAIT_MS * UINT64_C(1000000)) == 1); close(fd);
     assert(zc_begin_read(s) == 0); close(s); assert(zc_finish(l) == -1);
+    /* Legacy F-only requests must reject S; S without R must never release. */
+    s = connect_request(path); l = offer(); assert(l >= 0);
+    assert(zc_receive(s, &f, &fd, zc_now_ns() + ZC_WAIT_MS * UINT64_C(1000000)) == 1); close(fd);
+    assert(!zc_begin_read(s) && !zc_done_sync(s)); close(s); assert(zc_finish(l) == -1);
+    for (int mode = 0; mode < 3; mode++) {
+        s = zc_connect(path); assert(s >= 0);
+        assert(!zc_request_frame_sync(s, 0, 0, zc_now_ns() + ZC_WAIT_MS * UINT64_C(1000000)));
+        l = offer_mode(ZC_REQUEST_SYNC_COMPLETION); assert(l >= 0);
+        assert(zc_receive(s, &f, &fd, zc_now_ns() + ZC_WAIT_MS * UINT64_C(1000000)) == 1); close(fd);
+        if (mode != 1) assert(!zc_begin_read(s));
+        if (mode != 2) assert(!zc_done_sync(s));
+        close(s);
+        assert(zc_finish_mode(l, ZC_REQUEST_SYNC_COMPLETION) == (mode == 0 ? 2 : -1));
+    }
     s = connect_request(path); assert(zc_no_read(s) == 0); close(s); assert(offer() < 0);
     for (int i = 0; i < 200; i++) {
         s = connect_request(path); l = offer(); assert(l >= 0);

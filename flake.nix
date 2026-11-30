@@ -6,6 +6,7 @@
     system = "x86_64-linux";
     pkgs = nixpkgs.legacyPackages.${system};
     splitcast = pkgs.callPackage ./packages/splitcast-rs {};
+    zero = (import ./splitcast-zero/nix/overlay.nix) pkgs pkgs;
     studio = pkgs.callPackage ./packages/splitcast-studio {};
     voicevoxPkgs = import nixpkgs {
       inherit system;
@@ -23,6 +24,7 @@
       inherit splitcast;
       flestr = pkgs.callPackage ./splitcast-zero/nix/flestr.nix {};
       zero-encoding-probes = pkgs.callPackage ./splitcast-zero/nix/encoding-probes.nix {};
+      zero-capture-launcher = zero.osu-lazer-capture;
       splitcast-rs-core = splitcast;
       splitcast-web = splitcast;
       splitcast-obs = splitcast.obs;

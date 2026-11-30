@@ -16,7 +16,7 @@ fn main() -> io::Result<()> {
     let encode = args.get(3).is_some_and(|arg| arg == "--encode");
     if (args.len() != 3 && !(args.len() == 4 && encode)) || args[1] != "--isolated-game" {
         return Err(io::Error::new(ErrorKind::InvalidInput,
-            "usage: vpp-probe --isolated-game /dev/dri/renderD128 [--encode]; close OBS first; a post-R fault may stop the capture/game process"));
+            "usage: vpp-probe --isolated-game /dev/dri/renderD128 [--encode]; close OBS first; a post-R fault can quarantine an original BO; gameplay survival is not yet physically accepted"));
     }
     if encode && !cfg!(feature = "ffmpeg-probe") {
         return Err(io::Error::new(ErrorKind::Unsupported, "build with --features ffmpeg-probe"));
@@ -27,7 +27,7 @@ fn main() -> io::Result<()> {
     let (mut major, mut minor) = (0, 0);
     check("vaInitialize", unsafe { vaInitialize(d, &mut major, &mut minor) })?;
     let result = probe(d, encode);
-    // On a post-R error the R10 broker fails closed; terminate this process.
+    // On a post-R error the broker quarantines; terminate this consumer.
     if result.is_ok() { check("vaTerminate", unsafe { vaTerminate(d) })?; }
     result
 }
@@ -41,12 +41,12 @@ fn probe(d: *mut c_void, encode: bool) -> io::Result<()> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "XDG_RUNTIME_DIR"))?;
     let epoch = Epoch::open(PathBuf::from(runtime).join("splitcast-zero-obs"))?;
-    let Some(offer) = epoch.acquire(None, now_ns() + 6_000_000)? else {
+    let Some(offer) = epoch.acquire_synchronized(None, now_ns() + 6_000_000)? else {
         unsafe { output.destroy(d)?; }
         return Err(io::Error::new(ErrorKind::WouldBlock, "no R10 grant; no GPU read"));
     };
     let e = unsafe { vpp.convert(offer, &output)? };
-    println!("VPP_PROBE session={} generation={} visible={}x{} coded={}x{} writer_fence=0->1 elapsed_ns={} epoch_current={}",
+    println!("VPP_PROBE session={} generation={} visible={}x{} coded={}x{} completion=vaapi_synchronized elapsed_ns={} epoch_current={}",
         e.frame.session, e.frame.generation, e.frame.width, e.frame.height,
         CODED.0, CODED.1, e.elapsed_ns, e.epoch_current && epoch.is_current());
     #[cfg(feature = "ffmpeg-probe")]

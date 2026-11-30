@@ -28,14 +28,16 @@ static void setup(const char *dir) {
         assert(slots[i] >= 0); close(fd);
     }
 }
-static int demand(uint64_t session, uint64_t generation, struct zc_frame *frame) {
+static int demand_mode(uint64_t session, uint64_t generation, struct zc_frame *frame, int sync) {
     uint64_t deadline = zc_now_ns() + ZC_WAIT_MS * UINT64_C(1000000);
     int s = zc_connect(path);
-    assert(s >= 0 && !zc_request_frame(s, session, generation, deadline));
+    assert(s >= 0);
+    assert(!(sync ? zc_request_frame_sync(s, session, generation, deadline) : zc_request_frame(s, session, generation, deadline)));
     int fd = -1;
     if (zc_receive(s, frame, &fd, deadline) != 1) { (void)zc_no_read(s); close(s); return -1; }
     assert(fd >= 0 && zc_pin_alive(s)); close(fd); return s;
 }
+static int demand(uint64_t session, uint64_t generation, struct zc_frame *frame) { return demand_mode(session, generation, frame, 0); }
 static void cancel(int s) { assert(s >= 0 && !zc_no_read(s)); close(s); }
 static void notification(int n) {
     struct pollfd p = {.fd = wake[n], .events = POLLIN};
@@ -100,40 +102,82 @@ static void run(const char *dir) {
     assert(!zc_broker_active()); no_notification(0);
     assert(!zc_broker_release_ready(a)); /* never release a destroyed object */
     assert(zc_broker_disable() == 0);
-    assert(!zc_broker_publish(c, 15, zc_now_ns()));
+    assert(zc_broker_publish(c, 15, zc_now_ns()) == 1);
     assert(demand(0, 0, &f) < 0);
     for (int i = 0; i < 3; i++) { assert(!zc_broker_unregister(slots[i])); close(wake[i]); }
     zc_broker_summary();
     puts("PASS: deferred release, distinct wake targets, exactly-once forwarding, two-pin cap, strict freshness, disarm");
     fflush(stdout); _exit(0);
 }
-static void fatal(const char *dir, int mode) {
+static void isolation(const char *dir, int mode) {
     alarm(10); setup(dir);
     assert(!zc_broker_publish(slots[0], 1, zc_now_ns()));
-    struct zc_frame f; int s = demand(0, 0, &f); assert(s >= 0);
+    struct zc_frame f; int sync = mode >= 2;
+    int s = demand_mode(0, 0, &f, sync); assert(s >= 0);
     assert(!zc_begin_read(s));
     assert(zc_broker_retire(slots[0]) == 1);
-    /* A legitimate retained read pin is not limited by the old per-draw watchdog. */
+    assert(!zc_broker_publish(slots[1], 2, zc_now_ns()));
+    if (sync) {
+        assert(demand_mode(0, 0, &f, 1) < 0);
+        assert(demand(0, 0, &f) < 0);
+        assert(zc_broker_active() == 1);
+    } else {
+        assert(demand_mode(0, 0, &f, 1) < 0);
+    }
+    /* Normal synchronous completion releases exactly once. */
+    if (mode == 2) {
+        assert(!zc_done_sync(s)); close(s); notification(0);
+        assert(!zc_broker_disabled() && !zc_broker_active());
+        int next = demand(0, 0, &f); assert(next >= 0 && f.generation == 2);
+        cancel(next); puts("PASS: negotiated completion, exclusive single pin, legacy resume"); fflush(stdout); _exit(0);
+    }
+    /* Legacy retained read is not constrained by synchronous watchdog. */
     if (mode == 1) { usleep((ZC_WATCHDOG_MS + 200) * 1000); assert(zc_broker_pinned(slots[0])); assert(zc_pin_alive(s)); }
     if (mode == 0) { int fd = open("/dev/null", O_RDONLY); assert(fd >= 0 && !zc_done(s, fd)); close(fd); }
-    close(s);
-    /* Neither missing nor invalid completion may notify release. */
-    struct pollfd p = {.fd = wake[0], .events = POLLIN};
-    assert(poll(&p, 1, 3000) == 0); _exit(99);
+    /* Mode 4 leaves the synchronous consumer connected through the timeout. */
+    if (mode == 5) {
+        /* The consumer endpoint is held by a distinct process that dies
+         * after R. The parent relinquishes its copy before SIGKILL. */
+        int ready[2]; assert(!pipe(ready));
+        pid_t child = fork(); assert(child >= 0);
+        if (!child) {
+            close(ready[0]);
+            if (write(ready[1], "x", 1) != 1) _exit(91);
+            close(ready[1]);
+            for (;;) pause();
+        }
+        close(ready[1]); char byte; assert(read(ready[0], &byte, 1) == 1); close(ready[0]);
+        close(s); assert(!kill(child, SIGKILL));
+        int status; assert(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    } else if (mode != 4) close(s);
+    for (int i = 0; i < 4000 && !zc_broker_disabled(); i++) usleep(1000);
+    assert(zc_broker_disabled() && zc_broker_active() == 1);
+    if (mode == 4) close(s);
+    char blocked[108]; snprintf(blocked, sizeof(blocked), "%s/BLOCKED", dir);
+    assert(access(arm, F_OK) == -1 && access(blocked, F_OK) == 0);
+    assert(zc_broker_pinned(slots[0]) && !zc_broker_release_ready(slots[0])); no_notification(0);
+    assert(zc_broker_publish(slots[1], 3, zc_now_ns()) == 1);
+    assert(demand(0, 0, &f) < 0);
+    /* Other BOs still follow immediate ordinary producer release. */
+    assert(zc_broker_retire(slots[1]) == 0);
+    assert(zc_broker_unregister(slots[0]) == 1);
+    assert(zc_broker_active() == 1); no_notification(0);
+    zc_broker_summary();
+    puts("PASS: capture-only quarantine; proxy alive, no false release or new admission"); fflush(stdout); _exit(0);
 }
 static void scenario(int mode) {
     char dir[] = "/tmp/zc-pins.XXXXXX"; assert(mkdtemp(dir));
     pid_t p = fork(); assert(p >= 0);
-    if (!p) { if (mode < 0) run(dir); else fatal(dir, mode); }
+    if (!p) { if (mode < 0) run(dir); else isolation(dir, mode); }
     int status; assert(waitpid(p, &status, 0) == p);
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == (mode < 0 ? 0 : 1));
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     char file[108];
-    for (const char *const *n = (const char *const[]){"socket", "ARM", "bo0", "bo1", "bo2", NULL}; *n; n++) {
+    for (const char *const *n = (const char *const[]){"socket", "ARM", "BLOCKED", "bo0", "bo1", "bo2", NULL}; *n; n++) {
         snprintf(file, sizeof(file), "%s/%s", dir, *n); unlink(file);
     }
     assert(!rmdir(dir));
 }
 int main(void) {
-    scenario(-1); scenario(0); scenario(1);
-    puts("PASS: invalid/missing completion fails closed; retained read outlives per-draw watchdog");
+    scenario(-1); scenario(0); scenario(1); scenario(2); scenario(3); scenario(4); scenario(5);
+    puts("PASS: invalid/missing/timeout completion isolates capture; retained legacy read outlives watchdog");
 }

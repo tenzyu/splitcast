@@ -120,11 +120,11 @@ impl Shared {
         }
         let generation = self.next();
         let commit_ns = unsafe { zc_now_ns() };
-        if unsafe { zc_broker_publish(allocation.slot, generation, commit_ns) } < 0 {
-            eprintln!("FATAL reattach of leased allocation");
-            exit(1);
+        match unsafe { zc_broker_publish(allocation.slot, generation, commit_ns) } {
+            0 => Some(generation),
+            1 => { self.stop_locked(&mut s, false); None }
+            _ => { eprintln!("FATAL reattach of leased allocation"); exit(1); }
         }
-        Some(generation)
     }
     pub fn note_plane(&self, key: Key) -> bool {
         let mut s = self.0.state.lock().unwrap();

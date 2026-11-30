@@ -74,13 +74,19 @@ static int receive_packet(int sock,void *p,size_t n,int *fd){
     return 0;
 }
 _Static_assert(sizeof(struct zc_request) == 32, "request wire ABI");
-int zc_request_frame(int s, uint64_t session, uint64_t generation, uint64_t deadline_ns) {
+static int request_frame(int s, uint64_t session, uint64_t generation, uint64_t deadline_ns, uint32_t flags) {
     uint64_t now = zc_now_ns();
     if (deadline_ns <= now || deadline_ns - now > ZC_WAIT_MS * UINT64_C(1000000) ||
         (!!session != !!generation)) return -1;
     struct zc_request req = {session, generation, deadline_ns,
-                             ZC_WIRE_VERSION, 0};
+                             ZC_WIRE_VERSION, flags};
     return send_packet(s, &req, sizeof(req), -1);
+}
+int zc_request_frame(int s, uint64_t session, uint64_t generation, uint64_t deadline_ns) {
+    return request_frame(s, session, generation, deadline_ns, 0);
+}
+int zc_request_frame_sync(int s, uint64_t session, uint64_t generation, uint64_t deadline_ns) {
+    return request_frame(s, session, generation, deadline_ns, ZC_REQUEST_SYNC_COMPLETION);
 }
 int zc_accept(int listener, struct zc_request *req) {
     int s = accept4(listener, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
@@ -90,7 +96,7 @@ int zc_accept(int listener, struct zc_request *req) {
     int r = receive_packet(s, req, sizeof(*req), &fd);
     if (fd >= 0) close(fd);
     uint64_t now = zc_now_ns();
-    if (r || fd >= 0 || req->version != ZC_WIRE_VERSION || req->reserved || (!!req->session != !!req->generation) ||
+    if (r || fd >= 0 || req->version != ZC_WIRE_VERSION || (req->reserved & ~ZC_REQUEST_SYNC_COMPLETION) || (!!req->session != !!req->generation) ||
         req->deadline_ns < now || req->deadline_ns - now > ZC_WAIT_MS * UINT64_C(1000000)) {
         close(s);return -1;
     }
@@ -137,6 +143,7 @@ int zc_receive(int s, struct zc_frame *f, int *fd, uint64_t deadline_ns) {
 int zc_no_read(int s){return send_packet(s,"C",1,-1);}
 int zc_begin_read(int s){return send_packet(s,"R",1,-1);}
 int zc_done(int s,int fence){return fence>=0?send_packet(s,"F",1,fence):-1;}
+int zc_done_sync(int s){return send_packet(s,"S",1,-1);}
 int zc_pin_alive(int s) {
     char c; ssize_t r;
     do { r=recv(s,&c,1,MSG_PEEK|MSG_DONTWAIT); } while(r<0 && errno==EINTR);
@@ -148,7 +155,7 @@ static int receive_control(int s,char *c,int *fd,int timeout){
     if(r<=0)return -1;
     return receive_packet(s,c,1,fd);
 }
-int zc_finish(int lease){
+int zc_finish_mode(int lease, uint32_t flags){
     char c=0;int fd=-1,result=-1;
     int r=receive_control(lease,&c,&fd,ZC_WATCHDOG_MS);
     /* A cooperative receiver MUST consume the sole outbound packet and enqueue R
@@ -157,12 +164,21 @@ int zc_finish(int lease){
        EOF/reset before R is therefore a no-read cancellation, not a release timeout. */
     if(r==-2 || (r==0 && c=='C' && fd<0))result=0;
     else if(r==0 && c=='R' && fd<0){
-        if(receive_control(lease,&c,&fd,-1)==0 && c=='F' && fd>=0 && wait_read(fd,POLLIN,ZC_WATCHDOG_MS)==1){
-            struct sync_file_info info={0};
-            if(ioctl(fd,SYNC_IOC_FILE_INFO,&info)==0 && info.status==1)result=1;
+        const bool sync = flags == ZC_REQUEST_SYNC_COMPLETION;
+        /* A synchronous conversion has a bounded response time; timeout
+           quarantines the BO, never proves completion. Retained legacy OBS
+           reads remain unbounded until final F. */
+        if(receive_control(lease,&c,&fd,sync ? ZC_WATCHDOG_MS : -1)==0) {
+            if(sync && c=='S' && fd<0) result=2;
+            else if(c=='F' && fd>=0 && wait_read(fd,POLLIN,ZC_WATCHDOG_MS)==1){
+                struct sync_file_info info={0};
+                if(ioctl(fd,SYNC_IOC_FILE_INFO,&info)==0 && info.status==1)result=1;
+            }
         }
     }
     if(fd>=0)close(fd);
     close(lease);
     return result;
 }
+
+int zc_finish(int lease){return zc_finish_mode(lease,0);}

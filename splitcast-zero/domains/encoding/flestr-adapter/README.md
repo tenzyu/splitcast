@@ -60,7 +60,7 @@ packet capture. No receiver playout claim from sender End ACK alone.
 
 ## Design boundaries
 
-Preserve R10 original RGB DMA-BUF lease and real completion fence, native
+Preserve R10 original RGB DMA-BUF lease and negotiated synchronous VPP completion, native
 same-display VPP/VAAPI, two reusable NV12 slots, existing flestr cadence,
 admission, feedback and transport. VideoTickBudget is advisory, not an
 irrevocable reservation. Negotiate the explicit VAAPI provider with the upstream VideoMode::with_provider API; fixed-rate remains the loopback default;
@@ -85,3 +85,6 @@ The same `flestr` package runs on neko7; no Cargo install, extra staging
 workspace, host activation or system service. Use the existing Tailnet
 and authenticated peer instructions. Do not run hardware tests in Nix
 builds or with ordinary gameplay. Physical acceptance of this revision remains an operator-run gate.
+
+
+Native VPP requires the matching zero-capture-launcher and negotiated synchronous completion from the candidate revision. Do not use the installed stable capture launcher for this probe. No driver patch or synthetic fence. Consumer failure quarantines at most one original RGB BO and stops capture; physical gameplay survival and safe retirement remain open.

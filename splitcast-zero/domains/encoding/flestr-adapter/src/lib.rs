@@ -159,7 +159,7 @@ impl Source {
         // No external Weak reference exists and no caller can acquire one.
         let Some(slot) = self.slots.iter().find(|slot| Arc::strong_count(slot) == 1 && !slot.uncertain.load(Ordering::Acquire)).cloned()
             else { return Ok(Capture::PoolBusy) };
-        let Some(offer) = self.epoch.acquire(self.previous.as_ref(), deadline_ns)?
+        let Some(offer) = self.epoch.acquire_synchronized(self.previous.as_ref(), deadline_ns)?
             else { return Ok(Capture::NoOffer) };
         let evidence = match unsafe { self.vpp.convert(offer, slot.surface()) } {
             Ok(evidence) => evidence,
@@ -274,7 +274,7 @@ mod tests {
         }
         let (evidence, capture_id, frame) = captured.context("NO_GRANT: no GPU read; inconclusive")?;
         ensure!(source.epoch.is_current(), "source lost before encode");
-        println!("R10_VPP_OK session={} generation={} capture_id={} vpp_ns={} writer_fence=0->1",
+        println!("R10_VPP_OK session={} generation={} capture_id={} vpp_ns={} completion=vaapi_synchronized",
             evidence.frame.session, evidence.frame.generation, capture_id, evidence.elapsed_ns);
         let (tx, rx) = mpsc::sync_channel(1);
         encoder.submit(EncoderSubmission {
