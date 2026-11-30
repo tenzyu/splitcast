@@ -106,15 +106,17 @@ impl Source {
         Ok(Self { vpp, display, slots, epoch, previous: None, next_id: 1, terminal: false, backend })
     }
 
-    /// Pass this to SenderMedia.video and use spawn_live_capture with the
-    /// upstream registry. Reject fallback to CPU or a different adapter.
-    pub fn video_mode(&self, config: VideoConfig) -> Result<VideoMode> {
+    /// Negotiate the native provider before starting the managed sender.
+    pub fn video_mode(&self, config: VideoConfig, layout: flestr::media::VideoLayout,
+                      adaptive: bool) -> Result<VideoMode> {
         ensure!(config.backend == BackendChoice::Require(self.backend),
             "native R10 adapter requires explicit backend, no fallback");
-        let target: Arc<dyn EncodeTarget> = if self.backend==av_provider::BACKEND {
-            Arc::new(av_provider::Target(self.display.clone()))
-        } else { Arc::new(Target(self.display.clone())) };
-        Ok(VideoMode::BuiltIn { config, target })
+        if self.backend == av_provider::BACKEND {
+            return Ok(VideoMode::with_provider(config, layout,
+                Arc::new(av_provider::Target(self.display.clone())),
+                av_provider::provider(self.display.clone(), adaptive))?);
+        }
+        Ok(VideoMode::BuiltIn { config, target: Arc::new(Target(self.display.clone())) })
     }
 
     /// Execute a single caller-supplied opportunity. deadline_ns belongs to

@@ -14,7 +14,7 @@ base64 = "0.22"
 getrandom = "0.4"
 serde_json = "1"
 splitcast-zero-encoding = { path = "..", features = ["ffmpeg-probe"] }
-flestr = { git = "https://git.yuki.rs/yuki/flestr.git", rev = "9f61540f41ce53fc9e4ffbd00c5ff1b069e2f9fc", default-features = false, features = ["qsv", "live-capture"] }
-flestr-core = { git = "https://git.yuki.rs/yuki/flestr.git", rev = "9f61540f41ce53fc9e4ffbd00c5ff1b069e2f9fc" }
-flestr-media = { git = "https://git.yuki.rs/yuki/flestr.git", rev = "9f61540f41ce53fc9e4ffbd00c5ff1b069e2f9fc", default-features = false }
-flestr-platform = { git = "https://git.yuki.rs/yuki/flestr.git", rev = "9f61540f41ce53fc9e4ffbd00c5ff1b069e2f9fc", default-features = false, features = ["qsv"] }
+flestr = { git = "https://git.yuki.rs/yuki/flestr.git", rev = "750a70f1dc05d91aab5fa3fe7367466112914851", default-features = false, features = ["qsv", "live-capture"] }
+flestr-core = { git = "https://git.yuki.rs/yuki/flestr.git", rev = "750a70f1dc05d91aab5fa3fe7367466112914851" }
+flestr-media = { git = "https://git.yuki.rs/yuki/flestr.git", rev = "750a70f1dc05d91aab5fa3fe7367466112914851", default-features = false }
+flestr-platform = { git = "https://git.yuki.rs/yuki/flestr.git", rev = "750a70f1dc05d91aab5fa3fe7367466112914851", default-features = false, features = ["qsv"] }

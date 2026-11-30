@@ -9,11 +9,14 @@ use flestr_media::{
     EncodeTransfer, EncodedAu, EncoderOpen, EncoderSubmission, EncoderTimestamps,
     FenceState, FrameDesc, NativeEncodeEvidence, NativeRateAction, NativeRateChange, NativePreference, NativeSurfaceKind,
     NativeTransfer, PixelFormat, PlatformSurface, RawAccessUnit, RefreshIntent,
-    VideoBackend, VideoCodec, VideoConfig, VideoDirection, VideoProvider, VideoProviderRegistry,
+    VideoBackend, VideoCodec, VideoConfig, VideoDirection, VideoProvider,
 };
 use flestr_platform::IntelVaDisplay;
 use splitcast_zero_encoding::{Epoch, vaapi::{CODED, VISIBLE}};
 use std::{any::Any, ffi::{c_int,c_void}, num::NonZeroUsize, ptr, sync::{Arc, atomic::Ordering}, time::Instant};
+
+#[cfg(test)]
+use flestr_media::VideoProviderRegistry;
 
 pub const BACKEND: VideoBackend = VideoBackend("splitcast-zero.vaapi");
 const KIND: NativeSurfaceKind = NativeSurfaceKind("splitcast-zero.vaapi.nv12/v1");
@@ -53,17 +56,18 @@ impl EncodeTarget for Target {
     }
 }
 
-pub fn registry(display: Arc<IntelVaDisplay>) -> Result<Arc<VideoProviderRegistry>> {
-    registry_with_mode(display, false)
+pub(super) fn provider(display: Arc<IntelVaDisplay>, adaptive: bool) -> Arc<dyn VideoProvider> {
+    Arc::new(Provider(display, adaptive))
 }
 
-/// Opt-in experiment: recreate only at a selected rate change, with an IDR.
-/// No independent bandwidth estimator, bitrate ladder or timer.
-pub fn registry_adaptive(display: Arc<IntelVaDisplay>) -> Result<Arc<VideoProviderRegistry>> {
-    registry_with_mode(display, true)
+#[cfg(test)]
+pub fn registry(display: Arc<IntelVaDisplay>) -> Result<Arc<VideoProviderRegistry>> {
+    Ok(Arc::new(VideoProviderRegistry::new(vec![provider(display, false)])?))
 }
-fn registry_with_mode(display: Arc<IntelVaDisplay>, adaptive: bool) -> Result<Arc<VideoProviderRegistry>> {
-    Ok(Arc::new(VideoProviderRegistry::new(vec![Arc::new(Provider(display,adaptive))])?))
+
+#[cfg(test)]
+pub fn registry_adaptive(display: Arc<IntelVaDisplay>) -> Result<Arc<VideoProviderRegistry>> {
+    Ok(Arc::new(VideoProviderRegistry::new(vec![provider(display, true)])?))
 }
 
 struct Provider(Arc<IntelVaDisplay>, bool);

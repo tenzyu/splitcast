@@ -34,7 +34,7 @@ in
       ];
     };
     cargoRoot = "encoding/flestr-adapter";
-    cargoHash = "sha256-iocx1UQ8tWB3F3YOgpN/mUC3UqfJaJSGf+Rrkpn5za0=";
+    cargoHash = "sha256-3OZSO51Y4BGHANut71i81/VWbRih+KDwW2LjaFbsdsM=";
     nativeBuildInputs = [pkg-config jq makeWrapper];
     buildInputs = [libva libdrm libvpl ffmpeg];
     # Only compile the existing test harness remotely. Hardware remains on
@@ -53,6 +53,7 @@ in
     checkPhase = ''
       runHook preCheck
       "$(cat probe-executables)"
+      cargo test --manifest-path encoding/Cargo.toml --release --locked --offline --features ffmpeg-probe --lib
       runHook postCheck
     '';
     installPhase = ''

@@ -33,22 +33,17 @@ No claim of decoded image/black-frame or sustained gameplay acceptance.
 
 ## Peer tools
 
-Use upstream Cargo installation, no generated workspace or wrapper build:
-
-    nix develop .#zero-encoding -c cargo install --git https://git.yuki.rs/yuki/flestr.git --rev 9f61540f41ce53fc9e4ffbd00c5ff1b069e2f9fc --locked --no-default-features --bin flestr-sender --bin flestr-receiver --root "$HOME/.local/share/splitcast-flestr" flestr-cli
-
-Do not mix sender/receiver pins. Exchange only Noise public keys over the
-existing authenticated Tailnet. Never log private keys. Use explicit local
-Tailnet IPv4 bind :45001 on receiver and peer neko5 Tailnet IPv4 :45000;
-check direct connectivity independently. Receiver options: --headless,
---stream-port 4570, --exit-after-stream, --playout-log receiver-playout.jsonl,
---bind, --peer, --key-file, --peer-key-file. Local NUT consumer only; no
-public output. Verify the upstream CLI help for the exact pin.
+Use the root flake's pinned upstream CLI package, not Cargo installation on
+the capture path. On the operator's neko7 checkout, build `nix build .#flestr`
+and use its absolute `result/bin/flestr-receiver` path as
+`ZC_PEER_RECEIVER` on neko5 (resolve the symlink on neko7). Do not mix pins.
+Exchange only Noise public keys over the existing authenticated Tailnet.
+Never log private keys. Local NUT consumer only; no public output.
 
 The ignored isolated_vaapi_ice_probe replaces static Tailnet media.
 It starts the existing receiver CLI over an authenticated SSH connection
 to neko7, forwards only encrypted stdio signaling envelopes, and waits for
-remote drain. It uses the same local Noise keys and the receiver's existing
+remote drain. SSH control EOF stops only the session-owned receiver; a bounded diagnostic supervisor prevents an indefinite orphan. It uses the same local Noise keys and the receiver's existing
 local.key / peer.pub in ~/.local/share/splitcast-zero.
 ZC_SIGNAL_PEER is the receiver's Tailnet IPv4 (SSH only).
 ZC_ICE_BIND and ZC_PEER_ICE_BIND are explicit RFC1918 host IPv4 addresses,
@@ -68,7 +63,7 @@ packet capture. No receiver playout claim from sender End ACK alone.
 Preserve R10 original RGB DMA-BUF lease and real completion fence, native
 same-display VPP/VAAPI, two reusable NV12 slots, existing flestr cadence,
 admission, feedback and transport. VideoTickBudget is advisory, not an
-irrevocable reservation. Keep the fixed-rate proven registry as default;
+irrevocable reservation. Negotiate the explicit VAAPI provider with the upstream VideoMode::with_provider API; fixed-rate remains the loopback default;
 adaptive recreation is opt-in, not verified in-place rate control. No
 duplicate scheduler or transport. Revocation terminates the experimental
 session; receiver epoch barrier and automatic recovery remain open.
@@ -89,4 +84,4 @@ run there. Build with the configured Nix remote builder on neko5:
 The same `flestr` package runs on neko7; no Cargo install, extra staging
 workspace, host activation or system service. Use the existing Tailnet
 and authenticated peer instructions. Do not run hardware tests in Nix
-builds or with ordinary gameplay. Nix packages were built in CI before the ICE change; revalidate this revision. This is a package-only migration.
+builds or with ordinary gameplay. Physical acceptance of this revision remains an operator-run gate.

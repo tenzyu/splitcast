@@ -11,25 +11,39 @@ use std::{io::{BufRead, BufReader, Read, Write}, net::{Ipv4Addr, SocketAddr, Soc
 pub(super) struct ReceiverProcess(Child);
 
 impl ReceiverProcess {
+    pub(super) fn request_abort(&mut self) {
+        drop(self.0.stdin.take());
+    }
+
     pub(super) fn finish(&mut self) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(12);
-        loop {
-            if let Some(status) = self.0.try_wait()? {
-                ensure!(status.success(), "remote receiver exited: {status}");
-                return Ok(());
-            }
-            ensure!(Instant::now() < deadline, "remote receiver drain timeout");
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        let status = wait_for_exit(&mut self.0, Duration::from_secs(12))
+            .context("remote receiver drain timeout")?;
+        ensure!(status.success(), "remote receiver exited: {status}");
+        Ok(())
     }
 }
 
 impl Drop for ReceiverProcess {
     fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.0.kill();
+        // Closing the control stream requests remote cleanup. Killing SSH
+        // first only proves the local child exited, not the remote receiver.
+        self.request_abort();
+        if let Ok(status) = wait_for_exit(&mut self.0, Duration::from_secs(5)) {
+            eprintln!("ZC_SSH_EXIT status={status}");
+            return;
         }
+        eprintln!("ZC_SSH_CLEANUP_UNCONFIRMED");
+        let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+
+fn wait_for_exit(child: &mut Child, timeout: Duration) -> Result<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? { return Ok(status); }
+        ensure!(Instant::now() < deadline, "receiver process did not exit in time");
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -78,17 +92,14 @@ pub(super) fn connect() -> Result<(Driver, PeerKeys, ReceiverProcess)> {
         binds: &[(local, 0).into()], stun_servers: &[stun.into()],
         buffer_bytes: DEFAULT_BUFFER_BYTES, is_sender: true,
     })?;
-    // All interpolated values are parsed socket addresses or generated hex.
+    // Socket addresses and room are parsed/generated; the executable path is shell-quoted.
     // Do not log encrypted envelopes; remote telemetry stays on neko7.
-    let script = format!(
-        r#"set -euo pipefail
-umask 077
-cd "$HOME/.local/share/splitcast-zero"
-: > receiver.log
-"$HOME/.local/share/cargo/bin/flestr-receiver" --transport udp --signaling stdio --headless --signal-room {room} --bind {peer}:0 --stun {stun} --key-file local.key --peer-key-file peer.pub --stream-port 4570 --miss-policy gap-pass --exit-after-stream --playout-log receiver-playout.jsonl 2>receiver.stderr.log |
-awk '/"envelope":/ {{print; fflush(); next}} {{print >> "receiver.log"; fflush("receiver.log")}}'
-"#);
-    let command = format!("bash -c '{}'", script.replace('\'', "'\\''"));
+    let script = include_str!("ice-receiver.sh");
+    let binary = std::env::var("ZC_PEER_RECEIVER").unwrap_or_default();
+    ensure!(binary.is_empty() || std::path::Path::new(&binary).is_absolute(),
+        "ZC_PEER_RECEIVER must be an absolute path on neko7");
+    let command = format!("bash -c '{}' -- {room} {peer} {stun} '{}'",
+        script.replace('\'', "'\\''"), binary.replace('\'', "'\\''"));
     let mut receiver = ReceiverProcess(Command::new("ssh")
         .args(["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
             "-o", "ConnectTimeout=5", "-o", &format!("HostName={signal_ip}"),
@@ -121,6 +132,63 @@ fn envelope_wire_shape() {
     let line = serde_json::json!({"envelope":URL_SAFE_NO_PAD.encode(bytes)}).to_string();
     assert_eq!(read_envelope(&line).unwrap(), bytes);
     assert!(read_envelope(r#"{"connected":true}"#).is_err());
+}
+
+#[test]
+fn receiver_supervisor_exit_contract() -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let temp = std::env::temp_dir().join(format!("splitcast-ice-lifecycle-{}", hex::encode(random_16()?)));
+    std::fs::DirBuilder::new().mode(0o700).create(&temp)?;
+    struct Temp(std::path::PathBuf);
+    impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    let _temp = Temp(temp.clone());
+    let data = temp.join(".local/share/splitcast-zero");
+    std::fs::create_dir_all(&data)?;
+    let fake = temp.join("receiver");
+    let bash = Command::new("bash").args(["-c", "command -v bash"]).output()?;
+    ensure!(bash.status.success(), "bash not available");
+    let bash = std::str::from_utf8(&bash.stdout)?.trim();
+    std::fs::write(&fake, format!("#!{bash}\n{}", r#"
+set -eu
+printf '%s' "$$" > fake-pid
+read -r line
+if [[ "$FAKE_MODE" == stubborn ]]; then trap '' TERM; fi
+printf '%s\n' '{"envelope":"test"}'
+printf '%s\n' 'status'
+case "$FAKE_MODE" in
+    normal) exit 0 ;;
+    error) exit 23 ;;
+    *) exec sleep 60 ;;
+esac
+"#))?;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700))?;
+    for (mode, expected) in [("normal", 0), ("error", 23), ("eof", 1), ("stubborn", 1)] {
+        let mut child = ReceiverProcess(Command::new("bash").env("HOME", &temp)
+            .env("FAKE_MODE", mode)
+            .args(["-c", include_str!("ice-receiver.sh"), "--", "test", "127.0.0.1", ""])
+            .arg(&fake).arg("0")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?);
+        let stdout = child.0.stdout.take().context("missing supervisor stdout")?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let mut reader = BufReader::new(stdout);
+            let result = reader.read_line(&mut line).map(|_|line);
+            let _ = tx.send(result);
+            let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        });
+        child.0.stdin.as_mut().context("missing control stdin")?.write_all(b"test\n")?;
+        let line = rx.recv_timeout(Duration::from_secs(3)).context("fake receiver handshake timeout")??;
+        ensure!(line.trim() == r#"{"envelope":"test"}"#, "unexpected envelope: {line}");
+        let pid: u32 = std::fs::read_to_string(data.join("fake-pid"))?.parse()?;
+        if expected == 1 { drop(child.0.stdin.take()); }
+        let started = Instant::now();
+        let status = wait_for_exit(&mut child.0, Duration::from_secs(5))?;
+        ensure!(status.code() == Some(expected), "{mode}: {status}");
+        ensure!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "{mode}: orphan receiver");
+        println!("RECEIVER_LIFECYCLE {mode} status={status} elapsed_ms={} reaped=true", started.elapsed().as_millis());
+    }
+    Ok(())
 }
 
 // Exercise the same stdio edge with the real upstream CLI in CI.
@@ -179,20 +247,24 @@ fn ice_cli_interop() -> Result<()> {
     struct Temp(std::path::PathBuf);
     impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
     let _temp = Temp(temp.clone());
-    std::fs::write(temp.join("local.key"), hex::encode(rx_key.private))?;
-    std::fs::write(temp.join("peer.pub"), hex::encode(tx_key.public))?;
+    let data = temp.join(".local/share/splitcast-zero");
+    std::fs::create_dir_all(&data)?;
+    std::fs::write(data.join("local.key"), hex::encode(rx_key.private))?;
+    std::fs::write(data.join("peer.pub"), hex::encode(tx_key.public))?;
     let pending = Driver::prepare_ice(IceGatherConfig {
         binds: &["127.0.0.1:0".parse()?], stun_servers: &[],
         buffer_bytes: DEFAULT_BUFFER_BYTES, is_sender: true,
     })?;
-    let mut receiver = ReceiverProcess(Command::new(bin).current_dir(&temp)
-        .args(["--transport","udp","--signaling","stdio","--headless","--signal-room",&room,
-            "--bind","127.0.0.1:0","--key-file","local.key","--peer-key-file","peer.pub",
-            "--stream-port","0","--exit-after-stream"])
+    let mut receiver = ReceiverProcess(Command::new("bash").env("HOME", &temp)
+        .args(["-c", include_str!("ice-receiver.sh"), "--", &room, "127.0.0.1", ""])
+        .arg(bin).arg("0")
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?);
     let driver = exchange(pending, session, &mut receiver)?;
     ensure!(driver.local_addr()?.ip().is_loopback() && driver.peer_addr().ip().is_loopback());
     ensure!(driver.ice_stats().is_some());
-    println!("ICE_CLI_INTEROP_OK");
+    drop(receiver.0.stdin.take());
+    let status = wait_for_exit(&mut receiver.0, Duration::from_secs(5))?;
+    ensure!(!status.success(), "control EOF must not report a normal drain");
+    println!("ICE_CLI_INTEROP_OK receiver_control_eof_reaped=true");
     Ok(())
 }

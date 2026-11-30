@@ -14,9 +14,9 @@ in
     src = fetchgit {
       url = dependency.git;
       rev = dependency.rev;
-      hash = "sha256-+rPZG5gkX79bf/WRRtCwj66vTo0sf4bPFk2BZTrZt+c=";
+      hash = "sha256-Kr5KrJR/9Huwxb0ufOOZhQYw8Lo/10EpDjXJADonH0g=";
     };
-    cargoHash = "sha256-0Wc935hsmxVNjNDfjnuA44UDvuu27xLwzyYm9/0xG00=";
+    cargoHash = "sha256-i9JaiTqavl+dwVAcy8ErCCuziCNc5w479YqzSDMJuz8=";
     nativeBuildInputs = [cmake nasm pkg-config];
     buildNoDefaultFeatures = true;
     cargoBuildFlags = ["--locked" "-p" "flestr-cli" "--bin" "flestr-sender" "--bin" "flestr-receiver"];

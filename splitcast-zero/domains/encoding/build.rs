@@ -23,6 +23,7 @@ fn main() {
         .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-c"])
         .arg(source.join("transport.c")).arg("-o").arg(&object));
     let mut objects = vec![object];
+    let mut dynamic_libs = Vec::new();
     if env::var_os("CARGO_FEATURE_VAAPI").is_some() {
         println!("cargo:rerun-if-changed=va_abi.c");
         let pkg = |flag: &str| {
@@ -42,7 +43,7 @@ fn main() {
             if let Some(path) = flag.strip_prefix("-L") {
                 println!("cargo:rustc-link-search=native={path}");
             } else if let Some(lib) = flag.strip_prefix("-l") {
-                println!("cargo:rustc-link-lib=dylib={lib}");
+                dynamic_libs.push(lib.to_owned());
             }
         }
     }
@@ -65,7 +66,7 @@ fn main() {
             if let Some(path) = flag.strip_prefix("-L") {
                 println!("cargo:rustc-link-search=native={path}");
             } else if let Some(lib) = flag.strip_prefix("-l") {
-                println!("cargo:rustc-link-lib=dylib={lib}");
+                dynamic_libs.push(lib.to_owned());
             }
         }
     }
@@ -73,4 +74,5 @@ fn main() {
         .arg("crs").arg(&archive).args(&objects));
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=zc_transport");
+    for lib in dynamic_libs { println!("cargo:rustc-link-lib=dylib={lib}"); }
 }

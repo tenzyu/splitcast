@@ -23,7 +23,7 @@ No dependencies beyond the standard library and existing C transport. Tests cove
 
 ## Flestr integration gate
 
-Pinned candidate: 9f61540f41ce53fc9e4ffbd00c5ff1b069e2f9fc (see flestr-adapter/Cargo.toml and Cargo.lock). Use existing SenderHandle::spawn_live_capture_with_registry, PlatformSurface, EncodeTarget, QSV provider, managed admission/cadence and feedback. Do not reimplement them. Native QSV accepts typed DrmPrimeNv12Surface; R10 offers XRGB8888 with Intel tiled modifier, not NV12. A file descriptor alone is not a typed native encoder input.
+Pinned candidate: 750a70f1dc05d91aab5fa3fe7367466112914851 (see flestr-adapter/Cargo.toml and Cargo.lock). Use upstream VideoMode::with_provider, SenderHandle::spawn_live_audited, PlatformSurface, EncodeTarget, native VAAPI provider, managed admission/cadence and feedback. Do not reimplement them. Native QSV accepts typed DrmPrimeNv12Surface; R10 offers XRGB8888 with Intel tiled modifier, not NV12. A file descriptor alone is not a typed native encoder input.
 
 Evaluate the smallest existing-API conversion path before adding a provider or changing flestr. In particular, verify whether an encoder-facing conversion can produce a native NV12 allocation and export a real GPU completion fence for the RGB read. Do not substitute CPU mapping, a fabricated fence, elapsed time, or network completion. A VA surface sync is not by itself the R10 wire sync_file. EGL native fence export is an established R10 mechanism, but RGB-to-NV12 renderability and same-adapter import must be established on the Intel host.
 
@@ -40,7 +40,7 @@ Before output publication, recheck the authorized epoch. Epoch revocation must i
 | RGB import / NV12 GPU conversion / real sync_file | open | same Intel render node; verify format/modifier, actual fence and output correctness |
 | QSV native surface ownership | open | pinned flestr build and native QSV test; prove both RGB and NV12 release boundaries |
 | Demand ownership / epoch revocation | open | compare managed API and provider hooks; no duplicate scheduler |
-| WAN transport and private remote OBS | open | upstream CLI/analyzer first, Tailnet-only path |
+| WAN transport and private remote OBS | open | upstream CLI, SSH signaling over Tailnet and native ICE media |
 | Physical Triple-Zero | open | existing R10/R6/R8 matched acceptance; no new arbitrary thresholds |
 
 No release promotion, main/develop merge or nixfiles activation. Rollback: do not use this consumer; continue existing R10 stable plugin/proxy.

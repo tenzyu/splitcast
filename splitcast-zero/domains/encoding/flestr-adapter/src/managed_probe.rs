@@ -122,8 +122,6 @@ fn managed_probe(remote:bool) -> Result<()> {
     let runtime=std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR")?;
     let epoch=Epoch::open(PathBuf::from(runtime).join("splitcast-zero-obs"))?;
     let display=diagnostic_display()?;
-    let registry=if remote {av_provider::registry_adaptive(display.clone())?}
-        else {av_provider::registry(display.clone())?};
     let mut source=Source::new_vaapi(display,epoch.clone())?;
     // Manual high-capacity loopback transport isolates fixed-rate encoder
     // behavior from WAN congestion. Not a proposed deployment configuration.
@@ -156,14 +154,15 @@ fn managed_probe(remote:bool) -> Result<()> {
     let transport=if remote {transport} else {transport
         .with_sender_pacer_rate(Control::Manual(BitRate::from_bps(100_000_000)?))
         .with_sender_playout_deadline(Control::Manual(PlayoutDeadline::from_micros(250_000)?))};
-    let (parts,events)=SenderHandle::spawn_live_capture_audited_with_registry(sender,sender_keys,
-        transport,SenderMedia{layout,video:source.video_mode(config)?,
-            audio:AudioMode::PacedSilence(AudioConfig::pcm()),extent:SenderExtent::Live},registry)?;
+    let (parts,events)=SenderHandle::spawn_live_audited(sender,sender_keys,
+        transport,SenderMedia{layout,video:source.video_mode(config,layout,remote)?,
+            audio:AudioMode::PacedSilence(AudioConfig::pcm()),extent:SenderExtent::Live})?;
     let LiveCaptureParts{handle,mut video,..}=parts;
     let mut budget=handle.video_tick_budget();
     let clock=match handle.started().wait_timeout(Duration::from_secs(if remote {12} else {6})) {
         Some(Ok(clock))=>clock,
         outcome=>{
+            if let Some(receiver)=&mut remote_receiver { receiver.request_abort(); }
             let _=handle.abort().wait_timeout(Duration::from_secs(6));
             anyhow::bail!("sender start failed after UDP connection: {outcome:?}");
         }
@@ -221,6 +220,8 @@ fn managed_probe(remote:bool) -> Result<()> {
         Ok(())
     })();
     if let Err(e)=result {
+        if let Some(receiver)=&mut remote_receiver { receiver.request_abort(); }
+        eprintln!("VPP_COMPLETION fast_verified={}",source.vpp.fast_completions());
         let _=video.try_unavailable();
         let _=handle.abort().wait_timeout(Duration::from_secs(6));
         if let Some(rx)=&rx {let _=rx.abort().wait_timeout(Duration::from_secs(6));}
@@ -244,6 +245,7 @@ fn managed_probe(remote:bool) -> Result<()> {
     } else {
         println!("ICE_RECEIVED unobservable_on_sender=true");
     }
+    println!("VPP_COMPLETION fast_verified={}",source.vpp.fast_completions());
     println!("MANAGED_ENCODER_STATUS {:?}",handle.video_encoder_status().snapshot());
     println!("MANAGED_TIMING vpp_p50_p95_max_ns={:?} request_p50_p95_max_ns={:?} budget_already_due={budget_late} published_after_due={publish_late}",
         percentiles(vpp_times),percentiles(request_times));
