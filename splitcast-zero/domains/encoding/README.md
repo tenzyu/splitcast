@@ -44,3 +44,17 @@ Before output publication, recheck the authorized epoch. Epoch revocation must i
 | Physical Triple-Zero | open | existing R10/R6/R8 matched acceptance; no new arbitrary thresholds |
 
 No release promotion, main/develop merge or nixfiles activation. Rollback: do not use this consumer; continue existing R10 stable plugin/proxy.
+
+## Recovered R2 evidence and same-display path
+
+The previous direct game DMA-BUF evidence in ../capture/EVIDENCE-20261130-DIRECT-GAME-DMABUF.md already establishes RGB import/re-export identity and VPP feasibility on iHD 26.1.6. Its synchronous release gate was rejected, not VPP. R10's deferred release permits independent consumer-side VPP.
+
+Prefer flestr's existing IntelVaDisplay + EncodeTarget::allocator() + VaNv12Surface::retain() path: the QSV provider accepts the supplied Arc<Display> and uses the same VA surface ID. DrmPrimeNv12Surface is the separate-display alternative, not the initial preference. For R10, QSV aligns 1366x768 to a coded 1376x768, keeping crop 1366x768. This is source-derived, not a measured color/crop acceptance.
+
+The optional vaapi feature contains an isolated one-shot GPU probe in Rust. The C file is header-checked ABI marshaling derived from the R2 import/VPP code, not an alternate capture or streaming implementation. The probe prepares an exclusive NV12 allocation before acquiring an R10 pin, imports the original RGB BO with re-export identity validation, submits VPP, observes a newly pending output writer sync_file, waits for actual vaSyncSurface completion on the consumer thread, destroys the RGB import, and transfers the genuine signaled writer fence. It never maps pixels, transmits media or starts a game. It deliberately rejects an already-signaled snapshot as inconclusive instead of fabricating proof. **Any fault after R can cause the capture proxy/game to stop. Run only in an isolated test, OBS closed, not during normal gameplay or streaming.** No repeated requests or GPU fallback. This one-shot proof is not the final async conversion/pool or flestr integration.
+
+From this directory, with the actual iHD runtime already working:
+
+    nix shell nixpkgs#cargo nixpkgs#rustc nixpkgs#gcc nixpkgs#binutils nixpkgs#pkg-config nixpkgs#libva nixpkgs#libdrm -c cargo run --locked --offline --features vaapi --bin vpp-probe -- --isolated-game /dev/dri/renderD128
+
+The output reports a real generation, visible/coded dimensions, pending->signaled fence, elapsed monotonic time, and epoch status. No grant is an inconclusive test; a post-R fault must be investigated, not retried blindly. No claim of physical acceptance until actual output and ownership, color, freshness, gameplay and fence evidence are collected. This optional probe uses its own display only for diagnosis; final integration must share flestr's display and native surface lifetime, rather than keep a second VA device or encoder.

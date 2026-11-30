@@ -18,3 +18,8 @@ jobs:
       - run: rustc --version && cargo --version
       - run: cargo test --locked --offline --manifest-path splitcast-zero/domains/encoding/Cargo.toml
       - run: bash splitcast-zero/domains/capture/obs-native/tests/run.sh
+      - name: Install VAAPI development headers for compile-only probe
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libva-dev libdrm-dev pkg-config
+      - run: cargo test --locked --offline --features vaapi --manifest-path splitcast-zero/domains/encoding/Cargo.toml

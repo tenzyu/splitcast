@@ -22,8 +22,32 @@ fn main() {
     run(Command::new(env::var_os("CC").unwrap_or_else(|| "cc".into()))
         .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-c"])
         .arg(source.join("transport.c")).arg("-o").arg(&object));
+    let mut objects = vec![object];
+    if env::var_os("CARGO_FEATURE_VAAPI").is_some() {
+        println!("cargo:rerun-if-changed=va_abi.c");
+        let pkg = |flag: &str| {
+            let result = Command::new("pkg-config")
+                .args([flag, "libva", "libva-drm", "libdrm"]).output()
+                .expect("pkg-config for VAAPI");
+            assert!(result.status.success(), "VAAPI development files are required");
+            String::from_utf8(result.stdout).unwrap()
+        };
+        let va = out.join("va_abi.o");
+        run(Command::new(env::var_os("CC").unwrap_or_else(|| "cc".into()))
+            .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-c"])
+            .args(pkg("--cflags").split_whitespace()).arg("va_abi.c")
+            .arg("-o").arg(&va));
+        objects.push(va);
+        for flag in pkg("--libs").split_whitespace() {
+            if let Some(path) = flag.strip_prefix("-L") {
+                println!("cargo:rustc-link-search=native={path}");
+            } else if let Some(lib) = flag.strip_prefix("-l") {
+                println!("cargo:rustc-link-lib=dylib={lib}");
+            }
+        }
+    }
     run(Command::new(env::var_os("AR").unwrap_or_else(|| "ar".into()))
-        .arg("crs").arg(&archive).arg(&object));
+        .arg("crs").arg(&archive).args(&objects));
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=zc_transport");
 }

@@ -6,3 +6,11 @@ publish = false
 
 # Independent experiment; no product or capture workspace membership.
 [workspace]
+
+[features]
+vaapi = []
+
+[[bin]]
+name = "vpp-probe"
+path = "src/bin/vpp-probe.rs"
+required-features = ["vaapi"]
