@@ -58,8 +58,7 @@ fn check_portability(directory: &Path, base: &Path, failures: &mut Vec<String>) 
                         .to_string_lossy()
                         .as_ref(),
                 )
-                && (text.contains(&["/", "home/"].concat())
-                    || contains_store_identity(&text))
+                && (text.contains(&["/", "home/"].concat()) || contains_store_identity(&text))
             {
                 failures.push(format!(
                     "machine-local path in runnable file {}",
@@ -357,7 +356,9 @@ mod tests {
     fn store_root_globs_are_not_machine_local_identities() {
         let prefix = ["/", "nix/store/"].concat();
         assert!(!contains_store_identity(&format!("{prefix}*/bin/*")));
-        assert!(contains_store_identity(&format!("{prefix}*/bin/* {prefix}concrete")));
+        assert!(contains_store_identity(&format!(
+            "{prefix}*/bin/* {prefix}concrete"
+        )));
     }
 
     #[test]
