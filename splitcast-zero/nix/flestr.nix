@@ -16,7 +16,7 @@ in
       rev = dependency.rev;
       hash = "sha256-+rPZG5gkX79bf/WRRtCwj66vTo0sf4bPFk2BZTrZt+c=";
     };
-    cargoHash = lib.fakeHash;
+    cargoHash = "sha256-0Wc935hsmxVNjNDfjnuA44UDvuu27xLwzyYm9/0xG00=";
     nativeBuildInputs = [cmake nasm pkg-config];
     buildNoDefaultFeatures = true;
     cargoBuildFlags = ["--locked" "-p" "flestr-cli" "--bin" "flestr-sender" "--bin" "flestr-receiver"];

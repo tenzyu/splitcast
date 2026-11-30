@@ -34,7 +34,7 @@ in
       ];
     };
     cargoRoot = "encoding/flestr-adapter";
-    cargoHash = lib.fakeHash;
+    cargoHash = "sha256-YempVt9m96zD752zik5Epqvn6BinETsCheLT+oDW+ag=";
     nativeBuildInputs = [pkg-config jq makeWrapper];
     buildInputs = [libva libdrm libvpl ffmpeg];
     # Only compile the existing test harness remotely. Hardware remains on
