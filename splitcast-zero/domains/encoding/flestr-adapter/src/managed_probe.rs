@@ -1,5 +1,5 @@
-//! Real managed sender/receiver loopback. No public listener, disk media,
-//! external peer, or independent capture cadence. Diagnostic only.
+//! Managed loopback and explicitly authorized Tailnet sender diagnostics.
+//! No public bind, disk media, or independent capture cadence.
 use super::*;
 use flestr::{
     AudioConfig, AudioMode, Change, Control, Cut, FrameRate, LiveCaptureParts,
@@ -10,7 +10,7 @@ use flestr::{
     parameters::{BitRate, VideoBitRateLimit},
 };
 use flestr_media::{GopPolicy, VideoCodec};
-use std::{collections::BTreeSet, net::UdpSocket, path::PathBuf,
+use std::{collections::BTreeSet, net::{UdpSocket, Ipv4Addr}, path::PathBuf,
     sync::Mutex, time::{Duration, Instant}};
 
 #[derive(Default, Debug)]
@@ -78,11 +78,64 @@ fn diagnostic_percentiles() {
 #[test]
 #[ignore = "requires isolated R10 game and actual Intel VAAPI; loopback only"]
 fn isolated_vaapi_managed_probe() -> Result<()> {
+    managed_probe(false)
+}
+
+#[test]
+#[ignore = "requires explicit Tailnet peer, pinned Noise keys and isolated R10 game"]
+fn isolated_vaapi_tailnet_probe() -> Result<()> {
+    ensure!(!cfg!(debug_assertions), "Tailnet diagnostic requires --release");
+    managed_probe(true)
+}
+
+fn tailnet_ip(ip:Ipv4Addr)->bool {
+    let [a,b,_,_]=ip.octets();
+    a==100 && (64..=127).contains(&b)
+}
+
+#[test]
+fn tailnet_endpoint_range() {
+    assert!(tailnet_ip(Ipv4Addr::new(100,64,0,1)));
+    assert!(tailnet_ip(Ipv4Addr::new(100,127,255,254)));
+    for ip in ["0.0.0.0","127.0.0.1","100.63.255.1","100.128.0.1","192.168.1.1","8.8.8.8"] {
+        assert!(!tailnet_ip(ip.parse().unwrap()));
+    }
+}
+
+fn read_key(var:&str, private:bool)->Result<Vec<u8>> {
+    use std::{io::Read,os::unix::fs::MetadataExt};
+    let path=std::env::var_os(var).context("required Noise key file environment")?;
+    let mut file=std::fs::File::open(path).with_context(||format!("open {var}"))?;
+    let meta=file.metadata()?;
+    ensure!(meta.is_file() && meta.len()<=256,"invalid {var} file");
+    if private {ensure!(meta.mode() & 0o077==0,"private key must not be group/world accessible");}
+    let mut contents=String::new();
+    (&mut file).take(257).read_to_string(&mut contents)?;
+    let key=hex::decode(contents.trim()).with_context(||format!("invalid hex in {var}"))?;
+    ensure!(key.len()==32,"expected 32-byte Noise key in {var}");
+    Ok(key)
+}
+
+fn tailnet_sender()->Result<(Driver,PeerKeys)> {
+    let peer:Ipv4Addr=std::env::var("ZC_TAILNET_PEER").context("ZC_TAILNET_PEER required")?.parse()?;
+    let output=std::process::Command::new("tailscale").args(["ip","-4"]).output()?;
+    ensure!(output.status.success(),"tailscale ip -4 failed");
+    let local:Ipv4Addr=std::str::from_utf8(&output.stdout)?.trim().parse()?;
+    ensure!(tailnet_ip(local) && tailnet_ip(peer) && local!=peer,"distinct Tailnet IPv4 endpoints required");
+    let keys=PeerKeys::new(read_key("ZC_KEY_FILE",true)?,read_key("ZC_PEER_KEY_FILE",false)?);
+    keys.local_public()?;
+    let socket=UdpSocket::bind((local,45000))?;
+    println!("TAILNET_BIND local={local}:45000 peer={peer}:45001");
+    Ok((Driver::from_socket(socket,(peer,45001).into(),DEFAULT_BUFFER_BYTES)?,keys))
+}
+
+fn managed_probe(remote:bool) -> Result<()> {
     ensure!(std::env::var("ZC_ISOLATED_PROBE").as_deref()==Ok("1"),"isolated test only");
     let runtime=std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR")?;
     let epoch=Epoch::open(PathBuf::from(runtime).join("splitcast-zero-obs"))?;
     let display=diagnostic_display()?;
-    let registry=av_provider::registry(display.clone())?;
+    let registry=if remote {av_provider::registry_adaptive(display.clone())?}
+        else {av_provider::registry(display.clone())?};
     let mut source=Source::new_vaapi(display,epoch.clone())?;
     // Manual high-capacity loopback transport isolates fixed-rate encoder
     // behavior from WAN congestion. Not a proposed deployment configuration.
@@ -90,31 +143,39 @@ fn isolated_vaapi_managed_probe() -> Result<()> {
     let config=VideoConfig{codec:VideoCodec::H264,backend:BackendChoice::Require(av_provider::BACKEND),
         bitrate_limit_bps:RATE,gop:GopPolicy::default()};
     let layout=VideoLayout::new(VISIBLE.0,VISIBLE.1,FrameRate::new(60,1)?)?;
-    let tx=UdpSocket::bind("127.0.0.1:0")?;
-    let rx=UdpSocket::bind("127.0.0.1:0")?;
-    let (tx_addr,rx_addr)=(tx.local_addr()?,rx.local_addr()?);
-    let (tx_key,rx_key)=(KeyPair::generate()?,KeyPair::generate()?);
-    let sender=Driver::from_socket(tx,rx_addr,DEFAULT_BUFFER_BYTES)?;
-    let receiver=Driver::from_socket(rx,tx_addr,DEFAULT_BUFFER_BYTES)?;
-    let receiver_keys=PeerKeys::new(rx_key.private,tx_key.public);
-    let sender_keys=PeerKeys::new(tx_key.private,rx_key.public);
+    let seconds=std::env::var("ZC_MANAGED_SECONDS").unwrap_or_else(|_|"3".into()).parse::<u64>()?;
+    ensure!((3..=30).contains(&seconds),"diagnostic duration must be 3..30 seconds");
     let sink=Counter::default();
-    let rx=ReceiverHandle::spawn(receiver,receiver_keys,ReceiverConfig::default(),
-        MediaReceivePolicy::compressed(),sink.clone(),None)?;
+    let (sender,sender_keys,rx)=if remote {
+        let (driver,keys)=tailnet_sender()?;
+        (driver,keys,None)
+    } else {
+        let tx=UdpSocket::bind("127.0.0.1:0")?;
+        let rx=UdpSocket::bind("127.0.0.1:0")?;
+        let (tx_addr,rx_addr)=(tx.local_addr()?,rx.local_addr()?);
+        let (tx_key,rx_key)=(KeyPair::generate()?,KeyPair::generate()?);
+        let sender=Driver::from_socket(tx,rx_addr,DEFAULT_BUFFER_BYTES)?;
+        let receiver=Driver::from_socket(rx,tx_addr,DEFAULT_BUFFER_BYTES)?;
+        let receiver_keys=PeerKeys::new(rx_key.private,tx_key.public);
+        let sender_keys=PeerKeys::new(tx_key.private,rx_key.public);
+        let rx=ReceiverHandle::spawn(receiver,receiver_keys,ReceiverConfig::default(),
+            MediaReceivePolicy::compressed(),sink.clone(),None)?;
+        (sender,sender_keys,Some(rx))
+    };
     let transport=SenderConfig::default()
-        .with_sender_pacer_rate(Control::Manual(BitRate::from_bps(100_000_000)?))
-        .with_sender_playout_deadline(Control::Manual(PlayoutDeadline::from_micros(250_000)?))
         .with_video_bitrate_limit(VideoBitRateLimit::from_bps(RATE)?);
+    // Do not use the loopback's artificial pacing on a real link.
+    let transport=if remote {transport} else {transport
+        .with_sender_pacer_rate(Control::Manual(BitRate::from_bps(100_000_000)?))
+        .with_sender_playout_deadline(Control::Manual(PlayoutDeadline::from_micros(250_000)?))};
     let (parts,events)=SenderHandle::spawn_live_capture_audited_with_registry(sender,sender_keys,
         transport,SenderMedia{layout,video:source.video_mode(config)?,
             audio:AudioMode::PacedSilence(AudioConfig::pcm()),extent:SenderExtent::Live},registry)?;
     let LiveCaptureParts{handle,mut video,..}=parts;
     let mut budget=handle.video_tick_budget();
     let clock=handle.started().wait_timeout(Duration::from_secs(6)).context("sender start timeout")??;
-    let seconds=std::env::var("ZC_MANAGED_SECONDS").unwrap_or_else(|_|"3".into()).parse::<u64>()?;
-    ensure!((3..=30).contains(&seconds),"diagnostic duration must be 3..30 seconds");
     let verbose=std::env::var("ZC_MANAGED_VERBOSE").as_deref()==Ok("1");
-    println!("MANAGED_OPENED loopback=true fixed_rate={RATE} seconds={seconds} debug_assertions={} layout={layout:?}",cfg!(debug_assertions));
+    println!("MANAGED_OPENED loopback={} rate_cap={RATE} adaptive_recreation={remote} seconds={seconds} debug_assertions={} layout={layout:?}",!remote,cfg!(debug_assertions));
     let end=Instant::now()+Duration::from_secs(seconds);
     let mut last_attempt=None;
     let (mut attempts,mut published,mut misses,mut busy,mut full)=(0,0,0,0,0);
@@ -168,18 +229,28 @@ fn isolated_vaapi_managed_probe() -> Result<()> {
     if let Err(e)=result {
         let _=video.try_unavailable();
         let _=handle.abort().wait_timeout(Duration::from_secs(6));
-        let _=rx.abort().wait_timeout(Duration::from_secs(6));
+        if let Some(rx)=&rx {let _=rx.abort().wait_timeout(Duration::from_secs(6));}
         return Err(e);
     }
     let tx_report=handle.close(Cut::Captured).wait_timeout(Duration::from_secs(8))
         .context("sender close timeout")??;
-    let rx_report=rx.closed().wait_timeout(Duration::from_secs(8))
-        .context("receiver close timeout")??;
+    let rx_report=match &rx {
+        Some(rx)=>Some(rx.closed().wait_timeout(Duration::from_secs(8))
+            .context("receiver close timeout")??),
+        None=>None,
+    };
     for event in events.try_iter(){ audit.consume(event); }
     let stats=tx_report.live_video.context("missing live stats")?;
     let r=sink.0.lock().unwrap();
-    println!("MANAGED_SUMMARY attempts={attempts} published={published} no_offer={misses} pool_busy={busy} input_full={full} sampled_unique={} submitted={} admitted={} failed={} received={} joins={} audio_blocks={} bytes={} nonmonotonic={} audit_dropped={} stats={stats:?}",
-        audit.used.len(),audit.submitted,audit.admitted,audit.failed,r.video,r.joins,r.audio,r.bytes,r.nonmonotonic,events.dropped());
+    println!("MANAGED_SUMMARY attempts={attempts} published={published} no_offer={misses} pool_busy={busy} input_full={full} sampled_unique={} submitted={} admitted={} failed={} audit_dropped={} stats={stats:?}",
+        audit.used.len(),audit.submitted,audit.admitted,audit.failed,events.dropped());
+    if !remote {
+        println!("LOOPBACK_RECEIVED received={} joins={} audio_blocks={} bytes={} nonmonotonic={}",
+            r.video,r.joins,r.audio,r.bytes,r.nonmonotonic);
+    } else {
+        println!("TAILNET_RECEIVED unobservable_on_sender=true");
+    }
+    println!("MANAGED_ENCODER_STATUS {:?}",handle.video_encoder_status().snapshot());
     println!("MANAGED_TIMING vpp_p50_p95_max_ns={:?} request_p50_p95_max_ns={:?} budget_already_due={budget_late} published_after_due={publish_late}",
         percentiles(vpp_times),percentiles(request_times));
     for gap in &audit.gaps { println!("MANAGED_GAP first={} end={} reason={:?}",gap.first,gap.end,gap.reason); }
@@ -189,12 +260,18 @@ fn isolated_vaapi_managed_probe() -> Result<()> {
         "pool not released after managed close");
     ensure!(events.dropped()==0 && audit.failed==0 && r.nonmonotonic==0,
         "audit loss, encoder failure or nonmonotonic receiver timestamps");
-    ensure!(tx_report.wire_end==WireEndOutcome::Acknowledged && rx_report.wire_end==WireEndOutcome::Received,
+    ensure!(tx_report.wire_end==WireEndOutcome::Acknowledged
+        && rx_report.as_ref().is_none_or(|r|r.wire_end==WireEndOutcome::Received),
         "wire end not accepted");
     ensure!(stats.end_exclusive==stats.retired_exclusive &&
         stats.end_exclusive==stats.picture_submissions+stats.skipped_ticks(),"tick accounting mismatch");
-    ensure!(published>=10 && audit.used.len()>=10 && r.video>=30 && r.joins>=1 && r.audio>0,
-        "insufficient managed loopback coverage; not a sustained FPS gate");
-    println!("VAAPI_MANAGED_OK pool_released=2/2 loopback_only=true");
+    ensure!(published>=10 && audit.used.len()>=10 && audit.admitted>=30,
+        "insufficient managed sender coverage; not a sustained FPS gate");
+    if remote {
+        println!("VAAPI_TAILNET_SENDER_OK pool_released=2/2 receiver_playout_unverified=true");
+    } else {
+        ensure!(r.video>=30 && r.joins>=1 && r.audio>0,"insufficient loopback receiver coverage");
+        println!("VAAPI_MANAGED_OK pool_released=2/2 loopback_only=true");
+    }
     Ok(())
 }

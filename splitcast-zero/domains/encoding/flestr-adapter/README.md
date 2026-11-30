@@ -200,3 +200,51 @@ report VPP and full request p50/p95/max, budget and publication past the
 upstream capture due instant, and actual gap ranges. These are observation
 only, not new scheduling rules. Use matched workloads and compare debug
 and release before changing capture cadence or adding an upstream hook.
+
+## Physical Release baseline (2026-12-01 JST)
+
+Actual neko5 optimized 10s fixed-rate loopback: 601 retired ticks, one initial
+InputUnavailable, 600 submitted/admitted/received, no further gaps, no
+late-wake/encoder-busy/pool-busy/overrun/budget-deferred/post-encode drop.
+601 opportunities, 590 published, 589 sampled unique, one superseded and
+11 retained repeats. VPP lower-median/p95/max 2.131807/4.544369/6.144744 ms,
+request 2.341755/4.782176/13.263164 ms. 10 joins, 13,921,040 coded bytes,
+501 PCM blocks, no audit loss or nonmonotonic PTS, complete End and both
+NV12 slots released. Keep this fixed-rate Release baseline; no new scheduler,
+pool expansion or recovery change. Count-only loopback, not physical
+gameplay/decoded quality or WAN acceptance. Debug/Release and workload
+variance are not independently controlled.
+
+## Bounded Tailnet discriminator (experimental)
+
+Use upstream flestr CLI for receiver and keygen, no second receiver or
+bridge. build-peer-tools.sh builds only the upstream sender/receiver bins
+with existing PCM support, verifies the pinned dependency graph and retests
+the locked offline build. No keys are created by the build.
+
+First pass isolated_vaapi_rate_probe in Release. Then run the explicit
+isolated_vaapi_tailnet_probe test with ZC_ISOLATED_PROBE=1, ZC_MANAGED_SECONDS
+(3..30), ZC_TAILNET_PEER (neko7 Tailnet IPv4), ZC_KEY_FILE (local Noise
+private key, mode 0600), ZC_PEER_KEY_FILE (neko7 trusted public key).
+Only the local address returned by tailscale ip -4 is bound (port 45000),
+peer must be distinct and in 100.64/10 (port 45001). That range check is not
+proof of direct transport; independently verify tailscale ping/status and
+use only the intended peer. No public listeners, mailbox, relay service,
+router/firewall changes or automatic key transfer. The test uses native rate
+recreation and upstream automatic congestion/deadline controls, not the
+loopback manual 100 Mbps pacer. Synthetic PCM silence, no game audio yet.
+Stop if rate probe fails, any post-R uncertainty occurs, or direct peer
+connectivity is not established.
+
+On neko7, build the same revision and use the upstream receiver with explicit
+--bind NEKO7_TAIL_IP:45001 --peer NEKO5_TAIL_IP:45000
+--key-file LOCAL_PRIVATE --peer-key-file TRUSTED_SENDER_PUBLIC
+--headless --stream-port 4570 --exit-after-stream --playout-log receiver-playout.jsonl.
+Only loopback TCP 127.0.0.1:4570 serves NUT. Do not start public OBS output.
+Open a local player/OBS Media Source (format nut) if visual verification is
+authorized. Exchange only .pub files over existing SSH/Tailnet; never copy
+or log private keys. Start receiver after the sender build and game are ready;
+the upstream handshake is bounded. The sender emits VAAPI_TAILNET_SENDER_OK
+only for sender coverage, End ACK and local ownership; actual receiver
+playout/decoded quality is separately unobservable until receiver evidence.
+This is not a production service or physical Triple-Zero acceptance.
