@@ -1,0 +1,102 @@
+diff --git a/src/glinject.c b/src/glinject.c
+--- a/src/glinject.c
++++ b/src/glinject.c
+@@ -42,5 +42,6 @@
+ static struct vk_funcs vk_f;
+ 
+-static bool vkcapture_glvulkan = false;
++static bool vkcapture_glvulkan = false;
++static int64_t capture_interval_ns;
+ 
+ struct gl_data {
+@@ -72,7 +73,10 @@
+     uint8_t device_uuid[16];
+ 
+-    bool valid;
+-};
+-static struct gl_data data;
++    bool valid;
++    int64_t capture_slot;
++    int64_t capture_report_ns;
++    uint64_t capture_count;
++};
++static struct gl_data data;
+ 
+ #define GETADDR(s, p, func) \
+@@ -124,5 +128,19 @@
+ #endif
+ 
+-    vkcapture_glvulkan = getenv("OBS_VKCAPTURE_GLVULKAN");
++    vkcapture_glvulkan = getenv("OBS_VKCAPTURE_GLVULKAN");
++    const char *fps = getenv("OBS_VKCAPTURE_GL_FPS");
++    capture_interval_ns = 0;
++    if (fps) {
++        char *end;
++        long hz = strtol(fps, &end, 10);
++        if (end == fps || *end || hz < 0 || hz > 240) {
++            hlog("Invalid OBS_VKCAPTURE_GL_FPS; using 60");
++            hz = 60;
++        }
++        if (hz > 0) {
++            capture_interval_ns = (INT64_C(1000000000) + hz - 1) / hz;
++            hlog("OpenGL capture admission: %ld Hz", hz);
++        }
++    }
+ 
+     capture_init();
+@@ -945,7 +963,10 @@
+ static bool gl_init(void *display, void *surface)
+ {
+-    data.display = display;
+-    data.surface = surface;
+-    querySurface(&data.width, &data.height);
++    data.display = display;
++    data.surface = surface;
++    data.capture_slot = -1;
++    data.capture_report_ns = 0;
++    data.capture_count = 0;
++    querySurface(&data.width, &data.height);
+ 
+     if (data.glx) {
+@@ -1019,6 +1040,15 @@
+     }
+ 
+-    if (capture_ready() && data.surface == surface) {
+-        int width, height;
++    if (capture_ready() && data.surface == surface) {
++        int64_t now = 0;
++        if (capture_interval_ns > 0) {
++            now = os_time_get_nano();
++            int64_t slot = now / capture_interval_ns;
++            if (slot <= data.capture_slot) {
++                return;
++            }
++            data.capture_slot = slot;
++        }
++        int width, height;
+         querySurface(&width, &height);
+         if (data.height != height || data.width != width) {
+@@ -1028,7 +1058,20 @@
+             return;
+         }
+-        gl_shtex_capture();
+-    }
+-}
++        gl_shtex_capture();
++        if (capture_interval_ns > 0) {
++            if (!data.capture_report_ns) {
++                data.capture_report_ns = now;
++            } else {
++                ++data.capture_count;
++                int64_t elapsed = now - data.capture_report_ns;
++                if (elapsed >= INT64_C(5000000000)) {
++                    hlog("OpenGL blits: %.2f/s", (double)data.capture_count * 1e9 / elapsed);
++                    data.capture_count = 0;
++                    data.capture_report_ns = now;
++                }
++            }
++        }
++    }
++}
+ 
+ /* ======================================================================== */

@@ -1,0 +1,1 @@
+Archived byte-for-byte from nixfiles b06accf576ce082fc620ab92b111ca7b7b32e506, experiments/obs-vkcapture. The original package.nix expects its original repository root; it is preserved for archaeology, not an active derivation. Phase4ms no longer belongs to the nixfiles active capture configuration. No runtime fallback is registered.

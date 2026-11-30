@@ -2,7 +2,11 @@
 
 **Current direction:** [Capture-to-encode research contract revision 2](domains/capture/RESEARCH-CONTRACT.md) refines the initial work order below. Cross-domain copy/ownership optimization is permitted as a research candidate, with existing gates unchanged.
 
-An integration PoC environment for the future Splitcast product. Start with the deliberately constrained osu! / Jay / native Wayland capture host and designated studio host, establish end-to-end private two-host streaming, and generalize into Splitcast only after the domain PoCs and their integration are validated. Minimizing capture-host work remains a goal, not the definition of Splitcast Zero. Root engineering, security and physical acceptance policies apply. No workspace membership, service registration, host activation or release path is added.
+An integration PoC environment for the future Splitcast product. Start with the deliberately constrained osu! / Jay / native Wayland capture host and designated studio host, establish end-to-end private two-host streaming, and generalize into Splitcast only after the domain PoCs and their integration are validated. Minimizing capture-host work remains a goal, not the definition of Splitcast Zero. Root engineering, security and physical acceptance policies apply. No workspace membership, service registration or host activation is added. Splitcast Zero has an independent local capture release track; it is not the Splitcast product.
+
+## Working baseline — R10 (2026-11-30)
+
+R10 (`63f3b39a7edd30f1c366d907c86fcd8aa4598db0`) is the operator-selected working baseline. A 193.92 s recording contained 0 near-black frames in 11,633 decoded frames, OBS rendering and encoding each reported 2 lagged/skipped frames, and the operator reported the lowest gameplay spike frequency so far. Stock Mesa was used. This is not proof of physical zero-interference or full private two-host acceptance. See [release status](RELEASE.md) and [retained capture](domains/capture/obs-native/README.md). Phase4ms is historical only, preserved [here](domains/capture/legacy/phase4ms/README.md).
 
 ## Domain boundaries
 

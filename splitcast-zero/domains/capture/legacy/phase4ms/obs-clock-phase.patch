@@ -1,0 +1,135 @@
+diff --git a/src/capture.h b/src/capture.h
+--- a/src/capture.h
++++ b/src/capture.h
+@@ -85,1 +85,3 @@
+-    uint8_t padding[12];
++    /* Extension of zero-initialized reserved bytes; wire size unchanged. */
++    uint64_t obs_clock_anchor_ns;
++    uint32_t obs_clock_interval_ns;
+@@ -102,1 +104,2 @@
+-bool capture_ready();
++bool capture_ready();
++uint64_t capture_obs_clock_anchor(uint32_t *interval);
+diff --git a/src/capture.c b/src/capture.c
+--- a/src/capture.c
++++ b/src/capture.c
+@@ -39,1 +39,3 @@
+-    bool need_reinit;
++    bool need_reinit;
++    uint64_t obs_clock_anchor_ns;
++    uint32_t obs_clock_interval_ns;
+@@ -137,1 +139,3 @@
+-        data.accepted = control.capturing == 1;
++        data.accepted = control.capturing == 1;
++        data.obs_clock_anchor_ns = data.accepted ? control.obs_clock_anchor_ns : 0;
++        data.obs_clock_interval_ns = data.accepted ? control.obs_clock_interval_ns : 0;
+@@ -163,1 +167,7 @@
+-void capture_init_shtex(
++uint64_t capture_obs_clock_anchor(uint32_t *interval)
++{
++    *interval = data.accepted ? data.obs_clock_interval_ns : 0;
++    return data.accepted ? data.obs_clock_anchor_ns : 0;
++}
++
++void capture_init_shtex(
+diff --git a/src/vkcapture.c b/src/vkcapture.c
+--- a/src/vkcapture.c
++++ b/src/vkcapture.c
+@@ -403,1 +403,10 @@
+-    msg->no_modifiers = !!(client->import_failures == IMPORT_NO_MODIFIERS);
++    /* OBS video_time and clock_ns() use CLOCK_MONOTONIC on Linux. */
++    if (msg->capturing) {
++        uint64_t interval = obs_get_frame_interval_ns();
++        uint64_t anchor = obs_get_video_frame_time();
++        if (anchor && interval && interval <= UINT32_MAX) {
++            msg->obs_clock_anchor_ns = anchor;
++            msg->obs_clock_interval_ns = (uint32_t)interval;
++        }
++    }
++    msg->no_modifiers = !!(client->import_failures == IMPORT_NO_MODIFIERS);
+@@ -539,3 +548,12 @@
+-    if (ctx->show_cursor) {
+-        cursor_update(ctx);
+-    }
++    static int trace = -1;
++    if (trace < 0) {
++        const char *value = getenv("OBS_VKCAPTURE_CLOCK_TRACE");
++        trace = value && !strcmp(value, "1");
++    }
++    if (trace)
++        blog(LOG_INFO, "vkcapture clock render mono=%" PRId64 " obs=%" PRIu64,
++             clock_ns(), obs_get_video_frame_time());
++
++    if (ctx->show_cursor) {
++        cursor_update(ctx);
++    }
+diff --git a/src/glinject.c b/src/glinject.c
+--- a/src/glinject.c
++++ b/src/glinject.c
+@@ -45,1 +45,11 @@
+-static int64_t capture_interval_ns;
++static int64_t capture_interval_ns;
++static bool capture_sync;
++static bool capture_trace;
++static int64_t capture_lead_ns = 4000000;
++
++static int64_t capture_monotonic_ns(void)
++{
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return t.tv_sec * INT64_C(1000000000) + t.tv_nsec;
++}
+@@ -76,1 +86,2 @@
+-    int64_t capture_slot;
++    int64_t capture_slot;
++    uint64_t capture_clock_anchor;
+@@ -132,1 +143,14 @@
+-    capture_interval_ns = 0;
++    capture_interval_ns = 0;
++    const char *sync = getenv("OBS_VKCAPTURE_GL_SYNC");
++    const char *trace = getenv("OBS_VKCAPTURE_CLOCK_TRACE");
++    const char *lead = getenv("OBS_VKCAPTURE_GL_LEAD_US");
++    capture_sync = sync && !strcmp(sync, "1");
++    capture_trace = trace && !strcmp(trace, "1");
++    if (lead) {
++        char *end;
++        long us = strtol(lead, &end, 10);
++        if (end != lead && !*end && us >= 0 && us <= 15000)
++            capture_lead_ns = us * INT64_C(1000);
++        else
++            hlog("Invalid OBS_VKCAPTURE_GL_LEAD_US; using 4000");
++    }
+@@ -967,1 +991,2 @@
+-    data.capture_slot = -1;
++    data.capture_slot = -1;
++    data.capture_clock_anchor = 0;
+@@ -1046,1 +1071,19 @@
+-            int64_t slot = now / capture_interval_ns;
++            int64_t slot = now / capture_interval_ns;
++            uint32_t period = 0;
++            uint64_t anchor = 0;
++            if (capture_sync && capture_interval_ns == INT64_C(16666667)) {
++                anchor = capture_obs_clock_anchor(&period);
++                const int64_t mono = capture_monotonic_ns();
++                if (!anchor || (period != 16666666 && period != 16666667) ||
++                    (anchor != data.capture_clock_anchor &&
++                     (anchor > (uint64_t)mono || (uint64_t)mono - anchor > UINT64_C(10000000000))))
++                    anchor = 0;
++                if (anchor)
++                    slot = (mono + capture_lead_ns - (int64_t)(anchor % period)) / period;
++            }
++            if (anchor != data.capture_clock_anchor) {
++                data.capture_clock_anchor = anchor;
++                data.capture_slot = -1;
++                hlog("OpenGL clock: %s anchor=%" PRIu64 " period=%" PRIu32 " lead=%" PRId64,
++                     anchor ? "OBS" : "independent", anchor, period, capture_lead_ns);
++            }
+@@ -1060,2 +1103,6 @@
+-        gl_shtex_capture();
+-        if (capture_interval_ns > 0) {
++        const int64_t trace_start = capture_trace ? capture_monotonic_ns() : 0;
++        gl_shtex_capture();
++        if (capture_trace)
++            hlog("clock blit mono=%" PRId64 " return=%" PRId64 " slot=%" PRId64,
++                 trace_start, capture_monotonic_ns(), data.capture_slot);
++        if (capture_interval_ns > 0) {
