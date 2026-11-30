@@ -176,3 +176,47 @@ impl Drop for Allocation {
 }
 pub fn active() -> bool { unsafe { zc_broker_active() != 0 } }
 pub fn summary() { unsafe { zc_broker_summary() }; }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::{fd::FromRawFd, unix::fs::MetadataExt}};
+    #[test]
+    fn source_loss_does_not_end_authorized_process() {
+        let dir = std::env::temp_dir().join(format!("zc-authority-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let arm = dir.join("ARM");
+        let marker = dir.join("SOURCE");
+        fs::write(&arm, "").unwrap();
+        let path = CString::new(dir.join("socket").as_os_str().as_encoded_bytes()).unwrap();
+        let fd = unsafe { crate::zc_listen(path.as_ptr()) };
+        assert!(fd >= 0);
+        crate::deferred::init().unwrap();
+        let shared = Shared::new(unsafe { OwnedFd::from_raw_fd(fd) }, arm.clone());
+        let file = fs::File::create(dir.join("bo")).unwrap();
+        let meta = file.metadata().unwrap();
+        let key = (meta.dev(), meta.ino());
+        assert!(shared.note_plane(key));
+        let fd: OwnedFd = file.into();
+        let a = shared.register(&fd, key, 5504, 0, 0x0100000000000002).unwrap();
+        shared.track_toplevel(1, true);
+        assert!(shared.publish(1, &a).is_some() && marker.exists());
+        shared.no_frame(1);
+        assert!(arm.exists() && marker.exists());
+        shared.source_lost(1);
+        assert!(arm.exists() && !marker.exists());
+        shared.track_toplevel(1, false);
+        shared.track_toplevel(2, true);
+        assert!(shared.publish(2, &a).is_some() && marker.exists());
+        shared.track_toplevel(3, true);
+        assert!(arm.exists() && !marker.exists());
+        assert!(shared.publish(2, &a).is_none());
+        shared.track_toplevel(3, false);
+        assert!(shared.publish(2, &a).is_some() && marker.exists());
+        shared.disarm();
+        assert!(!arm.exists() && !marker.exists());
+        assert!(shared.publish(2, &a).is_none());
+        drop(a);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

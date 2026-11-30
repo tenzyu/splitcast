@@ -6,7 +6,7 @@ An integration PoC environment for the future Splitcast product. Start with the 
 
 ## Working baseline — R10 (2026-11-30)
 
-R10 (`63f3b39a7edd30f1c366d907c86fcd8aa4598db0`) is the operator-selected working baseline. A 193.92 s recording contained 0 near-black frames in 11,633 decoded frames, OBS rendering and encoding each reported 2 lagged/skipped frames, and the operator reported the lowest gameplay spike frequency so far. Stock Mesa was used. This is not proof of physical zero-interference or full private two-host acceptance. Version 0.1.1 exposes the package overlay and an automatically authorized fullscreen capture launcher. See [release status](RELEASE.md) and [retained capture](domains/capture/obs-native/README.md). Phase4ms is historical only, preserved [here](domains/capture/legacy/phase4ms/README.md).
+R10 (`63f3b39a7edd30f1c366d907c86fcd8aa4598db0`) is the operator-selected working baseline. A 193.92 s recording contained 0 near-black frames in 11,633 decoded frames, OBS rendering and encoding each reported 2 lagged/skipped frames, and the operator reported the lowest gameplay spike frequency so far. Stock Mesa was used. This is not proof of physical zero-interference or full private two-host acceptance. Version 0.1.2 exposes the package overlay and an automatically authorized process-scoped capture launcher. See [release status](RELEASE.md) and [retained capture](domains/capture/obs-native/README.md). Phase4ms is historical only, preserved [here](domains/capture/legacy/phase4ms/README.md).
 
 ## Domain boundaries
 

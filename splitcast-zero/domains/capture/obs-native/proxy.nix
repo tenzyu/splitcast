@@ -1,7 +1,7 @@
 { lib, rustPlatform }:
 rustPlatform.buildRustPackage {
   pname = "splitcast-zero-obs-proxy";
-  version = "0.1.1";
+  version = "0.1.2";
   src = lib.cleanSource ./.;
   cargoLock = {
     lockFile = ./Cargo.lock;

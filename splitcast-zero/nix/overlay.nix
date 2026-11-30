@@ -32,7 +32,7 @@ in {
   splitcast-zero-obs-proxy = proxy;
   obs-studio-plugins = prev.obs-studio-plugins // { splitcast-zero = plugin; };
   osu-lazer-capture = final.symlinkJoin {
-    name = "osu-lazer-capture-0.1.1";
+    name = "osu-lazer-capture-0.1.2";
     paths = [ launcher desktop ];
     meta.mainProgram = "osu-lazer-capture";
   };

@@ -1,7 +1,7 @@
 { stdenv, lib, obs-studio, pkg-config, libglvnd, simde }:
 stdenv.mkDerivation {
   pname = "splitcast-zero-obs";
-  version = "0.1.1";
+  version = "0.1.2";
   src = lib.cleanSource ./.;
   nativeBuildInputs = [ pkg-config ];
   buildInputs = [ obs-studio libglvnd simde ];
