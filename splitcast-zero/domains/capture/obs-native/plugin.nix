@@ -12,7 +12,7 @@ stdenv.mkDerivation {
     test -f "$inc/obs-module.h" || inc="$inc/obs"
     test -f "$inc/obs-module.h"
     $CC -std=c11 -O2 -fPIC -shared -Wall -Wextra -I. -I"$inc" \
-      $(pkg-config --cflags libobs egl gl) obs/source.c transport.c \
+      $(pkg-config --cflags libobs egl gl) obs/source.c obs/import_cache.c obs/native_fence.c transport.c \
       -o splitcast-zero-obs.so $(pkg-config --libs libobs egl gl) -Wl,-z,defs
     runHook postBuild
   '';

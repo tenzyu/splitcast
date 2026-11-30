@@ -8,3 +8,6 @@ libc = "0.2"
 
 [build-dependencies]
 cc = "1"
+
+# This native PoC remains independent of the product workspace.
+[workspace]

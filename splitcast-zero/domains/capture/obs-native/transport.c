@@ -5,6 +5,7 @@
 #include <linux/sync_file.h>
 #include <poll.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -14,7 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 
-_Static_assert(sizeof(struct zc_frame) == 72, "wire ABI");
+_Static_assert(sizeof(struct zc_frame) == 80, "wire ABI");
 uint64_t zc_now_ns(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
@@ -72,30 +73,66 @@ static int receive_packet(int sock,void *p,size_t n,int *fd){
     if(r!=(ssize_t)n||count>1||bad||(m.msg_flags&(MSG_TRUNC|MSG_CTRUNC))){if(*fd>=0)close(*fd);*fd=-1;return -1;}
     return 0;
 }
-int zc_offer(int listener,int dmabuf,uint32_t stride,uint32_t offset,uint64_t modifier,uint64_t generation,uint64_t device,uint64_t inode,uint64_t commit_ns){
-    if(wait_read(listener,POLLIN,0)!=1 || wait_read(dmabuf,POLLIN,0)!=1)return -1;
-    int s=accept4(listener,NULL,NULL,SOCK_CLOEXEC|SOCK_NONBLOCK);
-    if(s<0)return -1;
-    if(!peer_ok(s)){close(s);return -1;}
-    /* No capture work when producer write is not ready. The selected Wayland BO is still owned. */
-
-    /* A queued cancel or EOF means the consumer is no longer waiting. */
-    char c;ssize_t p=recv(s,&c,1,MSG_PEEK|MSG_DONTWAIT);
-    if(p>=0 || (errno!=EAGAIN && errno!=EWOULDBLOCK)){close(s);return -1;}
-    struct stat st;
-    if(fstat(dmabuf,&st)|| (uint64_t)st.st_dev!=device || (uint64_t)st.st_ino!=inode){close(s);return -1;}
-    struct zc_frame f={generation,device,inode,commit_ns,zc_now_ns(),modifier,ZC_WIDTH,ZC_HEIGHT,stride,offset,ZC_FORMAT,1};
-    if(send_packet(s,&f,sizeof(f),dmabuf)){close(s);return -1;}
-    /* No further server-to-client messages, including after read intent. */
-    (void)shutdown(s,SHUT_WR);
+_Static_assert(sizeof(struct zc_request) == 32, "request wire ABI");
+int zc_request_frame(int s, uint64_t session, uint64_t generation, uint64_t deadline_ns) {
+    uint64_t now = zc_now_ns();
+    if (deadline_ns <= now || deadline_ns - now > ZC_WAIT_MS * UINT64_C(1000000) ||
+        (!!session != !!generation)) return -1;
+    struct zc_request req = {session, generation, deadline_ns,
+                             ZC_WIRE_VERSION, 0};
+    return send_packet(s, &req, sizeof(req), -1);
+}
+int zc_accept(int listener, struct zc_request *req) {
+    int s = accept4(listener, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    if (s < 0) return -1;
+    if (!peer_ok(s) || wait_read(s, POLLIN, ZC_WAIT_MS) != 1) {close(s);return -1;}
+    int fd = -1;
+    int r = receive_packet(s, req, sizeof(*req), &fd);
+    if (fd >= 0) close(fd);
+    uint64_t now = zc_now_ns();
+    if (r || fd >= 0 || req->version != ZC_WIRE_VERSION || req->reserved || (!!req->session != !!req->generation) ||
+        req->deadline_ns < now || req->deadline_ns - now > ZC_WAIT_MS * UINT64_C(1000000)) {
+        close(s);return -1;
+    }
     return s;
 }
-int zc_receive(int s,struct zc_frame *f,int *fd){
-    *fd=-1;
-    if(wait_read(s,POLLIN,ZC_WAIT_MS)!=1)return 0;
-    if(receive_packet(s,f,sizeof(*f),fd)||*fd<0)return -1;
+int zc_ready(int dmabuf) {return wait_read(dmabuf, POLLIN, 0) == 1;}
+int zc_offer(int s, int dmabuf, const struct zc_frame *frame) {
+    /* A queued cancellation or EOF forbids a grant. No GPU work happens here. */
+    char c;
+    ssize_t p = recv(s, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (p >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return -1;
     struct stat st;
-    if(f->version!=1||f->width!=ZC_WIDTH||f->height!=ZC_HEIGHT||f->stride!=ZC_STRIDE||f->offset||f->format!=ZC_FORMAT||f->modifier!=ZC_MODIFIER||!f->generation||!f->commit_ns||f->admission_ns<f->commit_ns||fstat(*fd,&st)||(uint64_t)st.st_dev!=f->device||(uint64_t)st.st_ino!=f->inode){close(*fd);*fd=-1;return -1;}
+    if (fstat(dmabuf, &st) || (uint64_t)st.st_dev != frame->device ||
+        (uint64_t)st.st_ino != frame->inode) return -1;
+    if (send_packet(s, frame, sizeof(*frame), dmabuf)) return -1;
+    (void)shutdown(s, SHUT_WR);
+    return 0;
+}
+static bool wait_until(int fd, uint64_t deadline_ns) {
+    for (;;) {
+        uint64_t now = zc_now_ns();
+        if (now >= deadline_ns || deadline_ns - now > ZC_WAIT_MS * UINT64_C(1000000)) return false;
+        uint64_t left = deadline_ns - now;
+        struct timespec ts = {(time_t)(left / 1000000000), (long)(left % 1000000000)};
+        struct pollfd p = {.fd = fd, .events = POLLIN};
+        int r = ppoll(&p, 1, &ts, NULL);
+        if (r < 0 && errno == EINTR) continue;
+        return r == 1 && (p.revents & POLLIN) && !(p.revents & (POLLERR | POLLNVAL)) && zc_now_ns() < deadline_ns;
+    }
+}
+int zc_receive(int s, struct zc_frame *f, int *fd, uint64_t deadline_ns) {
+    *fd = -1;
+    if (!wait_until(s, deadline_ns)) return 0;
+    if (receive_packet(s, f, sizeof(*f), fd) || *fd < 0) return -1;
+    struct stat st;
+    if (f->version != ZC_WIRE_VERSION || f->width != ZC_WIDTH || f->height != ZC_HEIGHT ||
+        f->stride != ZC_STRIDE || f->offset || f->format != ZC_FORMAT || f->modifier != ZC_MODIFIER ||
+        !f->session || !f->generation || !f->commit_ns || f->admission_ns < f->commit_ns || fstat(*fd,&st) ||
+        (uint64_t)st.st_dev != f->device || (uint64_t)st.st_ino != f->inode) {
+        close(*fd);*fd = -1;return -1;
+    }
+    if (zc_now_ns() >= deadline_ns) { close(*fd); *fd = -1; return 0; }
     return 1;
 }
 int zc_no_read(int s){return send_packet(s,"C",1,-1);}

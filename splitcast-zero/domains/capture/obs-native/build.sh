@@ -15,7 +15,7 @@ if [[ ! -f Cargo.lock ]]; then cargo generate-lockfile; fi
 cargo build --release --locked
 mkdir -p build
 cc -std=c11 -O2 -fPIC -shared -Wall -Wextra -I. -I"$inc" \
-  $(pkg-config --cflags libobs egl gl) obs/source.c transport.c -o build/splitcast-zero-obs.so \
+  $(pkg-config --cflags libobs egl gl) obs/source.c obs/import_cache.c obs/native_fence.c transport.c -o build/splitcast-zero-obs.so \
   -L"$ZC_OBS_RUNTIME/lib" $(pkg-config --libs libobs egl gl) \
   -Wl,-rpath,"$ZC_OBS_RUNTIME/lib" -Wl,-z,defs
 linked=$(ldd build/splitcast-zero-obs.so | awk '$1 ~ /^libobs\.so/ {print $3}')

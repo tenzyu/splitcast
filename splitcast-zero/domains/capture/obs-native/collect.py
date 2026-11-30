@@ -27,7 +27,7 @@ def stats(values):
 
 
 def identity(r):
-    return tuple(int(r[k]) for k in ('generation', 'dev', 'inode', 'commit_ns'))
+    return (int(r.get('session', 0)),) + tuple(int(r[k]) for k in ('generation', 'dev', 'inode', 'commit_ns'))
 
 
 def diff_ms(values):
@@ -40,6 +40,10 @@ def join(proxy, obs):
     success = collections.Counter(identity(x) for x in leases if x['result']=='1')
     read = collections.Counter(identity(x) for x in draws)
     ticks = collections.Counter(int(x['tick_ns']) for x in draws)
+    tick_frames = collections.defaultdict(set)
+    for x in draws:
+        tick_frames[int(x['tick_ns'])].add(identity(x))
+    release_rows = list(rows(proxy, 'ZC_RELEASE '))
     requests = [int(x['request_ns']) for x in draws]
     commits = [int(x['commit_ns']) for x in draws]
     admissions = [int(x['admission_ns']) for x in draws]
@@ -51,15 +55,17 @@ def join(proxy, obs):
         'successful_lease_without_draw_log': sum((success-read).values()),
         'duplicate_draw_identities': sum(n-1 for n in read.values()),
         'unique_obs_tick_ids': len(ticks), 'repeated_tick_draws': sum(n-1 for n in ticks.values()),
+        'mixed_generation_ticks': sum(len(ids)>1 for ids in tick_frames.values()),
         'nonincreasing_source_commit_observations': sum(b<=a for a,b in zip(commits,commits[1:])),
         'source_commit_observation_gaps_ms':stats(diff_ms(commits)),
         'admission_gaps_ms':stats(diff_ms(admissions)),
         'commit_observation_to_admission_ms':stats([(a-c)/1e6 for a,c in zip(admissions,commits)]),
         'render_request_to_fence_submit_ms':stats([(int(x['fence_submit_ns'])-r)/1e6 for x,r in zip(draws,requests)]),
-        'release_gate_ms':stats([float(x['release_gate_ms']) for x in leases]),
+        'release_gate_ms':stats([float(x['release_gate_ms']) for x in (release_rows or leases) if 'release_gate_ms' in x]),
         'lease_to_gate_completion_ms':stats([float(x['lease_ms']) for x in leases]),
         'fatal_proxy_lines':sum('FATAL' in l for l in pathlib.Path(proxy).read_text(errors='replace').splitlines()),
         'source_summaries':list(rows(obs,'[splitcast-zero] summary ')),
+        'broker_summaries':list(rows(proxy,'ZC_BROKER ')),
         'warning':'Commit observations are not producer presentation timestamps; OBS ticks are not decoded-frame identity. Logs include preview/filter renders. Do not infer physical acceptance.'}
 
 
@@ -81,7 +87,7 @@ def main():
             'acceptance':'OPEN: no encoded frame to source content proof, Phase4ms comparison, gameplay, resource, scanout or physical A/V evidence.'}
     print(json.dumps(result,indent=2))
     s=result['source_evidence']
-    if not s['draws'] or s['fatal_proxy_lines'] or s['draw_without_matching_successful_lease'] or s['successful_lease_without_draw_log'] or not result['decoded_output']['decoded_frames']:
+    if not s['draws'] or s['fatal_proxy_lines'] or s['draw_without_matching_successful_lease'] or s['successful_lease_without_draw_log'] or s['mixed_generation_ticks'] or not result['decoded_output']['decoded_frames']:
         return 2
     return 0
 

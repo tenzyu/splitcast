@@ -1,0 +1,130 @@
+//! Capture ownership authority and source-selection policy, independent of OBS.
+use std::{collections::{HashMap, HashSet}, ffi::{CString, c_char}, os::fd::{AsRawFd, OwnedFd},
+    path::PathBuf, process::exit, sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}}};
+
+unsafe extern "C" {
+    fn zc_broker_start(listener: i32, arm_path: *const c_char) -> i32;
+    fn zc_broker_register(fd: i32, stride: u32, offset: u32, modifier: u64, device: u64, inode: u64) -> i32;
+    fn zc_broker_publish(slot: i32, generation: u64, commit_ns: u64) -> i32;
+    fn zc_broker_retire(slot: i32);
+    fn zc_broker_unregister(slot: i32);
+    fn zc_broker_alias(device: u64, inode: u64) -> i32;
+    fn zc_broker_disable() -> i32;
+    fn zc_broker_active() -> i32;
+    fn zc_broker_summary();
+    fn zc_now_ns() -> u64;
+}
+
+pub type Key = (u64, u64);
+pub const APP: &str = "osu!";
+
+#[derive(Default)]
+struct Selection {
+    selected: Option<u64>,
+    eligible: HashSet<u64>,
+    seen: HashMap<Key, bool>,
+    stopped: bool,
+}
+
+struct Inner {
+    _listener: OwnedFd,
+    armed: PathBuf,
+    seq: AtomicU64,
+    state: Mutex<Selection>,
+}
+
+#[derive(Clone)]
+pub struct Shared(Arc<Inner>);
+
+impl Shared {
+    pub fn new(listener: OwnedFd, armed: PathBuf) -> Self {
+        let path = CString::new(armed.as_os_str().as_encoded_bytes()).expect("arm path");
+        if unsafe { zc_broker_start(listener.as_raw_fd(), path.as_ptr()) } != 0 {
+            eprintln!("BLOCKED: lease broker startup");
+            exit(2);
+        }
+        Self(Arc::new(Inner { _listener: listener, armed, seq: AtomicU64::new(1), state: Mutex::new(Selection::default()) }))
+    }
+    pub fn next(&self) -> u64 { self.0.seq.fetch_add(1, Ordering::Relaxed) }
+    fn stop_locked(&self, state: &mut Selection, protocol: bool) {
+        state.stopped = true;
+        let active = unsafe { zc_broker_disable() } != 0;
+        let _ = std::fs::remove_file(&self.0.armed);
+        let _ = std::fs::write(self.0.armed.with_file_name("BLOCKED"), b"restart trial to rearm\n");
+        if protocol && active {
+            eprintln!("FATAL unsupported release protocol while lease active");
+            exit(1);
+        }
+    }
+    pub fn disarm(&self) { self.stop_locked(&mut self.0.state.lock().unwrap(), false); }
+    pub fn disarm_protocol(&self) { self.stop_locked(&mut self.0.state.lock().unwrap(), true); }
+    pub fn track_toplevel(&self, token: u64, eligible: bool) {
+        let mut s = self.0.state.lock().unwrap();
+        if eligible { s.eligible.insert(token); } else { s.eligible.remove(&token); }
+        if s.eligible.len() > 1 && s.selected.is_some() {
+            self.stop_locked(&mut s, false);
+            eprintln!("CAPTURE_STOP ambiguous game toplevel");
+        }
+    }
+    pub fn source_lost(&self, token: u64) {
+        let mut s = self.0.state.lock().unwrap();
+        if s.selected == Some(token) && !s.stopped {
+            self.stop_locked(&mut s, false);
+            eprintln!("CAPTURE_STOP source_lost");
+        }
+    }
+    // All selection/alias changes and publication serialize here. The broker never
+    // enters this lock; release waits do not hold it.
+    pub fn publish(&self, token: u64, allocation: &Allocation) {
+        let mut s = self.0.state.lock().unwrap();
+        if s.stopped || s.eligible.len() != 1 || !s.eligible.contains(&token) { return; }
+        match s.selected {
+            Some(selected) if selected != token => return,
+            None => {
+                if !self.0.armed.is_file() { return; }
+                s.selected = Some(token);
+                eprintln!("SELECTED_SOURCE token={token} app={APP:?}");
+            }
+            _ => {}
+        }
+        let generation = self.next();
+        let commit_ns = unsafe { zc_now_ns() };
+        if unsafe { zc_broker_publish(allocation.slot, generation, commit_ns) } < 0 {
+            eprintln!("FATAL reattach of leased allocation");
+            exit(1);
+        }
+    }
+    pub fn note_plane(&self, key: Key) -> bool {
+        let mut s = self.0.state.lock().unwrap();
+        if unsafe { zc_broker_alias(key.0, key.1) } < 0 {
+            eprintln!("FATAL alias registered while leased");
+            exit(1);
+        }
+        if s.seen.len() >= 4096 {
+            self.stop_locked(&mut s, false);
+            return false;
+        }
+        if let Some(alias) = s.seen.get_mut(&key) { *alias = true; false }
+        else { s.seen.insert(key, false); true }
+    }
+    pub fn register(&self, fd: &OwnedFd, key: Key, stride: u32, offset: u32, modifier: u64) -> Option<Allocation> {
+        let s = self.0.state.lock().unwrap();
+        if s.stopped || s.seen.get(&key) != Some(&false) { return None; }
+        let slot = unsafe { zc_broker_register(fd.as_raw_fd(), stride, offset, modifier, key.0, key.1) };
+        if slot >= 0 { Some(Allocation { slot, key }) } else { None }
+    }
+}
+
+pub struct Allocation { slot: i32, key: Key }
+impl Allocation {
+    pub fn retire(&self) { unsafe { zc_broker_retire(self.slot) }; }
+    pub fn invalidate(&self) {
+        if unsafe { zc_broker_alias(self.key.0, self.key.1) } < 0 {
+            eprintln!("FATAL ambiguous owner of leased allocation");
+            exit(1);
+        }
+    }
+}
+impl Drop for Allocation { fn drop(&mut self) { unsafe { zc_broker_unregister(self.slot) }; } }
+pub fn active() -> bool { unsafe { zc_broker_active() != 0 } }
+pub fn summary() { unsafe { zc_broker_summary() }; }
