@@ -1,4 +1,4 @@
-//! Fixed-rate physical integration candidate. The existing flestr worker
+//! Native VAAPI physical integration candidate. The existing flestr worker
 //! owns scheduling and completion. No additional queue or worker is created.
 use super::Slot;
 use anyhow::{Context, Result, ensure, bail};
@@ -7,7 +7,7 @@ use flestr_media::{
     AdapterId, AdapterPreference, AsyncVideoEncoder, BackendProbeResult, BackendStatus,
     CompletionToken, EncodeCaps, EncodeInput, EncodeOffer, EncodeResult, EncodeTarget,
     EncodeTransfer, EncodedAu, EncoderOpen, EncoderSubmission, EncoderTimestamps,
-    FenceState, FrameDesc, NativeEncodeEvidence, NativePreference, NativeSurfaceKind,
+    FenceState, FrameDesc, NativeEncodeEvidence, NativeRateAction, NativeRateChange, NativePreference, NativeSurfaceKind,
     NativeTransfer, PixelFormat, PlatformSurface, RawAccessUnit, RefreshIntent,
     VideoBackend, VideoCodec, VideoConfig, VideoDirection, VideoProvider, VideoProviderRegistry,
 };
@@ -54,10 +54,19 @@ impl EncodeTarget for Target {
 }
 
 pub fn registry(display: Arc<IntelVaDisplay>) -> Result<Arc<VideoProviderRegistry>> {
-    Ok(Arc::new(VideoProviderRegistry::new(vec![Arc::new(Provider(display))])?))
+    registry_with_mode(display, false)
 }
 
-struct Provider(Arc<IntelVaDisplay>);
+/// Opt-in experiment: recreate only at a selected rate change, with an IDR.
+/// No independent bandwidth estimator, bitrate ladder or timer.
+pub fn registry_adaptive(display: Arc<IntelVaDisplay>) -> Result<Arc<VideoProviderRegistry>> {
+    registry_with_mode(display, true)
+}
+fn registry_with_mode(display: Arc<IntelVaDisplay>, adaptive: bool) -> Result<Arc<VideoProviderRegistry>> {
+    Ok(Arc::new(VideoProviderRegistry::new(vec![Arc::new(Provider(display,adaptive))])?))
+}
+
+struct Provider(Arc<IntelVaDisplay>, bool);
 impl VideoProvider for Provider {
     fn backend(&self) -> VideoBackend { BACKEND }
     fn probe(&self) -> Vec<BackendProbeResult> {
@@ -88,11 +97,10 @@ impl VideoProvider for Provider {
         ensure!(Arc::ptr_eq(display,&self.0), "VA display mismatch");
         let rate = request.config.bitrate_limit_bps;
         let gop = request.config.gop.max_frames.map_or(60, |g| g.get());
-        let mut raw = ptr::null_mut();
-        let r = unsafe { zc_av_open_persistent(display.handle(),VISIBLE.0 as c_int,VISIBLE.1 as c_int,
-            CODED.0 as c_int,CODED.1 as c_int,rate as i64,c_int::try_from(gop)?,&mut raw) };
-        ensure!(r == 0 && !raw.is_null(), "persistent h264_vaapi open: {r}");
-        Ok(Box::new(Encoder { raw, display:display.clone(), rate, generation:None, force:true }))
+        let gop=c_int::try_from(gop)?;
+        let raw=open_codec(display,rate,gop)?;
+        Ok(Box::new(Encoder { raw, display:display.clone(), rate, rate_limit:rate,
+            gop, adaptive:self.1, generation:None, force:true }))
     }
 }
 
@@ -114,10 +122,28 @@ unsafe extern "C" {
     fn vaSyncSurface(d:*mut c_void,id:u32)->c_int;
 }
 
+fn open_codec(display:&IntelVaDisplay,rate:u64,gop:c_int)->Result<*mut c_void> {
+    let mut raw=ptr::null_mut();
+    let r=unsafe { zc_av_open_persistent(display.handle(),VISIBLE.0 as c_int,VISIBLE.1 as c_int,
+        CODED.0 as c_int,CODED.1 as c_int,i64::try_from(rate)?,gop,&mut raw) };
+    ensure!(r==0 && !raw.is_null(),"persistent h264_vaapi open: {r}");
+    Ok(raw)
+}
+
+/// Only pick actual offered plans. Prefer the current native rate if it is
+/// one of the valid alternatives; do not create an extra adaptation policy.
+fn choose_rate(current:u64,limit:u64,requested:u64,fallback:[Option<u64>;2])->Option<u64> {
+    let mut candidates=std::iter::once(requested).chain(fallback.into_iter().flatten())
+        .filter(|r| *r>0 && *r<=limit);
+    if candidates.clone().any(|r|r==current) { Some(current) } else { candidates.next() }
+}
 struct Encoder {
     raw:*mut c_void,
     display:Arc<IntelVaDisplay>,
     rate:u64,
+    rate_limit:u64,
+    gop:c_int,
+    adaptive:bool,
     generation:Option<u64>,
     force:bool,
 }
@@ -133,7 +159,10 @@ impl Encoder {
     }
     fn picture(&mut self, job: &EncoderSubmission, evidence:&mut NativeEncodeEvidence) -> Result<EncodeResult> {
         ensure!(!self.raw.is_null(),"closed VAAPI encoder");
-        if job.target_video_bps != self.rate { return Ok(EncodeResult::Skipped); }
+        if job.target_video_bps == 0 || job.target_video_bps > self.rate_limit
+            || (!self.adaptive && job.target_video_bps != self.rate) {
+            return Ok(EncodeResult::Skipped);
+        }
         if self.generation.is_some_and(|g| job.key.stream_generation<g) {
             return Ok(EncodeResult::Skipped);
         }
@@ -142,6 +171,21 @@ impl Encoder {
             .context("foreign native surface")?;
         ensure!(Arc::ptr_eq(&surface.slot.display,&self.display),"foreign VA display");
         surface.poll_acquire()?;
+        if job.target_video_bps!=self.rate {
+            // The prior picture returned only after input reference release
+            // and vaSyncSurface. Recreate serially, never run two encoders.
+            // No in-place libavcodec rate-change capability is claimed.
+            self.close();
+            self.force=true;
+            self.raw=open_codec(&self.display,job.target_video_bps,self.gop)?;
+            self.rate=job.target_video_bps;
+            evidence.applied_bitrate=self.rate;
+            evidence.rate_change=Some(NativeRateChange {
+                action:NativeRateAction::Recreated,attempted_bitrate:self.rate,
+                candidate_status:None,rollback_status:None,
+            });
+            surface.poll_acquire()?;
+        }
         let force=self.force || self.generation!=Some(job.key.stream_generation)
             || !matches!(job.refresh_intent,RefreshIntent::None);
         let mut packet=Packet::new();
@@ -183,10 +227,9 @@ impl Encoder {
 }
 impl AsyncVideoEncoder for Encoder {
     fn max_in_flight(&self)->NonZeroUsize { NonZeroUsize::MIN }
-    // Explicit fixed-rate experiment: never silently exceed the current
-    // requested rate. No dynamic RC capability is claimed yet.
-    fn select_bitrate(&self,requested:u64,_:[Option<u64>;2])->Option<u64> {
-        (self.rate<=requested).then_some(self.rate)
+    fn select_bitrate(&self,requested:u64,fallback:[Option<u64>;2])->Option<u64> {
+        if self.adaptive { choose_rate(self.rate,self.rate_limit,requested,fallback) }
+        else { (self.rate<=requested).then_some(self.rate) }
     }
     fn submit(&mut self,job:EncoderSubmission,done:CompletionToken) {
         let start=Instant::now();
@@ -206,3 +249,16 @@ impl AsyncVideoEncoder for Encoder {
     fn cancel(&mut self)->Result<()> { self.close(); Ok(()) }
 }
 impl Drop for Encoder { fn drop(&mut self) { self.close(); } }
+
+#[cfg(test)]
+mod rate_tests {
+    use super::choose_rate;
+    #[test]
+    fn only_upstream_candidates_and_no_recreation_when_valid() {
+        assert_eq!(choose_rate(12,12,6,[None,None]),Some(6));
+        assert_eq!(choose_rate(6,12,12,[Some(6),Some(3)]),Some(6));
+        assert_eq!(choose_rate(6,12,12,[None,None]),Some(12));
+        assert_eq!(choose_rate(6,12,20,[Some(3),None]),Some(3));
+        assert_eq!(choose_rate(6,12,20,[Some(0),None]),None);
+    }
+}

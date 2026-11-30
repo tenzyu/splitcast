@@ -164,3 +164,39 @@ audit drops, complete tick accounting, wire End and pool release; no claim
 of continuous 60fps, adaptive RC or zero-black. If the rate plan does not
 support the fixed encoder, report the observed coverage failure instead of
 silently overriding the upstream admission. No new independent timer.
+
+## Physical managed loopback baseline (2026-12-01 JST)
+
+3-second Debug diagnostic: 181 retired ticks, 162 submitted/admitted/received,
+10 late-wake, 8 encoder-busy, 1 unavailable, 0 budget-deferred or overruns.
+171 opportunities: 164 published, 7 pool-busy, 0 no-offer/input-full.
+162 unique sampled / 164 converted (98.78%); two superseded updates.
+164 VPP samples: mean 3.870983, median 3.969916, nearest-rank p95 5.761496,
+max 6.906348 ms. 3669746 coded bytes, 10 joins, 151 PCM blocks, monotonic
+receiver PTS, wire End acknowledged/received, receiver PlayoutComplete,
+both slots released. Nominal tick coverage 89.50%, no admitted AU loss.
+Do not equate three-second count-only loopback with decoded or gameplay
+acceptance. VPP service distribution includes import/synchronization and
+was measured under a different workload than the earlier isolated test.
+
+## Release diagnostic and experimental rate recreation
+
+Keep the already proven fixed-rate registry as the default. The opt-in
+registry_adaptive selects only actual upstream plan candidates; reuse the
+current rate if it is one of those candidates, otherwise recreate the
+single native codec at the selected rate. Force IDR after recreation;
+never run two codec contexts simultaneously or silently use the old
+higher rate. Recreate failure is terminal, not a fallback to CPU. This
+is not an in-place rate change or a verified WAN adaptive policy.
+isolated_vaapi_rate_probe tests 12 -> 6 -> 12 Mbps native target changes,
+including retained-frame reuse and timestamp/IDR checks. Actual bitrate
+convergence, recreation latency and change churn under congestion remain
+unverified. Do not enable adaptive registry in production.
+
+build-pinned.sh --release compiles the same pinned adapter in optimized mode.
+ZC_MANAGED_SECONDS accepts 3..30 seconds (default 3). Per-update stdout is
+off by default (ZC_MANAGED_VERBOSE=1 restores it). Diagnostic logs now
+report VPP and full request p50/p95/max, budget and publication past the
+upstream capture due instant, and actual gap ranges. These are observation
+only, not new scheduling rules. Use matched workloads and compare debug
+and release before changing capture cadence or adding an upstream hook.

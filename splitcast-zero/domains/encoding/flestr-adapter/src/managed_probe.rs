@@ -47,6 +47,7 @@ struct Audit {
     admitted: usize,
     used: BTreeSet<u64>,
     failed: usize,
+    gaps: Vec<flestr::LiveVideoGap>,
 }
 impl Audit {
     fn consume(&mut self, event: LiveVideoAuditEvent) {
@@ -58,9 +59,20 @@ impl Audit {
                 self.admitted+=1;
             }
             LiveVideoAuditEvent::Encoded{outcome:LiveEncodeOutcome::Failed,..}=>self.failed+=1,
+            LiveVideoAuditEvent::Gap(gap)=>self.gaps.push(gap),
             _=>{}
         }
     }
+}
+fn percentiles(mut values:Vec<u64>)->(u64,u64,u64) {
+    values.sort_unstable();
+    if values.is_empty(){return (0,0,0)}
+    (values[(values.len()-1)/2],values[(values.len()*95).div_ceil(100)-1],*values.last().unwrap())
+}
+#[test]
+fn diagnostic_percentiles() {
+    assert_eq!(percentiles(vec![5,1,4,2,3]),(3,5,5));
+    assert_eq!(percentiles(vec![]),(0,0,0));
 }
 
 #[test]
@@ -99,11 +111,17 @@ fn isolated_vaapi_managed_probe() -> Result<()> {
     let LiveCaptureParts{handle,mut video,..}=parts;
     let mut budget=handle.video_tick_budget();
     let clock=handle.started().wait_timeout(Duration::from_secs(6)).context("sender start timeout")??;
-    println!("MANAGED_OPENED loopback=true fixed_rate={RATE} layout={layout:?}");
-    let end=Instant::now()+Duration::from_secs(3);
+    let seconds=std::env::var("ZC_MANAGED_SECONDS").unwrap_or_else(|_|"3".into()).parse::<u64>()?;
+    ensure!((3..=30).contains(&seconds),"diagnostic duration must be 3..30 seconds");
+    let verbose=std::env::var("ZC_MANAGED_VERBOSE").as_deref()==Ok("1");
+    println!("MANAGED_OPENED loopback=true fixed_rate={RATE} seconds={seconds} debug_assertions={} layout={layout:?}",cfg!(debug_assertions));
+    let end=Instant::now()+Duration::from_secs(seconds);
     let mut last_attempt=None;
     let (mut attempts,mut published,mut misses,mut busy,mut full)=(0,0,0,0,0);
     let mut audit=Audit::default();
+    let mut vpp_times=Vec::new();
+    let mut request_times=Vec::new();
+    let (mut budget_late,mut publish_late)=(0,0);
     let result=(||->Result<()> {
         loop {
             if Instant::now()>=end { break; }
@@ -119,12 +137,19 @@ fn isolated_vaapi_managed_probe() -> Result<()> {
                     && last_attempt.is_none_or(|t|b.tick>t) {
                     last_attempt=Some(b.tick);
                     attempts+=1;
+                    let started=Instant::now();
+                    let due=clock.video_due(b.tick);
+                    budget_late+=usize::from(due.is_some_and(|d|started>=d));
                     match source.update(&mut video,&handle,b.tick,
                         splitcast_zero_encoding::now_ns()+6_000_000)? {
                         Update::Published{frame,capture_id,vpp_ns}=>{
                             published+=1;
-                            println!("MANAGED_UPDATE tick={} capture_id={capture_id} generation={} vpp_ns={vpp_ns} sender_us={}",
-                                b.tick,frame.generation,clock.sender_time_us(Instant::now()));
+                            let finished=Instant::now();
+                            vpp_times.push(vpp_ns);
+                            request_times.push(finished.duration_since(started).as_nanos().min(u128::from(u64::MAX)) as u64);
+                            publish_late+=usize::from(due.is_some_and(|d|finished>=d));
+                            if verbose { println!("MANAGED_UPDATE tick={} capture_id={capture_id} generation={} vpp_ns={vpp_ns} sender_us={}",
+                                b.tick,frame.generation,clock.sender_time_us(finished)); }
                         }
                         Update::NoOffer=>misses+=1,
                         Update::PoolBusy=>busy+=1,
@@ -155,6 +180,9 @@ fn isolated_vaapi_managed_probe() -> Result<()> {
     let r=sink.0.lock().unwrap();
     println!("MANAGED_SUMMARY attempts={attempts} published={published} no_offer={misses} pool_busy={busy} input_full={full} sampled_unique={} submitted={} admitted={} failed={} received={} joins={} audio_blocks={} bytes={} nonmonotonic={} audit_dropped={} stats={stats:?}",
         audit.used.len(),audit.submitted,audit.admitted,audit.failed,r.video,r.joins,r.audio,r.bytes,r.nonmonotonic,events.dropped());
+    println!("MANAGED_TIMING vpp_p50_p95_max_ns={:?} request_p50_p95_max_ns={:?} budget_already_due={budget_late} published_after_due={publish_late}",
+        percentiles(vpp_times),percentiles(request_times));
+    for gap in &audit.gaps { println!("MANAGED_GAP first={} end={} reason={:?}",gap.first,gap.end,gap.reason); }
     println!("MANAGED_CLOSE tx={tx_report:?} rx={rx_report:?}");
     ensure!(epoch.is_current(),"source epoch changed");
     ensure!(source.slots.iter().all(|s|Arc::strong_count(s)==1 && !s.uncertain.load(Ordering::Acquire)),

@@ -313,6 +313,14 @@ mod tests {
     #[test]
     #[ignore = "requires isolated authorized R10 game and Intel VAAPI hardware"]
     fn isolated_vaapi_persistent_probe() -> Result<()> {
+        persistent_probe(false)
+    }
+    #[test]
+    #[ignore = "requires isolated authorized R10 game and Intel VAAPI hardware"]
+    fn isolated_vaapi_rate_probe() -> Result<()> {
+        persistent_probe(true)
+    }
+    fn persistent_probe(adaptive:bool) -> Result<()> {
         use flestr::{FrameRate, media::VideoLayout};
         use flestr_media::{AsyncVideoEncoder, CompletionToken, EncodeKey,
             EncodeResult, EncoderSubmission, GopPolicy, H264Parser, RefreshIntent,
@@ -320,19 +328,22 @@ mod tests {
         use std::{path::PathBuf,sync::mpsc,thread,time::{Duration,Instant}};
         ensure!(std::env::var("ZC_ISOLATED_PROBE").as_deref()==Ok("1"),"isolated test only");
         let display=diagnostic_display()?;
-        let registry=av_provider::registry(display.clone())?;
+        let registry=if adaptive {av_provider::registry_adaptive(display.clone())?}
+            else {av_provider::registry(display.clone())?};
         let config=VideoConfig{codec:VideoCodec::H264,backend:BackendChoice::Require(av_provider::BACKEND),
             bitrate_limit_bps:12_000_000,gop:GopPolicy::default()};
         let layout=VideoLayout::new(VISIBLE.0,VISIBLE.1,FrameRate::new(60,1)?)?;
         let mut encoder=registry.open_encoder_for_target(config,layout,Arc::new(av_provider::Target(display.clone())))?;
-        ensure!(encoder.select_bitrate(6_000_000,[None,None]).is_none(),"fixed rate must not silently exceed requested rate");
+        ensure!(encoder.select_bitrate(6_000_000,[None,None])==
+            if adaptive {Some(6_000_000)} else {None},"rate capability mismatch");
         println!("VAAPI_PROVIDER_OPENED {:?}",encoder.offer());
         let runtime=std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR")?;
         let epoch=Epoch::open(PathBuf::from(runtime).join("splitcast-zero-obs"))?;
         let mut source=Source::new_vaapi(display,epoch)?;
         let mut parser=H264Parser::for_dimensions(VISIBLE.0,VISIBLE.1);
         let mut held:Option<VideoFrame>=None;
-        let (mut fresh,mut repeats,mut joins,mut bytes)=(0,0,0,0usize);
+        let (mut fresh,mut repeats,mut joins,mut bytes,mut rate_changes)=(0,0,0,0usize,0);
+        let mut active_rate=config.bitrate_limit_bps;
         let start=Instant::now();
         // A bounded diagnostic only, no runtime capture scheduler.
         for tick in 0..12u64 {
@@ -349,11 +360,14 @@ mod tests {
                 }
             } else {repeats+=1;}
             let frame=held.as_ref().context("no initial grant; inconclusive")?.for_tick(tick);
+            let rate=if adaptive && (4..8).contains(&tick) {6_000_000} else {config.bitrate_limit_bps};
+            let changed=rate!=active_rate;
             let force=tick==0||tick==6;
+            ensure!(encoder.select_bitrate(rate,[None,None])==Some(rate),"unsupported requested test rate");
             let (tx,rx)=mpsc::sync_channel(1);
             encoder.submit(EncoderSubmission{key:EncodeKey{stream_generation:0,tick},pts_us:layout.frame_rate.pts_us(tick),
                 refresh_intent:if force {RefreshIntent::Gop}else{RefreshIntent::None},
-                target_video_bps:config.bitrate_limit_bps,max_au_bytes_hint:None,frame},
+                target_video_bps:rate,max_au_bytes_hint:None,frame},
                 CompletionToken::new(move|r,e,_|{let _=tx.send((r,e));}));
             let (r,e)=rx.recv_timeout(Duration::from_secs(5))?;
             let au=match r {EncodeResult::Au(au)=>au,EncodeResult::Failed(err)=>return Err(err),
@@ -361,9 +375,13 @@ mod tests {
             let len=au.bytes.len();
             let VideoPreparation::Picture(pic)=parser.prepare_access_unit(tick,au.bytes)
                 else {anyhow::bail!("parser rejected tick {tick}")};
-            if force {ensure!(pic.as_join().is_some(),"missing IDR at tick {tick}"); joins+=1;}
+            if force || changed {ensure!(pic.as_join().is_some(),"missing IDR at tick {tick}"); joins+=1;}
             let e=e.context("missing completion evidence")?;
-            println!("VAAPI_AU tick={tick} bytes={len} encode_ns={} join={}",e.callback_latency.as_nanos(),pic.as_join().is_some());
+            ensure!(e.requested_bitrate==rate && e.applied_bitrate==rate,"rate evidence mismatch");
+            ensure!(e.rate_change.is_some()==changed,"unexpected native rate recreation");
+            if changed { rate_changes+=1; active_rate=rate; }
+            println!("VAAPI_AU tick={tick} bytes={len} encode_ns={} join={} rate={} rate_change={:?}",
+                e.callback_latency.as_nanos(),pic.as_join().is_some(),rate,e.rate_change);
             bytes+=len;
         }
         drop(held);
@@ -372,8 +390,10 @@ mod tests {
         drop(encoder);
         ensure!(source.slots.iter().all(|s|Arc::strong_count(s)==1 && !s.uncertain.load(Ordering::Acquire)),
             "NV12 pool not released");
-        ensure!(fresh>=2 && repeats>=1 && joins==2,"insufficient diagnostic coverage");
-        println!("VAAPI_PERSISTENT_OK frames=12 fresh={fresh} repeated={repeats} requested_idrs={joins} bytes={bytes} pool_released=2/2");
+        ensure!(fresh>=2 && repeats>=1 && joins==if adaptive {4} else {2},"insufficient diagnostic coverage");
+        ensure!(rate_changes==if adaptive {2} else {0},"unexpected rate changes");
+        let marker=if adaptive {"VAAPI_RATE_OK"} else {"VAAPI_PERSISTENT_OK"};
+        println!("{marker} frames=12 fresh={fresh} repeated={repeats} requested_idrs={joins} rate_changes={rate_changes} bytes={bytes} pool_released=2/2");
         Ok(())
     }
 
