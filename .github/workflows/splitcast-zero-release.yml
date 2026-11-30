@@ -26,7 +26,7 @@ jobs:
       - name: Verify native and adapter behavior
         run: |
           cd splitcast-zero/domains/capture/obs-native
-          nix develop --impure --expr 'let p = (builtins.getFlake "github:NixOS/nixpkgs/f68407657ad294471eb4b2e65d193df26edf729f").legacyPackages.x86_64-linux; in p.mkShell { packages = [ p.gcc p.python3 p.ffmpeg p.cargo p.rustc ]; }' -c bash -euc 'bash tests/run.sh; python3 -m unittest discover -s tests -p "test_*.py"; cargo metadata --locked --format-version 1 > /dev/null || { cargo metadata --format-version 1 > /dev/null; echo ZC_LOCK_BEGIN; cat Cargo.lock; echo ZC_LOCK_END; exit 1; }'
+          nix develop --impure --expr 'let p = (builtins.getFlake "github:NixOS/nixpkgs/f68407657ad294471eb4b2e65d193df26edf729f").legacyPackages.x86_64-linux; in p.mkShell { packages = [ p.gcc p.python3 p.ffmpeg p.cargo p.rustc ]; }' -c bash -euc 'bash tests/run.sh; python3 -m unittest discover -s tests -p "test_*.py"; cargo metadata --locked --format-version 1 > /dev/null'
       - name: Build proxy and exact-package OBS plugin
         run: |
           nix build --impure --no-link --print-out-paths --expr 'let p = (builtins.getFlake "github:NixOS/nixpkgs/f68407657ad294471eb4b2e65d193df26edf729f").legacyPackages.x86_64-linux; s = ./splitcast-zero/domains/capture/obs-native; in [ (p.callPackage (s + "/proxy.nix") {}) (p.callPackage (s + "/plugin.nix") {}) ]'
