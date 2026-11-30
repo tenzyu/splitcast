@@ -8,6 +8,13 @@ static uint64_t now = 100000000, tick_id = 1, offered = 1, target;
 static unsigned draws, last_draw, requests, completes, imports, begin_reads;
 static bool offer_available = true, peer_alive = true, loop;
 static int storage[3];
+static char source_marker[512];
+static bool rotate_offer;
+static void rotate_source(void) {
+    assert(!unlink(source_marker));
+    int f = open(source_marker, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(f >= 0); close(f);
+}
 bool obs_source_showing(obs_source_t *o) { return o->showing; }
 uint64_t obs_get_video_frame_time(void) { return tick_id; }
 void obs_enter_graphics(void) {} void obs_leave_graphics(void) {}
@@ -37,6 +44,7 @@ int zc_request_frame(int s, uint64_t session, uint64_t generation, uint64_t dead
 int zc_receive(int s, struct zc_frame *f, int *fd, uint64_t deadline) {
     (void)s;(void)deadline; *fd=-1;
     if (!offer_available || offered <= target) return 0;
+    if (rotate_offer) { rotate_source(); rotate_offer = false; }
     *fd = dup(storage[offered % 3]); struct stat st; assert(!fstat(*fd,&st));
     *f=(struct zc_frame){.session=42,.generation=offered,.device=st.st_dev,.inode=st.st_ino,.width=ZC_WIDTH,.height=ZC_HEIGHT,.format=ZC_FORMAT,.stride=ZC_STRIDE,.modifier=ZC_MODIFIER}; return 1;
 }
@@ -49,6 +57,8 @@ int main(void) {
     assert(setenv("XDG_RUNTIME_DIR",dir,1)==0);
     snprintf(root,sizeof(root),"%s/splitcast-zero-obs",dir); assert(!mkdir(root,0700));
     snprintf(arm,sizeof(arm),"%s/ARM",root); int f=open(arm,O_CREAT|O_WRONLY,0600);assert(f>=0);close(f);
+    snprintf(source_marker,sizeof(source_marker),"%s/SOURCE",root);
+    f=open(source_marker,O_CREAT|O_WRONLY,0600);assert(f>=0);close(f);
     for (int i=0;i<3;i++) {char p[]="/tmp/zc-bo.XXXXXX";storage[i]=mkstemp(p);assert(storage[i]>=0);unlink(p);}
     obs_source_t o={.showing=true}; struct source *s=create(NULL,&o);assert(s);
     assert(!create(NULL,&o)); /* single consumer bounds pin count */
@@ -62,6 +72,15 @@ int main(void) {
     assert(!unlink(arm));tick_id++;render(s,NULL);assert(draws==6&&completes==2&&s->pin<0);
     f=open(arm,O_CREAT|O_WRONLY,0600);assert(f>=0);close(f);offered=3;tick_id++;render(s,NULL);
     assert(draws==7&&s->pin>=0);peer_alive=false;tick_id++;render(s,NULL);assert(draws==7&&s->pin<0);
-    destroy(s);for(int i=0;i<3;i++)close(storage[i]);unlink(arm);rmdir(root);rmdir(dir);
+    peer_alive=true; offered=4; tick_id++; render(s,NULL); assert(draws==8&&s->pin>=0);
+    /* Source epoch can change without removing process authorization. */
+    rotate_source(); tick_id++; render(s,NULL); assert(draws==8&&s->pin<0&&!access(arm,F_OK));
+    offered=5; tick_id++; render(s,NULL); assert(draws==9&&s->pin>=0);
+    /* Revocation racing an offer must not begin reading that offer. */
+    unsigned before_reads=begin_reads;
+    rotate_offer=true; offered=6; tick_id++; render(s,NULL);
+    assert(draws==9&&s->pin<0&&begin_reads==before_reads&&!access(arm,F_OK));
+    offered=7; tick_id++; render(s,NULL); assert(draws==10&&s->pin>=0);
+    destroy(s);for(int i=0;i<3;i++)close(storage[i]);unlink(source_marker);unlink(arm);rmdir(root);rmdir(dir);
     puts("PASS: actual adapter retains image across miss, once-per-tick request, atomic pin switch, disarm/peer-loss suppression (mock graphics)");
 }

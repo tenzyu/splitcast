@@ -2,6 +2,7 @@
 #include <obs-module.h>
 #include <graphics/graphics.h>
 #include <inttypes.h>
+#include <fcntl.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +16,7 @@
 OBS_DECLARE_MODULE()
 MODULE_EXPORT const char *obs_module_description(void) { return "Splitcast Zero original Wayland buffer capture (PoC)"; }
 
+struct epoch { struct stat arm, source; };
 struct source {
     obs_source_t *obs;
     struct zc_cache cache;
@@ -23,8 +25,8 @@ struct source {
     int pin;
     uint64_t attempted_tick;
     bool attempted;
-    dev_t arm_dev;
-    ino_t arm_ino;
+    struct epoch epoch;
+    int arm_fd, source_fd;
     struct zc_fence_context fence;
     graphics_t *graphics;
     atomic_uint_fast64_t last_use;
@@ -40,7 +42,7 @@ static void *create(obs_data_t *settings, obs_source_t *obs) {
     struct source *s = calloc(1, sizeof(*s));
     if (!s) { atomic_store(&source_exists, false); return NULL; }
     s->obs = obs;
-    s->pin = -1;
+    s->pin = s->arm_fd = s->source_fd = -1;
     atomic_init(&s->last_use, 0);
     const char *trace = getenv("ZC_TRACE");
     s->trace = trace && !strcmp(trace, "1");
@@ -73,6 +75,9 @@ static void clear_cache(struct source *s) {
         zc_cache_clear(&s->cache, texture_destroy);
     }
     s->pin = -1; s->texture = NULL; s->held = (struct zc_frame){0}; s->attempted = false;
+    if (s->arm_fd >= 0) close(s->arm_fd);
+    if (s->source_fd >= 0) close(s->source_fd);
+    s->arm_fd = s->source_fd = -1;
     atomic_store_explicit(&s->last_use, 0, memory_order_relaxed);
 }
 static void destroy(void *data) {
@@ -90,18 +95,51 @@ static void destroy(void *data) {
 }
 static uint32_t width(void *data) { (void)data; return ZC_WIDTH; }
 static uint32_t height(void *data) { (void)data; return ZC_HEIGHT; }
-static bool armed_path(char *path, size_t n, struct stat *identity) {
+static bool marker_ok(const struct stat *st) {
+    return S_ISREG(st->st_mode) && st->st_uid == getuid();
+}
+static bool same_marker(const struct stat *a, const struct stat *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+static bool same_epoch(const struct epoch *a, const struct epoch *b) {
+    return same_marker(&a->arm, &b->arm) && same_marker(&a->source, &b->source);
+}
+static bool marker_path(char *path, size_t n, const char *name) {
     const char *runtime = getenv("XDG_RUNTIME_DIR");
     if (!runtime) return false;
-    char dir[256], arm[256];
-    struct stat st;
-    int r = snprintf(dir, sizeof(dir), "%s/splitcast-zero-obs", runtime);
-    if (r < 0 || (size_t)r >= sizeof(dir) || lstat(dir, &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 077)) return false;
-    r = snprintf(arm, sizeof(arm), "%s/ARM", dir);
-    if (r < 0 || (size_t)r >= sizeof(arm) || lstat(arm, &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid()) return false;
-    if (identity) *identity = st;
-    r = snprintf(path, n, "%s/socket", dir);
+    int r = snprintf(path, n, "%s/splitcast-zero-obs/%s", runtime, name);
     return r >= 0 && (size_t)r < n;
+}
+static bool armed_path(char *path, size_t n, struct epoch *identity) {
+    char dir[256], marker[256];
+    struct stat st;
+    struct epoch e;
+    if (!marker_path(dir, sizeof(dir), "")) return false;
+    /* No trailing slash for the directory check (do not follow a symlink). */
+    dir[strlen(dir)-1] = 0;
+    if (lstat(dir, &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 077)) return false;
+    if (!marker_path(marker, sizeof(marker), "ARM") || lstat(marker, &e.arm) || !marker_ok(&e.arm)) return false;
+    if (!marker_path(marker, sizeof(marker), "SOURCE") || lstat(marker, &e.source) || !marker_ok(&e.source)) return false;
+    if (identity) *identity = e;
+    return marker_path(path, n, "socket");
+}
+/* Hold marker inodes for the epoch. A rapid unlink/recreate cannot alias an
+   existing read permission, even if the filesystem reuses inode numbers. */
+static int open_marker(const char *name, const struct stat *expected) {
+    char path[256]; struct stat st;
+    if (!marker_path(path, sizeof(path), name)) return -1;
+    int fd = open(path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    if (fstat(fd, &st) || !marker_ok(&st) || !same_marker(&st, expected)) { close(fd); return -1; }
+    return fd;
+}
+static bool bind_epoch(struct source *s, const struct epoch *e) {
+    if (s->source_fd >= 0) return same_epoch(&s->epoch, e);
+    s->arm_fd = open_marker("ARM", &e->arm);
+    s->source_fd = open_marker("SOURCE", &e->source);
+    if (s->arm_fd < 0 || s->source_fd < 0) return false;
+    s->epoch = *e;
+    return true;
 }
 static void tick(void *data, float seconds) {
     (void)seconds;
@@ -129,7 +167,7 @@ static bool draw_sdr(gs_texture_t *texture) {
     gs_enable_framebuffer_srgb(previous);
     return drawn;
 }
-static bool refresh(struct source *s, const char *path, uint64_t tick) {
+static bool refresh(struct source *s, const char *path, uint64_t tick, const struct epoch *epoch) {
     uint64_t request_ns = zc_now_ns();
     uint64_t deadline_ns = request_ns + s->wait_ms * UINT64_C(1000000);
     int conn = zc_connect(path);
@@ -142,7 +180,8 @@ static bool refresh(struct source *s, const char *path, uint64_t tick) {
     s->wait_ns += waited;
     if (waited > s->wait_max_ns) s->wait_max_ns = waited;
     char current[256];
-    if (got != 1 || !armed_path(current, sizeof(current), NULL) || zc_now_ns() >= deadline_ns ||
+    struct epoch after;
+    if (got != 1 || !armed_path(current, sizeof(current), &after) || !same_epoch(epoch, &after) || zc_now_ns() >= deadline_ns ||
         (s->pin >= 0 && (frame.session != s->held.session || frame.generation <= s->held.generation))) {
         if (fd >= 0) close(fd);
         (void)zc_no_read(conn); close(conn); return false;
@@ -167,28 +206,28 @@ static void render(void *data, gs_effect_t *ignored) {
     struct source *s = data;
     char path[256];
     if (s->failed || !obs_source_showing(s->obs)) { clear_cache(s); return; }
-    struct stat arm;
-    if (!armed_path(path, sizeof(path), &arm)) { clear_cache(s); return; }
+    struct epoch epoch;
+    if (!armed_path(path, sizeof(path), &epoch)) { clear_cache(s); return; }
+    if (!bind_epoch(s, &epoch)) { clear_cache(s); return; }
     if ((s->graphics && s->graphics != gs_get_context()) || !zc_fence_init(&s->fence) || gs_get_color_space() != GS_CS_SRGB) {
         s->failed = true; clear_cache(s);
         blog(LOG_ERROR, "[splitcast-zero] unsupported/changed EGL context or non-SDR canvas; restart source");
         return;
     }
     s->graphics = gs_get_context();
-    if (s->pin >= 0 && (!zc_pin_alive(s->pin) || s->arm_dev != arm.st_dev || s->arm_ino != arm.st_ino)) {
+    if (s->pin >= 0 && !zc_pin_alive(s->pin)) {
         clear_cache(s); return;
     }
     uint64_t tick_ns = obs_get_video_frame_time();
     if (!s->attempted || s->attempted_tick != tick_ns) {
         s->attempted = true; s->attempted_tick = tick_ns;
-        if (!refresh(s, path, tick_ns)) { s->missed++; if (s->pin >= 0) s->repeated++; }
+        if (!refresh(s, path, tick_ns, &epoch)) { s->missed++; if (s->pin >= 0) s->repeated++; }
     }
     /* No fresh offer is normal. Do not drop the last authorized image. All
        preview/program/filter renders within this tick use the same pin. */
-    struct stat after;
-    if (s->failed || !armed_path(path, sizeof(path), &after) || after.st_dev != arm.st_dev || after.st_ino != arm.st_ino ||
+    struct epoch after;
+    if (s->failed || !armed_path(path, sizeof(path), &after) || !same_epoch(&epoch, &after) ||
         (s->pin >= 0 && !zc_pin_alive(s->pin))) { clear_cache(s); return; }
-    s->arm_dev = arm.st_dev; s->arm_ino = arm.st_ino;
     if (s->pin < 0) return; /* initial acquisition only, or deliberate fail closed */
     if (!draw_sdr(s->texture)) { s->failed = true; clear_cache(s); return; }
     s->drawn++;
