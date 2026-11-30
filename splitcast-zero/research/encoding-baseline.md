@@ -64,7 +64,7 @@ The output reports a real generation, visible/coded dimensions, synchronous comp
 ## Same-display integration candidate
 
 The reusable VPP conversion is now in src/vaapi.rs and shared by vpp-probe
-and the experimental [pinned flestr adapter](flestr-adapter/README.md).
+and the experimental [pinned flestr adapter](../adapters/flestr/README.md).
 The latter selects direct native QSV on the supplied IntelVaDisplay, uses
 two bounded NV12 slots, retains the slot through upstream VaNv12Surface,
 and keeps the latest slot on a capture miss. It does not contain a periodic

@@ -15,6 +15,12 @@ fn legacy_machine(text: &str) -> bool {
         .any(|bytes| bytes.starts_with(b"neko") && bytes[4].is_ascii_digit())
 }
 
+// Store-root glob patterns validate a runtime-discovered path, not a pinned store identity.
+fn contains_store_identity(text: &str) -> bool {
+    text.match_indices(&["/", "nix/store/"].concat())
+        .any(|(offset, prefix)| !text[offset + prefix.len()..].starts_with('*'))
+}
+
 fn check_portability(directory: &Path, base: &Path, failures: &mut Vec<String>) -> io::Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -53,7 +59,7 @@ fn check_portability(directory: &Path, base: &Path, failures: &mut Vec<String>) 
                         .as_ref(),
                 )
                 && (text.contains(&["/", "home/"].concat())
-                    || text.contains(&["/", "nix/store/"].concat()))
+                    || contains_store_identity(&text))
             {
                 failures.push(format!(
                     "machine-local path in runnable file {}",
@@ -345,6 +351,13 @@ mod tests {
                 "machine-local path in runnable file runtime.json"
             ]
         );
+    }
+
+    #[test]
+    fn store_root_globs_are_not_machine_local_identities() {
+        let prefix = ["/", "nix/store/"].concat();
+        assert!(!contains_store_identity(&format!("{prefix}*/bin/*")));
+        assert!(contains_store_identity(&format!("{prefix}*/bin/* {prefix}concrete")));
     }
 
     #[test]

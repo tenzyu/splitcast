@@ -47,6 +47,11 @@ fn wait_for_exit(child: &mut Child, timeout: Duration) -> Result<std::process::E
     }
 }
 
+fn valid_ssh_host_alias(alias: &str) -> bool {
+    alias.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && alias.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
 fn private_bind(ip: Ipv4Addr) -> bool { ip.is_private() }
 
 fn media_endpoint(addr: SocketAddr) -> bool {
@@ -77,6 +82,8 @@ fn read_envelope(line: &str) -> Result<Vec<u8>> {
 
 pub fn connect() -> Result<(Driver, PeerKeys, ReceiverProcess)> {
     let signal_ip: Ipv4Addr = std::env::var("ZC_SIGNAL_PEER").context("ZC_SIGNAL_PEER required")?.parse()?;
+    let signal_host = std::env::var("ZC_SIGNAL_SSH_HOST").context("ZC_SIGNAL_SSH_HOST required")?;
+    ensure!(valid_ssh_host_alias(&signal_host), "invalid SSH host alias");
     let local: Ipv4Addr = std::env::var("ZC_ICE_BIND").context("ZC_ICE_BIND required")?.parse()?;
     let peer: Ipv4Addr = std::env::var("ZC_PEER_ICE_BIND").context("ZC_PEER_ICE_BIND required")?.parse()?;
     let stun: SocketAddrV4 = std::env::var("ZC_STUN").context("ZC_STUN IPv4:port required")?.parse()?;
@@ -93,23 +100,33 @@ pub fn connect() -> Result<(Driver, PeerKeys, ReceiverProcess)> {
         buffer_bytes: DEFAULT_BUFFER_BYTES, is_sender: true,
     })?;
     // Socket addresses and room are parsed/generated; the executable path is shell-quoted.
-    // Do not log encrypted envelopes; remote telemetry stays on neko7.
+    // Do not log encrypted envelopes; remote telemetry stays on the receiver host.
     let script = include_str!("ice-receiver.sh");
     let binary = std::env::var("ZC_PEER_RECEIVER").unwrap_or_default();
     ensure!(binary.is_empty() || std::path::Path::new(&binary).is_absolute(),
-        "ZC_PEER_RECEIVER must be an absolute path on neko7");
+        "ZC_PEER_RECEIVER must be an absolute path on the receiver host");
     let command = format!("bash -c '{}' -- {room} {peer} {stun} '{}'",
         script.replace('\'', "'\\''"), binary.replace('\'', "'\\''"));
     let mut receiver = ReceiverProcess(Command::new("ssh")
         .args(["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
             "-o", "ConnectTimeout=5", "-o", &format!("HostName={signal_ip}"),
-            "neko7", &command])
+            "--", &signal_host, &command])
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?);
     let driver = exchange(pending, session, &mut receiver)?;
     ensure!(media_endpoint(driver.local_addr()?) && media_endpoint(driver.peer_addr()),
         "ICE nominated a prohibited Tailnet or non-unicast endpoint");
     println!("ICE_NOMINATED local={} peer={} stats={:?}",driver.local_addr()?,driver.peer_addr(),driver.ice_stats());
     Ok((driver, keys, receiver))
+}
+
+#[test]
+fn ssh_host_alias_policy() {
+    for alias in ["production-host", "receiver.example", "host_1"] {
+        assert!(valid_ssh_host_alias(alias));
+    }
+    for alias in ["", "-oProxyCommand", "host user", "user@host", "host;command"] {
+        assert!(!valid_ssh_host_alias(alias));
+    }
 }
 
 #[test]

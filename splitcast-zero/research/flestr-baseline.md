@@ -1,4 +1,6 @@
-# flestr adapter
+# flestr adapter — historical evidence
+
+For current commands and input contract, see [Native ICE integration](../scenarios/native-ice/README.md). Commands below describe prior revisions.
 
 Independent experimental Rust crate using Cargo Git dependencies. The upstream
 revision is declared in Cargo.toml; Cargo.lock is the resolved dependency graph.
@@ -17,7 +19,7 @@ upstream-c9eb0fb/ directories are ignored, unused, and can be kept for rollback.
 
 ## Hardware diagnostics
 
-Use a disposable authorized osu-lazer-capture menu session on neko5, OBS closed.
+Use a disposable authorized osu-lazer-capture menu session on the capture host, OBS closed.
 No sudo, no NixOS activation, no ordinary gameplay. Post-R uncertainty can
 terminate the game/capture; stop after a fault, do not blindly retry.
 Run the isolated rate and 10-second fixed-rate managed loopback probes:
@@ -34,15 +36,15 @@ No claim of decoded image/black-frame or sustained gameplay acceptance.
 ## Peer tools
 
 Use the root flake's pinned upstream CLI package, not Cargo installation on
-the capture path. On the operator's neko7 checkout, build `nix build .#flestr`
+the capture path. On the operator's receiver host checkout, build `nix build .#flestr`
 and use its absolute `result/bin/flestr-receiver` path as
-`ZC_PEER_RECEIVER` on neko5 (resolve the symlink on neko7). Do not mix pins.
+`ZC_PEER_RECEIVER` on the capture host (resolve the symlink on the receiver host). Do not mix pins.
 Exchange only Noise public keys over the existing authenticated Tailnet.
 Never log private keys. Local NUT consumer only; no public output.
 
 The ignored isolated_vaapi_ice_probe replaces static Tailnet media.
 It starts the existing receiver CLI over an authenticated SSH connection
-to neko7, forwards only encrypted stdio signaling envelopes, and waits for
+to the receiver host, forwards only encrypted stdio signaling envelopes, and waits for
 remote drain. SSH control EOF stops only the session-owned receiver; a bounded diagnostic supervisor prevents an indefinite orphan. It uses the same local Noise keys and the receiver's existing
 local.key / peer.pub in ~/.local/share/splitcast-zero.
 ZC_SIGNAL_PEER is the receiver's Tailnet IPv4 (SSH only).
@@ -53,7 +55,7 @@ permanent firewall opening, relay, or static Tailnet media fallback is added.
 Native ICE needs a viable direct UDP mapping; failure is not a reason to
 bypass the firewall. The authorized peer's transient NAT mapping is used.
 Use existing host keys, never disable SSH host verification.
-Receiver logs and playout evidence are stored on neko7; attach a single NUT
+Receiver logs and playout evidence are stored on the receiver host; attach a single NUT
 consumer on 127.0.0.1:4570 before media arrives. No game audio yet.
 Initial nomination is checked; subsequent physical-route acceptance needs
 packet capture. No receiver playout claim from sender End ACK alone.
@@ -75,13 +77,13 @@ The standalone Cargo manifests and locks remain authoritative for Rust.
 The root flake exposes `flestr` (upstream peer CLI) and
 `zero-encoding-probes` (the existing compiled test harness). The latter
 does not perform hardware tests inside the build; only normal unit tests
-run there. Build with the configured Nix remote builder on neko5:
+run there. Build with the configured Nix remote builder on the capture host:
 
     nix build --max-jobs 0 --no-link .#flestr .#zero-encoding-probes
     nix run .#flestr -- --help
     ZC_ISOLATED_PROBE=1 ZC_MANAGED_SECONDS=10 LIBVA_DRIVER_NAME=iHD nix run .#zero-encoding-probes -- isolated_vaapi_managed_probe --ignored --nocapture
 
-The same `flestr` package runs on neko7; no Cargo install, extra staging
+The same `flestr` package runs on the receiver host; no Cargo install, extra staging
 workspace, host activation or system service. Use the existing Tailnet
 and authenticated peer instructions. Do not run hardware tests in Nix
 builds or with ordinary gameplay. Physical acceptance of this revision remains an operator-run gate.

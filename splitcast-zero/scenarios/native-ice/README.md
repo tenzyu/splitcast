@@ -14,6 +14,7 @@ Use the pinned `flestr` CLI on the receiver host. Keep OBS closed on the
 source; use an isolated replay/menu session. Exchange only Noise public keys.
 The sender requires:
 - ZC_SIGNAL_PEER: authenticated Tailnet IPv4 for SSH only.
+- ZC_SIGNAL_SSH_HOST: existing trusted SSH configuration alias for that receiver; the Tailnet IP remains the explicit HostName override.
 - ZC_ICE_BIND and ZC_PEER_ICE_BIND: explicit RFC1918 IPv4 addresses.
 - ZC_STUN: explicitly chosen non-Tailnet IPv4:port.
 - ZC_PEER_RECEIVER: absolute path of pinned flestr-receiver on receiver host.
