@@ -41,7 +41,7 @@ Use matched Phase4ms / Zero runs of 180s, at least five alternating comparisons.
 
 ## Nix integration
 
-`plugin.nix` builds only the C plugin via `pkgs.callPackage`, using the exact same `pkgs.obs-studio` as its caller; no manual copying into the user profile for packaged installation. The Rust proxy needs the successful host's Cargo.lock and fixed-output vendor hash before a reproducible Nix package is possible. Do not use a placeholder hash in the system configuration. Do not load manual and packaged modules together. Nixfiles should add an opt-in mode and preserve the Phase4ms source/launcher; no persistent service.
+`plugin.nix` builds only the C plugin via `pkgs.callPackage`, using the exact same `pkgs.obs-studio` as its caller; no manual copying into the user profile for packaged installation. `ZC_OBS_PROXY` can select a packaged executable without writing into the source tree. The Rust proxy needs the successful host's Cargo.lock and fixed-output vendor hash before a reproducible Nix package is possible. Do not use a placeholder hash in the system configuration. Do not load manual and packaged modules together. Nixfiles should add an opt-in mode and preserve the Phase4ms source/launcher; no persistent service.
 
 ## Rollback
 

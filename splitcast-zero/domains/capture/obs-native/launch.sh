@@ -3,7 +3,8 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")"
 [[ -n "${WAYLAND_DISPLAY:-}" && -n "${XDG_RUNTIME_DIR:-}" ]] || { echo 'BLOCKED: native Wayland session required'; exit 2; }
 command -v osu-lazer >/dev/null
-[[ -x target/release/zc-obs-proxy ]] || { echo 'run build.sh first'; exit 2; }
+proxy=${ZC_OBS_PROXY:-target/release/zc-obs-proxy}
+[[ -x "$proxy" ]] || { echo 'run build.sh first or supply ZC_OBS_PROXY'; exit 2; }
 # Inherited hook or capture environment could accidentally enable Phase4ms too.
 if [[ -n "${LD_PRELOAD:-}" || -n "${OBS_VKCAPTURE:-}" || -n "${OBS_VKCAPTURE_GL_FPS:-}" || -n "${OBS_VKCAPTURE_GL_SYNC:-}" ]]; then echo 'BLOCKED: unset capture injection environment (preserve other known-good game settings)' >&2; exit 2; fi
 umask 077
@@ -31,9 +32,9 @@ else
 fi
 set +e
 if [[ "$mode" == session ]]; then
-    ./target/release/zc-obs-proxy "$dir/socket" "$dir/ARM" >"$work/proxy.log" 2>&1 &
+    "$proxy" "$dir/socket" "$dir/ARM" >"$work/proxy.log" 2>&1 &
 else
-    ./target/release/zc-obs-proxy "$dir/socket" "$dir/ARM" > >(tee "$work/proxy.log") 2>&1 &
+    "$proxy" "$dir/socket" "$dir/ARM" > >(tee "$work/proxy.log") 2>&1 &
 fi
 pid=$!
 if [[ "$mode" == session ]]; then

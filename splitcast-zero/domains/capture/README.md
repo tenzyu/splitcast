@@ -1,5 +1,7 @@
 # Capture — demand-driven acquisition
 
+**Original-allocation OBS trial (2026-11-30):** [obs-native](obs-native/README.md) recorded successfully on neko5. SDR correction and single-terminal workflow await physical verification; Phase4ms remains the fallback.
+
 **Current direction:** [Research contract revision 2](RESEARCH-CONTRACT.md) supersedes the fixed scheduler choice below; [A/B comparison](COMPARE.md). Keep the initial candidate as a baseline.
 
 Status: design and source-level candidate; physical acceptance open.
