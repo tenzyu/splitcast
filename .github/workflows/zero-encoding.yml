@@ -39,6 +39,4 @@ jobs:
       - name: Build and verify pinned dependency graph
         working-directory: splitcast-zero/domains/encoding/flestr-adapter
         run: |
-          cargo test
-          python3 verify-lock.py
-          cargo test --locked --offline
+          bash build-pinned.sh

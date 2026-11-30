@@ -28,5 +28,29 @@ elif [[ $# == 0 ]]; then
 else
     echo "usage: $0 [flestr-pinned.tar.gz]" >&2; exit 2
 fi
-cp upstream/Cargo.lock Cargo.lock
+# Independent provenance cross-check against the supplied archive. The commit
+# fetch alone must not silently select different manifest/API contents.
+(
+    cd upstream
+    sha256sum -c <<'SUMS'
+e3e20b6a0398d9fd7d23284ac71b02664d4f5f2ddfd5825e863618760b7dbd4b  Cargo.toml
+1eb53495d16a6dc3201cdafa26a99317641577c1e59de79e85489d65dc3a3f6c  Cargo.lock
+41652c8114de3f28e2b26fde8f57b987fb632fd18fbfe82a902b36552b473e93  crates/flestr/Cargo.toml
+b0d767a6657365edcf0107c1f78cb5201cb428b3b4f9d3e52ebab758a36a3500  crates/flestr-platform/src/intel/va.rs
+11b5887f5c98458974131fd6923e82ccd5fa4f7477c2628f90a80ffdf3f50aa2  crates/flestr/src/managed/sender/live.rs
+SUMS
+    cp Cargo.lock Cargo.lock.pinned
+    mkdir splitcast-zero-adapter
+    cp ../Cargo.toml.in splitcast-zero-adapter/Cargo.toml
+    cp -r ../src splitcast-zero-adapter/
+    # Use the upstream workspace itself. Do not nest a separately resolving
+    # Cargo workspace around crates with inherited package/dependency fields.
+    python3 - <<'PY'
+from pathlib import Path
+p = Path("Cargo.toml")
+s = p.read_text()
+assert s.count("members = [") == 1
+p.write_text(s.replace("members = [", 'members = [\n    "splitcast-zero-adapter",', 1))
+PY
+)
 printf 'staged pinned flestr %s\n' "$pin"

@@ -3,16 +3,14 @@
 This is a compile target and a same-display integration library, not a streaming CLI.
 No external source is redistributed here. Pin: c9eb0bfb68148d38ad9128bde56774533eb7f67e.
 Stage a verified user archive or fetch that exact public revision. No credentials
-are sent. The staged source and generated lock are ignored; the original
-upstream lock seeds Cargo resolution and verify-lock.py rejects dependency drift.
+are sent. The staged source and generated lock are ignored; the adapter is copied into
+the disposable upstream workspace and the original upstream lock seeds Cargo resolution and verify-lock.py rejects dependency drift.
 A checked-in adapter lock is deferred until actual pinned-source build evidence.
 
 From this directory, when Rust and the libva/libdrm headers are available:
 
     bash prepare-upstream.sh /absolute/path/to/flestr-pinned.tar.gz
-    cargo test
-    python3 verify-lock.py
-    cargo test --locked --offline
+    bash build-pinned.sh
 
 On NixOS, use a shell containing cargo, rustc, gcc, binutils, pkg-config,
 libva, libdrm and python3; Rust is not required to be globally installed.

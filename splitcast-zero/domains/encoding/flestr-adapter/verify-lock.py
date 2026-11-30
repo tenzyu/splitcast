@@ -10,7 +10,7 @@ def packages(path):
             (p["name"], p["version"], p["source"], p.get("checksum"))
             for p in tomllib.load(f)["package"] if "source" in p
         }
-unexpected = packages(base / "Cargo.lock") - packages(base / "upstream/Cargo.lock")
+unexpected = packages(base / "upstream/Cargo.lock") - packages(base / "upstream/Cargo.lock.pinned")
 if unexpected:
     raise SystemExit("Unpinned dependency resolution: " + repr(sorted(unexpected)))
 print("Third-party dependency resolution is a subset of the pinned upstream lock")
