@@ -1,5 +1,4 @@
-/upstream/
-/.upstream.*/
-/Cargo.lock
 /target/
+/upstream/
 /upstream-c9eb0fb/
+/.upstream.*/

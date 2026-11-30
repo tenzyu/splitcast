@@ -23,7 +23,7 @@ No dependencies beyond the standard library and existing C transport. Tests cove
 
 ## Flestr integration gate
 
-Pinned candidate: 9f61540f41ce53fc9e4ffbd00c5ff1b069e2f9fc (see flestr-adapter/upstream-pin.sh for verified archive and lock identity). Use existing SenderHandle::spawn_live_capture_with_registry, PlatformSurface, EncodeTarget, QSV provider, managed admission/cadence and feedback. Do not reimplement them. Native QSV accepts typed DrmPrimeNv12Surface; R10 offers XRGB8888 with Intel tiled modifier, not NV12. A file descriptor alone is not a typed native encoder input.
+Pinned candidate: 9f61540f41ce53fc9e4ffbd00c5ff1b069e2f9fc (see flestr-adapter/Cargo.toml and Cargo.lock). Use existing SenderHandle::spawn_live_capture_with_registry, PlatformSurface, EncodeTarget, QSV provider, managed admission/cadence and feedback. Do not reimplement them. Native QSV accepts typed DrmPrimeNv12Surface; R10 offers XRGB8888 with Intel tiled modifier, not NV12. A file descriptor alone is not a typed native encoder input.
 
 Evaluate the smallest existing-API conversion path before adding a provider or changing flestr. In particular, verify whether an encoder-facing conversion can produce a native NV12 allocation and export a real GPU completion fence for the RGB read. Do not substitute CPU mapping, a fabricated fence, elapsed time, or network completion. A VA surface sync is not by itself the R10 wire sync_file. EGL native fence export is an established R10 mechanism, but RGB-to-NV12 renderability and same-adapter import must be established on the Intel host.
 

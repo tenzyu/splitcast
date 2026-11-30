@@ -1,0 +1,17 @@
+[package]
+name = "splitcast-zero-flestr"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+resolver = "2"
+
+[dependencies]
+anyhow = "1"
+hex = "0.4"
+splitcast-zero-encoding = { path = "..", features = ["ffmpeg-probe"] }
+flestr = { git = "https://git.yuki.rs/yuki/flestr.git", rev = "9f61540f41ce53fc9e4ffbd00c5ff1b069e2f9fc", default-features = false, features = ["qsv", "live-capture"] }
+flestr-core = { git = "https://git.yuki.rs/yuki/flestr.git", rev = "9f61540f41ce53fc9e4ffbd00c5ff1b069e2f9fc" }
+flestr-media = { git = "https://git.yuki.rs/yuki/flestr.git", rev = "9f61540f41ce53fc9e4ffbd00c5ff1b069e2f9fc", default-features = false }
+flestr-platform = { git = "https://git.yuki.rs/yuki/flestr.git", rev = "9f61540f41ce53fc9e4ffbd00c5ff1b069e2f9fc", default-features = false, features = ["qsv"] }

@@ -28,20 +28,27 @@ jobs:
   pinned-flestr:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Fetch exact upstream source (no credentials)
-        working-directory: splitcast-zero/domains/encoding/flestr-adapter
-        run: bash prepare-upstream.sh
       - run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y libva-dev libdrm-dev pkg-config libavcodec-dev libavutil-dev
-      - name: Build and verify pinned dependency graph
+      - name: Generate native Cargo lock (one-time migration)
         working-directory: splitcast-zero/domains/encoding/flestr-adapter
         run: |
-          bash build-pinned.sh --release
-      - name: Build pinned upstream peer tools
+          cargo generate-lockfile
+          echo ZC_LOCK_BEGIN
+          cat Cargo.lock
+          echo ZC_LOCK_END
+      - name: Build and verify native Cargo dependency graph
         working-directory: splitcast-zero/domains/encoding/flestr-adapter
-        run: bash build-peer-tools.sh
+        run: |
+          cargo test --release --locked
+          cargo test --release --locked --offline
+      - name: Build upstream peer tools using Cargo install
+        run: |
+          cargo install --git https://git.yuki.rs/yuki/flestr.git --rev 9f61540f41ce53fc9e4ffbd00c5ff1b069e2f9fc --locked --no-default-features --bin flestr-sender --bin flestr-receiver --root "$RUNNER_TEMP/flestr" flestr-cli
