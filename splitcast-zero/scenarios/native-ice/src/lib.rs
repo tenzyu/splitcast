@@ -49,35 +49,50 @@ impl MediaSink for Counter {
     }
 }
 
-#[derive(Default)]
+const TRACE_LIMIT:usize=4096;
+
 struct Audit {
     submitted: usize,
     admitted: usize,
     used: BTreeSet<u64>,
     failed: usize,
-    nonadmitted: Vec<(u64, LiveEncodeOutcome)>,
+    submissions: Vec<(u64,u64,u64)>,
+    encoded: Vec<(u64,LiveEncodeOutcome,Instant)>,
+    encoded_count: usize,
     gaps: Vec<flestr::LiveVideoGap>,
+}
+impl Default for Audit {
+    fn default() -> Self {
+        Self { submitted:0, admitted:0, used:BTreeSet::new(), failed:0,
+            submissions:Vec::with_capacity(TRACE_LIMIT), encoded:Vec::with_capacity(TRACE_LIMIT),
+            encoded_count:0, gaps:Vec::new() }
+    }
 }
 impl Audit {
     fn consume(&mut self, event: LiveVideoAuditEvent) {
         match event {
-            LiveVideoAuditEvent::Submitted{capture_id,..}=>{
+            LiveVideoAuditEvent::Submitted{tick,pts_us,capture_id}=>{
                 self.submitted+=1; self.used.insert(capture_id);
-            }
-            LiveVideoAuditEvent::Encoded{outcome:LiveEncodeOutcome::Completed(VideoAdmissionStatus::Admitted{..}),..}=>{
-                self.admitted+=1;
+                if self.submissions.len()<TRACE_LIMIT { self.submissions.push((tick,pts_us,capture_id)); }
             }
             LiveVideoAuditEvent::Encoded{tick,outcome}=>{
+                self.encoded_count+=1;
+                self.admitted+=usize::from(matches!(outcome,LiveEncodeOutcome::Completed(VideoAdmissionStatus::Admitted{..})));
                 self.failed+=usize::from(matches!(outcome,LiveEncodeOutcome::Failed));
-                self.nonadmitted.push((tick,outcome));
+                if self.encoded.len()<TRACE_LIMIT { self.encoded.push((tick,outcome,Instant::now())); }
             }
             LiveVideoAuditEvent::Gap(gap)=>self.gaps.push(gap),
             _=>{}
         }
     }
+    fn trace_complete(&self)->bool {
+        self.submitted==self.submissions.len() && self.encoded_count==self.encoded.len()
+            && self.submitted==self.encoded_count
+            && self.submissions.iter().map(|r|r.0).eq(self.encoded.iter().map(|r|r.0))
+    }
 }
 #[test]
-fn diagnostic_audit_preserves_nonadmitted_tick_identity() {
+fn diagnostic_audit_preserves_submitted_identity_and_retirement_order() {
     let mut audit=Audit::default();
     for tick in [7,8,9] {
         audit.consume(LiveVideoAuditEvent::Submitted{tick,pts_us:tick*16666,capture_id:1});
@@ -88,14 +103,26 @@ fn diagnostic_audit_preserves_nonadmitted_tick_identity() {
     audit.consume(LiveVideoAuditEvent::Encoded{
         tick:8,outcome:LiveEncodeOutcome::Completed(VideoAdmissionStatus::RecoveryPending),
     });
+    assert!(!audit.trace_complete());
     audit.consume(LiveVideoAuditEvent::Encoded{tick:9,outcome:LiveEncodeOutcome::Failed});
     assert_eq!((audit.submitted,audit.admitted,audit.failed,audit.used.len()),(3,1,1,1));
-    assert_eq!(audit.nonadmitted,vec![
-        (8,LiveEncodeOutcome::Completed(VideoAdmissionStatus::RecoveryPending)),
-        (9,LiveEncodeOutcome::Failed),
-    ]);
+    assert_eq!(audit.submissions,vec![(7,7*16666,1),(8,8*16666,1),(9,9*16666,1)]);
+    assert_eq!(audit.encoded[1].1,LiveEncodeOutcome::Completed(VideoAdmissionStatus::RecoveryPending));
+    assert!(audit.trace_complete());
+    audit.encoded.swap(0,1);
+    assert!(!audit.trace_complete());
 }
-const TRACE_LIMIT:usize=4096;
+#[test]
+fn sender_event_trace_is_bounded() {
+    let mut audit=Audit::default();
+    for tick in 0..=TRACE_LIMIT as u64 {
+        audit.consume(LiveVideoAuditEvent::Submitted{tick,pts_us:tick*16666,capture_id:1});
+        audit.consume(LiveVideoAuditEvent::Encoded{tick,outcome:LiveEncodeOutcome::Skipped});
+    }
+    assert_eq!(audit.submissions.len(),TRACE_LIMIT);
+    assert_eq!(audit.encoded.len(),TRACE_LIMIT);
+    assert!(!audit.trace_complete());
+}
 
 #[derive(Debug)]
 enum AttemptOutcome {
@@ -286,10 +313,13 @@ fn managed_probe(remote:bool) -> Result<()> {
     println!("MANAGED_TIMING vpp_p50_p95_max_ns={:?} request_p50_p95_max_ns={:?} budget_already_due={budget_late} published_after_due={publish_late}",
         percentiles(vpp_times),percentiles(request_times));
     for gap in &audit.gaps { println!("MANAGED_GAP first={} end={} reason={:?}",gap.first,gap.end,gap.reason); }
-    // Buffer non-admitted outcomes in the existing bounded diagnostic audit;
-    // never add terminal I/O to the capture loop or alter admission policy.
-    for (tick,outcome) in &audit.nonadmitted {
-        println!("MANAGED_NONADMITTED tick={tick} outcome={outcome:?}");
+    // Observer timestamps are upper bounds, not sender retirement timestamps.
+    println!("MANAGED_EVENT_TIMING submitted={} encoded={} complete={}",audit.submissions.len(),audit.encoded.len(),audit.trace_complete());
+    for (tick,pts_us,capture_id) in &audit.submissions {
+        println!("MANAGED_SUBMITTED tick={tick} pts_us={pts_us} capture_id={capture_id}");
+    }
+    for (tick,outcome,observed) in &audit.encoded {
+        println!("MANAGED_ENCODED tick={tick} observed_us={} outcome={outcome:?}",clock.sender_time_us(*observed));
     }
     let attempt_dropped=attempts-attempt_records.len();
     println!("MANAGED_ATTEMPT_TIMING records={} dropped={attempt_dropped}",attempt_records.len());
@@ -315,7 +345,7 @@ fn managed_probe(remote:bool) -> Result<()> {
     ensure!(epoch.is_current(),"source epoch changed");
     ensure!(source.pool_released(),
         "pool not released after managed close");
-    ensure!(native_dropped==0 && attempt_dropped==0,"diagnostic timing audit incomplete");
+    ensure!(native_dropped==0 && attempt_dropped==0 && audit.trace_complete(),"diagnostic timing audit incomplete");
     ensure!(events.dropped()==0 && audit.failed==0 && r.nonmonotonic==0,
         "audit loss, encoder failure or nonmonotonic receiver timestamps");
     ensure!(tx_report.wire_end==WireEndOutcome::Acknowledged
