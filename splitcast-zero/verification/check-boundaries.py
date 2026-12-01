@@ -18,7 +18,7 @@ EXTERNAL = {
     "domains/encoding": set(),
     "domains/transport": {"anyhow", "hex", "base64", "getrandom", "serde_json", "flestr-core", "flestr-net"},
     "adapters/flestr": {"anyhow", "flestr", "flestr-core", "flestr-media", "flestr-platform"},
-    "scenarios/native-ice": {"anyhow", "flestr", "flestr-media", "getrandom", "serde_json", "sha2"},
+    "scenarios/native-ice": {"anyhow", "flestr", "flestr-media", "getrandom", "libc", "serde_json", "sha2"},
 }
 pins = set()
 for owner, allowed in LOCAL.items():

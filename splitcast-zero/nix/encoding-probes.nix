@@ -14,7 +14,7 @@ let
       cargoRoot = "scenarios/native-ice";
       target = "splitcast_zero_native_ice";
       binary = "zero-native-ice-probes";
-      cargoHash = "sha256-AR0kEXplc3kxxXRuvh/azfI4OpDYU7OK+PMxXQ1jLgY=";
+      cargoHash = "sha256-xMbqN332bu5glnqUizdcDnOjHMglhXkVBPkRJNxWGAo=";
       sources = leaseSources ++ encodingSources ++ rustSources adapter ++ rustSources transport ++ rustSources scenario;
       gpu = true;
     };
@@ -52,11 +52,26 @@ in rustPlatform.buildRustPackage {
       and .target.name == "${spec.target}" and .executable != null)
       | .executable' cargo-test.jsonl > probe-executables
     test "$(wc -l < probe-executables)" -eq 1
+    ${lib.optionalString (probeKind == "native-ice") ''
+      cargo build --manifest-path "$cargoRoot/Cargo.toml" --release --locked --offline \
+        --bin splitcast-zero --message-format=json-render-diagnostics > cargo-cli.jsonl
+      jq -er 'select(.reason == "compiler-artifact" and .target.name == "splitcast-zero"
+        and .executable != null) | .executable' cargo-cli.jsonl > cli-executables
+      test "$(wc -l < cli-executables)" -eq 1
+    ''}
     runHook postBuild
   '';
   checkPhase = ''
     runHook preCheck
     "$(cat probe-executables)"
+    ${lib.optionalString (probeKind == "native-ice") ''
+      cargo test --manifest-path "$cargoRoot/Cargo.toml" --release --locked --offline --bin splitcast-zero
+      "$(cat cli-executables)" --help
+      if env -u ZC_ISOLATED_PROBE "$(cat cli-executables)" run --diagnostic --seconds 30; then
+        echo "unguarded physical entry point" >&2
+        exit 1
+      fi
+    ''}
     runHook postCheck
   '';
   installPhase = ''
@@ -69,6 +84,12 @@ in rustPlatform.buildRustPackage {
         --set-default LIBVA_DRIVERS_PATH /run/opengl-driver/lib/dri''}
     ${lib.optionalString (probeKind == "native-ice") ''
       ln -s zero-native-ice-probes "$out/bin/zero-encoding-probes"
+      install -Dm755 "$(cat cli-executables)" "$out/bin/splitcast-zero"
+      wrapProgram "$out/bin/splitcast-zero" \
+        --prefix PATH : ${lib.makeBinPath [openssh]} \
+        --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [libva libdrm libvpl]} \
+        --suffix LD_LIBRARY_PATH : /run/opengl-driver/lib \
+        --set-default LIBVA_DRIVERS_PATH /run/opengl-driver/lib/dri
     ''}
     runHook postInstall
   '';

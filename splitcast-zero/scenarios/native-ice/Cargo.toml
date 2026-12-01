@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 anyhow = "1"
 getrandom = "0.4"
+libc = "0.2"
 serde_json = "1"
 sha2 = "0.10"
 splitcast-zero-capture-lease = { path = "../../domains/capture/lease" }

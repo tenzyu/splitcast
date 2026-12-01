@@ -177,9 +177,13 @@ pub fn run_diagnostic(remote:bool) -> Result<()> {
 }
 
 pub fn run_diagnostic_with_stop(remote:bool, stop:&AtomicBool) -> Result<()> {
+    let seconds=std::env::var("ZC_MANAGED_SECONDS").unwrap_or_else(|_|"3".into()).parse::<u64>()?;
+    run_diagnostic_for(remote, seconds, stop)
+}
+
+pub fn run_diagnostic_for(remote:bool, seconds:u64, stop:&AtomicBool) -> Result<()> {
     ensure!(std::env::var("ZC_ISOLATED_PROBE").as_deref()==Ok("1"),"isolated test only");
     ensure!(!remote || !cfg!(debug_assertions), "ICE diagnostic requires --release");
-    let seconds=std::env::var("ZC_MANAGED_SECONDS").unwrap_or_else(|_|"3".into()).parse::<u64>()?;
     ensure!((3..=35).contains(&seconds),"diagnostic duration must be 3..35 seconds");
     let mut journal = Journal::open_default()?;
     let (run_id, dir) = journal.identity();
@@ -352,7 +356,6 @@ fn run_session(remote:bool, active_duration:Duration, journal:&mut Journal, life
     lifecycle.completion.sender_end=if tx_report.wire_end==WireEndOutcome::Acknowledged {
         Proof::Verified
     } else { Proof::Failed };
-    lifecycle.completion.gpu_pool=if source.pool_released() { Proof::Verified } else { Proof::Failed };
     let rx_report=match &rx {
         Some(rx)=>Some(rx.closed().wait_timeout(Duration::from_secs(8))
             .context("receiver close timeout")??),
@@ -419,8 +422,9 @@ fn run_session(remote:bool, active_duration:Duration, journal:&mut Journal, life
     }
     println!("MANAGED_CLOSE tx={tx_report:?} rx={rx_report:?}");
     ensure!(epoch.is_current(),"source epoch changed");
-    ensure!(source.pool_released(),
-        "pool not released after managed close");
+    let pool_released = source.pool_released();
+    lifecycle.completion.gpu_pool=if pool_released { Proof::Verified } else { Proof::Failed };
+    ensure!(pool_released, "pool not released after managed close");
     ensure!(native_dropped==0 && attempt_dropped==0 && audit.trace_complete(),"diagnostic timing audit incomplete");
     ensure!(events.dropped()==0 && audit.failed==0 && r.nonmonotonic==0,
         "audit loss, encoder failure or nonmonotonic receiver timestamps");

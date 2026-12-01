@@ -25,7 +25,24 @@ Use the existing trusted SSH host keys. Attach a single NUT consumer on
 127.0.0.1:4570 at the receiver. No public listener, persistent activation or
 ordinary gameplay.
 
-    ZC_ISOLATED_PROBE=1 ZC_MANAGED_SECONDS=30 LIBVA_DRIVER_NAME=iHD ./result-ice/bin/zero-native-ice-probes isolated_vaapi_ice_probe --ignored --nocapture
+    ZC_ISOLATED_PROBE=1 LIBVA_DRIVER_NAME=iHD ./result-ice/bin/splitcast-zero run --diagnostic --seconds 30
+
+The foreground CLI requests a cooperative sender stop on Ctrl+C or SIGTERM.
+It does not launch or terminate the game, or start the remote recorder yet.
+The game must already be running in its own process group with an authorized
+R10 capture epoch. Keep the existing 3–35 s diagnostic policy until sustained
+operation is independently verified.
+
+The sender announces a random run ID and evidence directory. Receiver logs
+are now under `~/.local/share/splitcast-zero/runs/<run-id>/receiver/` on the
+receiver host; the same ID is used as the ICE signaling room. Existing keys
+remain in `~/.local/share/splitcast-zero/`. The loopback output port is still
+4570. Do not reuse a run directory or collect stale root-level receiver logs.
+
+The sender writes `session-status.json` beside its journal. Its diagnostic
+result is not a whole-session receipt. Receiver process exit, receiver
+playout, recorder flush and sender observation are separate obligations.
+Unknown obligations remain open even when a sender diagnostic passes.
 
 `isolated_vaapi_managed_probe` is the independent managed loopback scenario
 with no WAN. The old `zero-encoding-probes` package/binary aliases the Native
@@ -34,6 +51,6 @@ ICE scenario for existing operator scripts; use the explicit new names.
 Acceptance requires a 30 s clean decoded recording, synchronized VPP >0,
 released NV12 pool 2/2, authenticated receiver drain and no quarantine.
 Collect actual receiver logs and recording; End ACK is not playout evidence.
-Then test bounded quarantine and gameplay forward progress in an isolated
-fault-injection session. Triple-Zero, physical failure isolation and BO
+Verify bounded quarantine and gameplay forward progress in software first.
+Physical fault injection needs separate explicit authorization. Triple-Zero, physical failure isolation and BO
 reclamation remain open. [Prior adapter evidence](../../research/flestr-baseline.md).

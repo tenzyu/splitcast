@@ -790,6 +790,7 @@ dependencies = [
  "flestr",
  "flestr-media",
  "getrandom 0.4.3",
+ "libc",
  "serde_json",
  "sha2",
  "splitcast-zero-capture-lease",
