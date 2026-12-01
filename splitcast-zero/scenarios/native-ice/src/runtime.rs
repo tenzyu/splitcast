@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use crate::lifecycle::{Proof, Session};
 use crate::journal::{AttemptOutcome, Journal, Record};
-use crate::{recorder::Recorder, capture::Capture, bundle};
+use crate::{recorder::Recorder, capture::Capture, bundle, production::{Production, ProductionBackend, ProductionConfig}};
 use splitcast_zero_capture_lease::{Epoch, now_ns};
 use splitcast_zero_encoding::vaapi::VISIBLE;
 use splitcast_zero_flestr::{Source, Update, av_provider, diagnostic_display};
@@ -162,29 +162,36 @@ fn long_session_budget_has_finite_caps() {
 pub enum Mode { Remote, Loopback }
 
 /// The only operator entry point. Physical use remains explicitly isolated.
-pub fn run(mode: Mode, seconds: u64, stop: &AtomicBool) -> Result<()> {
+pub fn run(mode: Mode, seconds: u64, production_backend: Option<ProductionBackend>, stop: &AtomicBool) -> Result<()> {
     ensure!(std::env::var("ZC_ISOLATED_PROBE").as_deref()==Ok("1"),"isolated test only");
     ensure!(!cfg!(debug_assertions), "physical session requires --release");
     let budget = Budget::new(seconds)?;
     let remote = mode == Mode::Remote;
+    ensure!(remote || production_backend.is_none(), "production requires remote receiver");
     let ssh = if remote { Some(ice::SshPeer::from_env()?) } else { None };
     let mut journal = Journal::open_default(budget.journal_records)?;
     let (run_id, dir) = journal.identity();
     let (run_id, dir) = (run_id.to_owned(), dir.to_owned());
     println!("ZC_RUN_ID {run_id} sender_evidence={}", dir.display());
-    let mut session = Session::new(remote);
+    let mut session = Session::new(remote, production_backend.is_some());
     let mut capture = None;
+    let mut production = None;
     let result = (|| -> Result<()> {
         let config = if let Some(ssh) = &ssh {
             let config = ice::IceConfig::resolve(ssh)?;
             crate::remote::preflight(ssh, config.receiver())?;
             Some(config)
         } else { None };
+        let production_config = match (ssh.as_ref(), production_backend) {
+            (Some(ssh), Some(backend)) => Some(ProductionConfig::resolve(ssh, backend)?),
+            _ => None,
+        };
         let display = diagnostic_display()?;
         capture = Some(Capture::launch(dir.parent().context("run directory")?)?);
         let epoch = capture.as_mut().unwrap().ready(stop)?;
+        let serial = crate::audio::discover(capture.as_ref().unwrap().process_group(), stop)?;
         let source = Source::new_vaapi(display, epoch.clone())?;
-        run_session(ssh.as_ref().zip(config), budget, source, epoch,
+        run_session(ssh.as_ref().zip(config), production_config, &mut production, budget, source, epoch, serial,
             &mut journal, &mut session, stop)
     })();
     if stop.load(Ordering::Relaxed) { session.note_operator_stop(); }
@@ -194,9 +201,22 @@ pub fn run(mode: Mode, seconds: u64, stop: &AtomicBool) -> Result<()> {
         session.completion.authorization_released = if release.is_ok() { Proof::Verified } else { Proof::Unknown };
     }
     let evidence = journal.finish(result.is_ok(), Duration::from_secs(5));
+    // Capture and audio are sealed and the GPU pool has left scope. Only
+    // now wait for the optional production decode/hash/cleanup.
+    if let Some(mut child) = production.take() {
+        if result.is_ok() && release.is_ok() && session.completion.production_flush != Proof::Failed {
+            match child.finish() {
+                Ok(()) => session.completion.production_flush = Proof::Verified,
+                Err(error) => {
+                    session.completion.production_flush = Proof::Failed;
+                    eprintln!("ZC_PRODUCTION_FAILED {error:#}");
+                }
+            }
+        }
+    }
     let collected = match &ssh {
         Some(ssh) => bundle::collect(ssh, &run_id, dir.parent().unwrap(),
-            result.is_ok() && release.is_ok()).map(Some),
+            result.is_ok() && release.is_ok(), production_backend.is_some()).map(Some),
         None => Ok(None),
     };
     if let Ok(Some(report)) = &collected {
@@ -204,9 +224,19 @@ pub fn run(mode: Mode, seconds: u64, stop: &AtomicBool) -> Result<()> {
             session.completion.receiver_playout = if report["receiver_playout"] == true { Proof::Verified } else { Proof::Failed };
         }
         session.completion.recording_verified = if report["recording_verified"] == true { Proof::Verified } else { Proof::Failed };
+        if production_backend.is_some() {
+            session.completion.production_verified = if session.completion.production_flush == Proof::Verified
+                && report["production_verified"] == true { Proof::Verified } else { Proof::Failed };
+        }
     }
     let media_ok = result.is_ok() && release.is_ok() && collected.is_ok();
     let mut report = session.terminal(evidence.is_ok(), media_ok, &run_id);
+    if let Ok(Some(remote)) = &collected {
+        report["audio_signal_observed"] = remote["audio_signal_observed"].clone();
+        if production_backend.is_some() {
+            report["production_performance_gate"] = remote["production"]["performance_gate"].clone();
+        }
+    }
     report["failures"] = serde_json::json!({
         "media": result.as_ref().err().map(|e|format!("{e:#}")),
         "authorization": release.as_ref().err().map(|e|format!("{e:#}")),
@@ -226,8 +256,8 @@ pub fn run(mode: Mode, seconds: u64, stop: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-fn run_session(peer:Option<(&ice::SshPeer, ice::IceConfig)>, resources:Budget, mut source:Source,
-    epoch:Arc<Epoch>, journal:&mut Journal, lifecycle:&mut Session, stop:&AtomicBool) -> Result<()> {
+fn run_session(peer:Option<(&ice::SshPeer, ice::IceConfig)>, production_config:Option<ProductionConfig>, production:&mut Option<Production>, resources:Budget, mut source:Source,
+    epoch:Arc<Epoch>, audio_serial:u64, journal:&mut Journal, lifecycle:&mut Session, stop:&AtomicBool) -> Result<()> {
     let remote=peer.is_some();
     // Manual high-capacity loopback transport isolates fixed-rate encoder
     // behavior from WAN congestion. Not a proposed deployment configuration.
@@ -243,6 +273,12 @@ fn run_session(peer:Option<(&ice::SshPeer, ice::IceConfig)>, resources:Budget, m
     let (sender,sender_keys,rx,mut remote_receiver)=if let Some((ssh,config))=peer {
         let (driver,keys,receiver)=ice::connect(ssh, config, journal.identity().0, 0, seconds+90)?;
         recorder=Some(Recorder::start(ssh, journal.identity().0, seconds, resources.recording_bytes)?);
+        if let Some(config) = production_config {
+            match Production::start(ssh, config, journal.identity().0, seconds) {
+                Ok(child) => *production=Some(child),
+                Err(error) => { lifecycle.completion.production_flush = Proof::Failed; eprintln!("ZC_PRODUCTION_FAILED {error:#}"); }
+            }
+        }
         (driver,keys,None,Some(receiver))
     } else {
         let tx=UdpSocket::bind("127.0.0.1:0")?;
@@ -269,7 +305,7 @@ fn run_session(peer:Option<(&ice::SshPeer, ice::IceConfig)>, resources:Budget, m
         .with_sender_playout_deadline(Control::Manual(PlayoutDeadline::from_micros(250_000)?))};
     let (parts,events)=SenderHandle::spawn_live_audited(sender,sender_keys,
         transport,SenderMedia{layout,video:source.video_mode(config,layout,remote)?,
-            audio:AudioMode::PacedSilence(AudioConfig::pcm()),extent:SenderExtent::Live})?;
+            audio:AudioMode::ClockedPcm { wire: AudioConfig::pcm().channels(2), device_hz: std::num::NonZeroU32::new(crate::audio::HZ).unwrap() },extent:SenderExtent::Live})?;
     let LiveCaptureParts{handle,mut video,..}=parts;
     let mut budget=handle.video_tick_budget();
     let clock=match handle.started().wait_timeout(Duration::from_secs(if remote {12} else {6})) {
@@ -279,6 +315,10 @@ fn run_session(peer:Option<(&ice::SshPeer, ice::IceConfig)>, resources:Budget, m
             let _=handle.abort().wait_timeout(Duration::from_secs(6));
             anyhow::bail!("sender start failed after UDP connection: {outcome:?}");
         }
+    };
+    let mut audio = match crate::audio::AudioCapture::start(audio_serial, &handle, clock.clone()) {
+        Ok(audio) => audio,
+        Err(error) => { let _ = handle.abort().wait_timeout(Duration::from_secs(6)); return Err(error); }
     };
     println!("MANAGED_OPENED loopback={} rate_cap={RATE} adaptive_recreation={remote} seconds={seconds} debug_assertions={} layout={layout:?}",!remote,cfg!(debug_assertions));
     lifecycle.ready(Instant::now(), active_duration);
@@ -293,6 +333,14 @@ fn run_session(peer:Option<(&ice::SshPeer, ice::IceConfig)>, resources:Budget, m
             if lifecycle.poll(now, stop.load(Ordering::Relaxed)).is_some() { break; }
             if now>=next_control_poll {
                 next_control_poll=now+Duration::from_millis(250);
+                audio.check()?;
+                if lifecycle.completion.production_flush != Proof::Failed {
+                    if let Some(p) = production.as_mut() { if let Err(error) = p.poll() {
+                        lifecycle.completion.production_flush = Proof::Failed;
+                        eprintln!("ZC_PRODUCTION_FAILED {error:#}");
+                        // Do not join or wait for the OBS child on the active media path.
+                    } }
+                }
                 if let Some(recorder)=&mut recorder {
                     if let Some(status)=recorder.poll_exit()? {
                         lifecycle.completion.recorder_flush=Proof::Failed;
@@ -354,6 +402,7 @@ fn run_session(peer:Option<(&ice::SshPeer, ice::IceConfig)>, resources:Budget, m
         Ok(())
     })();
     if let Err(e)=result {
+        drop(audio);
         if let Some(receiver)=&mut remote_receiver { receiver.request_abort(); }
         eprintln!("VPP_COMPLETION synchronized={}",source.synchronized_completions());
         let _=video.try_unavailable();
@@ -366,6 +415,15 @@ fn run_session(peer:Option<(&ice::SshPeer, ice::IceConfig)>, resources:Budget, m
         }));
         return Err(e);
     }
+    lifecycle.audio = Some(match audio.finish() {
+        Ok(summary) => summary,
+        Err(error) => {
+            if let Some(receiver)=&mut remote_receiver { receiver.request_abort(); }
+            let _=handle.abort().wait_timeout(Duration::from_secs(6));
+            return Err(error);
+        }
+    });
+    lifecycle.completion.audio_capture = Proof::Verified;
     lifecycle.drain();
     // Once acquisition stops, no further source update may publish an offer.
     // The source still owns its BOs until the sender retires references.

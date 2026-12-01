@@ -57,6 +57,8 @@ impl Capture {
         }
     }
 
+    pub(crate) fn process_group(&self) -> u32 { self.launcher.id() }
+
     pub(crate) fn release(&mut self) -> Result<()> {
         drop(self.launcher.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(3);

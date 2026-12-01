@@ -32,6 +32,39 @@ PATH (python3, ffmpeg, ffprobe). Route, identity, receiver and tool preflight
 run before launching osu!; no keys are generated or logged.
 No additional recorder command or fixed stream port is necessary.
 
+Game audio is the unique osu! PipeWire playback stream belonging to the
+owned launch process group. The tap does not move the stream, change the
+default sink, capture desktop audio or capture the microphone. The 48 kHz,
+stereo S16LE input is clocked by flestr ASRC using callback-arrival
+observations (not hardware timestamps). Startup and capture failure are
+explicit; no PacedSilence fallback. The raw receipt records stereo format,
+decoded audio and signal evidence separately from physical A/V sync.
+
+For live OBS composition, install the receiver-only package once on neko7:
+
+    mkdir -p ~/.local/share/splitcast-zero
+    nix build .#zero-production --out-link ~/.local/share/splitcast-zero/production
+
+Then on neko5 use `run --diagnostic --seconds 600 --production software`.
+This launches an isolated authenticated loopback OBS session on neko7 with
+its own Xvfb display, 1920x1080/60 canvas, H.264 6 Mbps, AAC stereo 48 kHz,
+BT.709 Limited, no desktop or microphone source and no external stream.
+Raw recording remains independent. Composition starts when the live game
+source has geometry and does not block the sender. A production receipt
+contains actual recording hash, decoded frames, render and output lag
+ratios; a composition failure does not invalidate raw receiver evidence.
+
+The software backend is a diagnostic, not GPU acceptance. For a pre-existing
+authorized receiver-local X11 display, select `--production gpu` and set
+ZC_PRODUCTION_DISPLAY=:N (and optionally receiver-local absolute
+ZC_PRODUCTION_XAUTHORITY). This selects OBS NVENC and hardware decoding,
+with no automatic software fallback, no host display installation and no
+public listeners. Do not activate a new Xorg server on the VM as a workaround.
+A physical composition performance pass requires >=180 s of recording and
+<=1% render and output lag. Actual A/V sync and source fidelity remain
+separate tests. The output is under the same receiver run's production/
+directory. A short run without sufficient OBS startup time is incomplete.
+
 Use --loopback for an isolated sender/receiver diagnostic without WAN or recording.
 The explicit finite 3–600 s horizon sizes evidence and child lifetime; it is not
 an indefinite-production acceptance claim. Use 600 s for selection, warmup and

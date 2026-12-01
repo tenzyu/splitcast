@@ -117,7 +117,7 @@ class RecorderTests(unittest.TestCase):
             nut = subprocess.check_output([
                 ffmpeg, "-hide_banner", "-loglevel", "error",
                 "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=10",
-                "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+                "-f", "lavfi", "-i", "aevalsrc=0.2*sin(2*PI*440*t)|0.2*sin(2*PI*660*t):s=48000",
                 "-t", "1", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
                 "-c:a", "pcm_s16le", "-f", "nut", "pipe:1"
             ], timeout=15)
@@ -169,13 +169,15 @@ class RecorderTests(unittest.TestCase):
             bundle = SCRIPT.with_name("bundle.py")
             archive = self.home / "remote.tar"
             with archive.open("wb") as f:
-                subprocess.run([sys.executable, str(bundle), "archive", self.run_id, "decode"],
+                subprocess.run([sys.executable, str(bundle), "archive", self.run_id, "decode", "raw"],
                                env={**os.environ, "HOME": str(self.home)}, stdout=f, check=True, timeout=30)
             report = json.loads(subprocess.check_output(
-                [sys.executable, str(bundle), "verify", self.run_id, str(archive)], timeout=10))
+                [sys.executable, str(bundle), "verify", self.run_id, str(archive), "raw"], timeout=10))
             self.assertTrue(report["receiver_playout"], report)
             self.assertTrue(report["recording_verified"], report)
             self.assertEqual(report["recording"]["video_frames"], 10)
+            self.assertTrue(report["audio_signal_observed"], report)
+            self.assertEqual(report["recording"]["audio_channels"], 2)
             self.assertNotIn("recorder/recording.mkv", report["files"])
 
 

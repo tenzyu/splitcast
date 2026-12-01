@@ -22,6 +22,10 @@ LIMITS = {
     "recorder/recorder-receipt.json": 4096,
     "recording-verification.json": 1024 * 1024,
 }
+PRODUCTION_LIMITS = {
+    "production/production-receipt.json": 4096,
+    "production-verification.json": 4096,
+}
 MAX_ARCHIVE = 100 * MIB
 MAX_RECORDING = 3 * 1024 * MIB
 
@@ -50,9 +54,11 @@ def inspect_recording(path, run_id):
         "-show_format", "-of", "json", str(path),
     ], timeout=180)
     info = json.loads(probe)
-    subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-nostdin",
-                    "-i", str(path), "-f", "null", "-"],
-                   check=True, timeout=180, stdout=subprocess.DEVNULL)
+    decoded = subprocess.run(["ffmpeg", "-v", "info", "-xerror", "-nostdin",
+                    "-nostats", "-i", str(path), "-af", "volumedetect", "-f", "null", "-"],
+                   check=True, timeout=180, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    volumes = re.findall(rb"max_volume: (-?[0-9.]+) dB", decoded.stderr)
+    max_volume_db = float(volumes[-1]) if volumes else None
     video = next(s for s in info["streams"] if s["codec_type"] == "video")
     audio = next(s for s in info["streams"] if s["codec_type"] == "audio")
     with path.open("rb") as f:
@@ -64,16 +70,36 @@ def inspect_recording(path, run_id):
                     "color_range", "color_space", "color_transfer",
                     "color_primaries", "chroma_location")},
                 "audio_codec": audio["codec_name"], "audio_frames": int(audio["nb_read_frames"]),
+                "audio_channels": audio["channels"], "audio_sample_rate": int(audio["sample_rate"]),
+                "audio_max_volume_db": max_volume_db,
+                "audio_signal_observed": max_volume_db is not None and max_volume_db > -80,
                 "duration_seconds": float(info["format"]["duration"])}
 
 
-def archive(run_id, root, decode):
+def production_file(session, receipt, run_id):
+    if not isinstance(receipt, dict) or receipt.get("run_id") != run_id:
+        raise ValueError("production receipt identity")
+    rel = receipt.get("relative_path", "")
+    if not isinstance(rel, str) or len(Path(rel).parts) != 2 or Path(rel).parts[0] != "production" or not rel.endswith(".mkv") or any(ord(c) < 32 for c in rel):
+        raise ValueError("production recording path")
+    path = session / rel
+    if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+        raise ValueError("missing or unowned production file")
+    with path.open("rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        if not 0 < size <= 1536 * MIB:
+            raise ValueError("production file exceeds bound")
+        return {"run_id": run_id, "relative_path": rel, "bytes": size, "sha256": digest(f)}
+
+
+def archive(run_id, root, decode, production=False):
     session = root / run_id
     if session.is_symlink() or not session.is_dir():
         raise ValueError("missing run")
     with tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.USTAR_FORMAT) as tar:
-        for name, cap in LIMITS.items():
-            if name == "recording-verification.json":
+        limits = LIMITS | (PRODUCTION_LIMITS if production else {})
+        for name, cap in limits.items():
+            if name in ("recording-verification.json", "production-verification.json"):
                 continue
             path = session / name
             if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
@@ -100,21 +126,37 @@ def archive(run_id, root, decode):
         entry.size = len(data)
         entry.mode = 0o600
         tar.addfile(entry, io.BytesIO(data))
+        if production:
+            check = {}
+            try:
+                receipt_path = session / "production/production-receipt.json"
+                if receipt_path.is_symlink() or receipt_path.parent.is_symlink() or receipt_path.stat().st_size > 4096:
+                    raise ValueError("invalid production receipt file")
+                if decode:
+                    check = production_file(session, json.loads(receipt_path.read_text()), run_id)
+            except Exception as exc:
+                check["error"] = str(exc)[:1024]
+            data = json.dumps(check).encode()
+            entry = tarfile.TarInfo("production-verification.json")
+            entry.size = len(data)
+            entry.mode = 0o600
+            tar.addfile(entry, io.BytesIO(data))
 
 
-def verify(path, run_id):
+def verify(path, run_id, production=False):
     report = {"run_id": run_id, "receiver_playout": False,
               "recording_verified": False, "files": {}, "errors": []}
     last = None
     invalid = set()
     rows = {"video_frames": 0, "video_gaps": 0, "audit_dropped": 0}
-    receipt = recording_check = None
+    receipt = recording_check = production_receipt = production_check = None
+    limits = LIMITS | (PRODUCTION_LIMITS if production else {})
     if path.stat().st_size > MAX_ARCHIVE:
         raise ValueError("archive exceeds limit")
     with tarfile.open(path, "r:") as tar:
         for item in tar:
             name = item.name
-            if name not in LIMITS or not item.isfile() or name in report["files"] or item.size > LIMITS[name]:
+            if name not in limits or not item.isfile() or name in report["files"] or item.size > limits[name]:
                 raise ValueError(f"invalid archive member {name!r}")
             with tar.extractfile(item) as stream:
                 report["files"][name] = {"bytes": item.size, "sha256": digest(stream)}
@@ -137,10 +179,14 @@ def verify(path, run_id):
                         receipt = json.load(stream)
                     elif name == "recording-verification.json":
                         recording_check = json.load(stream)
+                    elif name == "production/production-receipt.json":
+                        production_receipt = json.load(stream)
+                    elif name == "production-verification.json":
+                        production_check = json.load(stream)
             except Exception as exc:
                 invalid.add(name)
                 report["errors"].append(f"{name}: {exc}")
-    missing = set(LIMITS) - set(report["files"])
+    missing = set(limits) - set(report["files"])
     report["errors"].extend(f"missing {name}" for name in sorted(missing))
     invalid |= missing
     report["playout_counts"] = rows
@@ -167,17 +213,42 @@ def verify(path, run_id):
         and recording_check.get("video_codec") == "h264"
         and recording_check.get("video_frames", 0) > 0
         and recording_check.get("audio_frames", 0) > 0
+        and recording_check.get("audio_channels") == 2
+        and recording_check.get("audio_sample_rate") == 48000
     )
+    report["audio_signal_observed"] = bool(report["recording_verified"] and recording_check.get("audio_signal_observed"))
+    if production:
+        report["production"] = production_receipt
+        report["production_verified"] = bool(
+            not invalid.intersection(PRODUCTION_LIMITS)
+            and isinstance(production_receipt, dict) and isinstance(production_check, dict)
+            and production_receipt.get("schema") == 1
+            and production_receipt.get("scope") == "obs-composition"
+            and production_receipt.get("decoded") is True
+            and production_receipt.get("run_id") == run_id == production_check.get("run_id")
+            and production_receipt.get("width") == 1920 and production_receipt.get("height") == 1080
+            and production_receipt.get("fps") == 60 and production_receipt.get("audio_channels") == 2
+            and production_receipt.get("frames", 0) >= 60
+            and production_receipt.get("relative_path") == production_check.get("relative_path")
+            and production_receipt.get("bytes") == production_check.get("bytes")
+            and isinstance(production_receipt.get("bytes"), int) and 0 < production_receipt["bytes"] <= 1536 * MIB
+            and isinstance(production_receipt.get("sha256"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", production_receipt["sha256"])
+            and production_receipt["sha256"] == production_check.get("sha256")
+        )
     return report
 
 
 if __name__ == "__main__":
-    mode, run_id, arg = sys.argv[1:4]
+    mode, run_id, arg, scope = sys.argv[1:5]
+    if scope not in ("raw", "production"):
+        raise SystemExit("invalid evidence scope")
+    production = scope == "production"
     if not re.fullmatch(r"[0-9a-f]{32}", run_id):
         raise SystemExit("invalid run identity")
     if mode == "archive":
-        archive(run_id, Path.home() / ".local/share/splitcast-zero/runs", arg == "decode")
+        archive(run_id, Path.home() / ".local/share/splitcast-zero/runs", arg == "decode", production)
     elif mode == "verify":
-        print(json.dumps(verify(Path(arg), run_id), separators=(",", ":")))
+        print(json.dumps(verify(Path(arg), run_id, production), separators=(",", ":")))
     else:
         raise SystemExit("invalid bundle operation")

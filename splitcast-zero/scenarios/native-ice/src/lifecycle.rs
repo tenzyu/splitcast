@@ -32,6 +32,7 @@ pub(crate) enum Proof {
 /// receiver playout receipt, and sender retirement is not GPU pool release.
 pub(crate) struct Completion {
     pub source_sealed: Proof,
+    pub audio_capture: Proof,
     pub sender_end: Proof,
     pub gpu_pool: Proof,
     pub receiver_exit: Proof,
@@ -40,24 +41,28 @@ pub(crate) struct Completion {
     pub observer: Proof,
     pub authorization_released: Proof,
     pub recording_verified: Proof,
+    pub production_flush: Proof,
+    pub production_verified: Proof,
 }
 
 impl Completion {
-    fn new(remote: bool) -> Self {
+    fn new(remote: bool, production: bool) -> Self {
         Self {
-            source_sealed: Proof::Unknown, sender_end: Proof::Unknown,
+            source_sealed: Proof::Unknown, audio_capture: Proof::Unknown, sender_end: Proof::Unknown,
             gpu_pool: Proof::Unknown, receiver_exit: Proof::Unknown,
             receiver_playout: Proof::Unknown,
             recorder_flush: if remote { Proof::Unknown } else { Proof::NotApplicable },
             observer: Proof::Unknown,
             authorization_released: Proof::Unknown,
             recording_verified: if remote { Proof::Unknown } else { Proof::NotApplicable },
+            production_flush: if production { Proof::Unknown } else { Proof::NotApplicable },
+            production_verified: if production { Proof::Unknown } else { Proof::NotApplicable },
         }
     }
 
     fn complete(&self) -> bool {
-        [self.source_sealed, self.sender_end, self.gpu_pool, self.receiver_exit,
-            self.receiver_playout, self.recorder_flush, self.observer, self.authorization_released, self.recording_verified].into_iter()
+        [self.source_sealed, self.audio_capture, self.sender_end, self.gpu_pool, self.receiver_exit,
+            self.receiver_playout, self.recorder_flush, self.observer, self.authorization_released, self.recording_verified, self.production_flush, self.production_verified].into_iter()
             .all(|p| matches!(p, Proof::Verified | Proof::NotApplicable))
     }
 }
@@ -66,11 +71,12 @@ pub(crate) struct Session {
     phase: Phase,
     stop: Option<StopReason>,
     pub completion: Completion,
+    pub audio: Option<crate::audio::AudioSummary>,
 }
 
 impl Session {
-    pub(crate) fn new(remote: bool) -> Self {
-        Self { phase: Phase::Startup, stop: None, completion: Completion::new(remote) }
+    pub(crate) fn new(remote: bool, production: bool) -> Self {
+        Self { phase: Phase::Startup, stop: None, completion: Completion::new(remote, production), audio: None }
     }
 
     pub(crate) fn note_operator_stop(&mut self) {
@@ -128,8 +134,13 @@ impl Session {
             "diagnostic_pass": media_ok && observer_ok,
             "completion_verified": media_ok && c.complete(),
             "physical_acceptance": "unverified",
+            "game_audio_source": self.audio.as_ref().map(|a| json!({
+                "frames": a.frames, "nonzero_frames": a.nonzero_frames,
+                "channels": 2, "sample_rate": 48000, "clock_observation": "CallbackArrival",
+            })),
             "obligations": {
                 "acquisition_sealed": format!("{:?}", c.source_sealed),
+                "audio_capture": format!("{:?}", c.audio_capture),
                 "sender_end": format!("{:?}", c.sender_end),
                 "gpu_pool": format!("{:?}", c.gpu_pool),
                 "receiver_exit": format!("{:?}", c.receiver_exit),
@@ -138,6 +149,8 @@ impl Session {
                 "observer": format!("{:?}", c.observer),
                 "authorization_released": format!("{:?}", c.authorization_released),
                 "recording_verified": format!("{:?}", c.recording_verified),
+                "production_flush": format!("{:?}", c.production_flush),
+                "production_verified": format!("{:?}", c.production_verified),
             }
         })
     }
@@ -150,7 +163,7 @@ mod tests {
     #[test]
     fn active_deadline_is_relative_to_readiness_and_stop_is_sticky() {
         let start = Instant::now();
-        let mut session = Session::new(true);
+        let mut session = Session::new(true, false);
         session.ready(start, Duration::from_secs(180));
         assert_eq!(session.poll(start + Duration::from_secs(179), false), None);
         assert_eq!(session.poll(start + Duration::from_secs(180), false), Some(StopReason::DurationElapsed));
@@ -162,7 +175,7 @@ mod tests {
     #[test]
     fn operator_stop_does_not_imply_other_obligations() {
         let now = Instant::now();
-        let mut session = Session::new(true);
+        let mut session = Session::new(true, false);
         session.ready(now, Duration::from_secs(180));
         assert_eq!(session.poll(now, true), Some(StopReason::OperatorRequested));
         session.drain();
@@ -179,13 +192,13 @@ mod tests {
 
     #[test]
     fn startup_and_drain_failures_remain_incomplete() {
-        let mut startup = Session::new(true);
+        let mut startup = Session::new(true, false);
         startup.cleanup(false);
         let report = startup.terminal(false, false, "test");
         assert_eq!(report["stop_reason"], "StartupFailed");
         assert_eq!(report["completion_verified"], false);
         let now = Instant::now();
-        let mut drain = Session::new(true);
+        let mut drain = Session::new(true, false);
         drain.ready(now, Duration::ZERO);
         drain.poll(now, false);
         drain.drain();

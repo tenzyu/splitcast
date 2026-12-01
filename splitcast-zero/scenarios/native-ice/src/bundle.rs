@@ -29,9 +29,10 @@ fn wait(child: &mut Child, timeout: Duration) -> Result<()> {
     }
 }
 
-pub(crate) fn collect(ssh: &SshPeer, run_id: &str, dir: &Path, decode: bool) -> Result<Value> {
+pub(crate) fn collect(ssh: &SshPeer, run_id: &str, dir: &Path, decode: bool, production: bool) -> Result<Value> {
     let mode = if decode { "decode" } else { "partial" };
-    let command = format!("python3 -u -c '{}' archive {run_id} {mode}", SCRIPT.replace('\'', "'\\''"));
+    let scope = if production { "production" } else { "raw" };
+    let command = format!("python3 -u -c '{}' archive {run_id} {mode} {scope}", SCRIPT.replace('\'', "'\\''"));
     let pending = dir.join("remote-evidence.tar.partial");
     let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&pending)?;
     let mut cmd = crate::remote::command(ssh, &command);
@@ -53,7 +54,7 @@ pub(crate) fn collect(ssh: &SshPeer, run_id: &str, dir: &Path, decode: bool) -> 
     let check = dir.join("remote-evidence.json");
     let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&check)?;
     let mut verifier = Command::new("python3").args(["-c", SCRIPT, "verify", run_id])
-        .arg(&path).process_group(0).stdin(Stdio::null()).stdout(Stdio::from(file))
+        .arg(&path).arg(scope).process_group(0).stdin(Stdio::null()).stdout(Stdio::from(file))
         .stderr(Stdio::inherit()).spawn()?;
     wait(&mut verifier, Duration::from_secs(30)).context("verify collected run evidence")?;
     let metadata = fs::metadata(&check)?;

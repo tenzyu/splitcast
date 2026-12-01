@@ -26,6 +26,7 @@
       splitcast-zero = pkgs.callPackage ./splitcast-zero/nix/encoding-probes.nix {
         captureLauncher = zero.osu-lazer-capture;
       };
+      zero-production = pkgs.callPackage ./splitcast-zero/adapters/obs-production/package.nix { obs = splitcast.obs; };
       zero-encoder-probes = pkgs.callPackage ./splitcast-zero/nix/encoding-probes.nix { probeKind = "encoder"; };
       zero-transport-probes = pkgs.callPackage ./splitcast-zero/nix/encoding-probes.nix { probeKind = "transport"; };
       zero-vpp-probe = pkgs.callPackage ./splitcast-zero/nix/local-probes.nix {};
