@@ -55,6 +55,7 @@ struct Audit {
     admitted: usize,
     used: BTreeSet<u64>,
     failed: usize,
+    nonadmitted: Vec<(u64, LiveEncodeOutcome)>,
     gaps: Vec<flestr::LiveVideoGap>,
 }
 impl Audit {
@@ -66,11 +67,33 @@ impl Audit {
             LiveVideoAuditEvent::Encoded{outcome:LiveEncodeOutcome::Completed(VideoAdmissionStatus::Admitted{..}),..}=>{
                 self.admitted+=1;
             }
-            LiveVideoAuditEvent::Encoded{outcome:LiveEncodeOutcome::Failed,..}=>self.failed+=1,
+            LiveVideoAuditEvent::Encoded{tick,outcome}=>{
+                self.failed+=usize::from(matches!(outcome,LiveEncodeOutcome::Failed));
+                self.nonadmitted.push((tick,outcome));
+            }
             LiveVideoAuditEvent::Gap(gap)=>self.gaps.push(gap),
             _=>{}
         }
     }
+}
+#[test]
+fn diagnostic_audit_preserves_nonadmitted_tick_identity() {
+    let mut audit=Audit::default();
+    for tick in [7,8,9] {
+        audit.consume(LiveVideoAuditEvent::Submitted{tick,pts_us:tick*16666,capture_id:1});
+    }
+    audit.consume(LiveVideoAuditEvent::Encoded{
+        tick:7,outcome:LiveEncodeOutcome::Completed(VideoAdmissionStatus::Admitted{join:true}),
+    });
+    audit.consume(LiveVideoAuditEvent::Encoded{
+        tick:8,outcome:LiveEncodeOutcome::Completed(VideoAdmissionStatus::RecoveryPending),
+    });
+    audit.consume(LiveVideoAuditEvent::Encoded{tick:9,outcome:LiveEncodeOutcome::Failed});
+    assert_eq!((audit.submitted,audit.admitted,audit.failed,audit.used.len()),(3,1,1,1));
+    assert_eq!(audit.nonadmitted,vec![
+        (8,LiveEncodeOutcome::Completed(VideoAdmissionStatus::RecoveryPending)),
+        (9,LiveEncodeOutcome::Failed),
+    ]);
 }
 fn percentiles(mut values:Vec<u64>)->(u64,u64,u64) {
     values.sort_unstable();
@@ -229,6 +252,11 @@ fn managed_probe(remote:bool) -> Result<()> {
     println!("MANAGED_TIMING vpp_p50_p95_max_ns={:?} request_p50_p95_max_ns={:?} budget_already_due={budget_late} published_after_due={publish_late}",
         percentiles(vpp_times),percentiles(request_times));
     for gap in &audit.gaps { println!("MANAGED_GAP first={} end={} reason={:?}",gap.first,gap.end,gap.reason); }
+    // Buffer non-admitted outcomes in the existing bounded diagnostic audit;
+    // never add terminal I/O to the capture loop or alter admission policy.
+    for (tick,outcome) in &audit.nonadmitted {
+        println!("MANAGED_NONADMITTED tick={tick} outcome={outcome:?}");
+    }
     println!("MANAGED_CLOSE tx={tx_report:?} rx={rx_report:?}");
     ensure!(epoch.is_current(),"source epoch changed");
     ensure!(source.pool_released(),
