@@ -59,29 +59,47 @@ exec 3<&-
 sleep 180 &
 timer=$!
 
-status=0
-ended=
-wait -n -p ended "$receiver" "$control" "$logger" "$timer" || status=$?
-if [[ "${ended:-}" == "$receiver" ]]; then
-    receiver=
-    # Receiver finished independently; drain its output before reporting exit.
-    stop "$control"; control=
-    wait "$logger" || { log_status=$?; logger=; exit "$log_status"; }
-    logger=
-    exit "$status"
-fi
-if [[ "${ended:-}" == "$logger" && "$status" == 0 ]]; then
-    logger=
-    # stdout EOF can be observed before Bash reaps the normal receiver exit.
-    for ((i=0; i<20; i++)); do
-        running "$receiver" || break
-        sleep 0.1
-    done
+# Receiver stdout EOF is not a completion receipt: the CLI can still be
+# flushing media/audit or joining workers. Keep control and the bounded
+# lifetime timer active while waiting for the actual process exit.
+while :; do
     if ! running "$receiver"; then
+        status=0
         wait "$receiver" || status=$?
+        ended=$receiver
+    else
+        status=0
+        ended=
+        active=("$receiver" "$control" "$timer")
+        [[ -z "$logger" ]] || active+=("$logger")
+        wait -n -p ended "${active[@]}" || status=$?
+        # A child can exit between jobs -pr and wait -n.
+        if [[ -z "${ended:-}" && "$status" == 127 ]] && ! running "$receiver"; then
+            status=0
+            wait "$receiver" || status=$?
+            ended=$receiver
+        fi
+    fi
+    if [[ "${ended:-}" == "$receiver" ]]; then
+        echo "ZC_REMOTE_EVENT receiver_exit status=$status" >&2
         receiver=
+        stop "$control"; control=
+        if [[ -n "$logger" ]]; then
+            wait "$logger" || { log_status=$?; logger=; exit "$log_status"; }
+            logger=
+        fi
         exit "$status"
     fi
-fi
-echo "ZC_REMOTE_ABORT control_or_output_lost_or_deadline" >&2
-exit 1
+    if [[ -n "$logger" && "${ended:-}" == "$logger" && "$status" == 0 ]]; then
+        logger=
+        echo "ZC_REMOTE_EVENT stdout_eof awaiting_receiver_exit" >&2
+        continue
+    fi
+    reason=unknown
+    if [[ "${ended:-}" == "$control" ]]; then reason=control_lost
+    elif [[ -n "$logger" && "${ended:-}" == "$logger" ]]; then reason=logger_failed
+    elif [[ "${ended:-}" == "$timer" ]]; then reason=deadline
+    fi
+    echo "ZC_REMOTE_ABORT reason=$reason child_status=$status" >&2
+    exit 1
+done

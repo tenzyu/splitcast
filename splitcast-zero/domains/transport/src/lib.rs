@@ -174,12 +174,14 @@ printf '%s\n' '{"envelope":"test"}'
 printf '%s\n' 'status'
 case "$FAKE_MODE" in
     normal) exit 0 ;;
+    slow_stdout_eof) exec 1>&-; sleep 3; exit 0 ;;
+    slow_stdout_error) exec 1>&-; sleep 3; exit 23 ;;
     error) exit 23 ;;
     *) exec sleep 60 ;;
 esac
 "#))?;
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700))?;
-    for (mode, expected) in [("normal", 0), ("error", 23), ("eof", 1), ("stubborn", 1)] {
+    for (mode, expected) in [("normal", 0), ("slow_stdout_eof", 0), ("slow_stdout_error", 23), ("error", 23), ("eof", 1), ("stubborn", 1)] {
         let mut child = ReceiverProcess(Command::new("bash").env("HOME", &temp)
             .env("FAKE_MODE", mode)
             .args(["-c", include_str!("ice-receiver.sh"), "--", "test", "127.0.0.1", ""])
@@ -200,7 +202,7 @@ esac
         let pid: u32 = std::fs::read_to_string(data.join("fake-pid"))?.parse()?;
         if expected == 1 { drop(child.0.stdin.take()); }
         let started = Instant::now();
-        let status = wait_for_exit(&mut child.0, Duration::from_secs(5))?;
+        let status = wait_for_exit(&mut child.0, Duration::from_secs(8))?;
         ensure!(status.code() == Some(expected), "{mode}: {status}");
         ensure!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "{mode}: orphan receiver");
         println!("RECEIVER_LIFECYCLE {mode} status={status} elapsed_ms={} reaped=true", started.elapsed().as_millis());

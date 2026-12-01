@@ -298,6 +298,9 @@ fn managed_probe(remote:bool) -> Result<()> {
         None=>None,
     };
     for event in events.try_iter(){ audit.consume(event); }
+    // Finish the remote lifecycle before emitting potentially large traces.
+    // Preserve diagnostics even if the remote process reports failure.
+    let remote_result=remote_receiver.as_mut().map(|receiver|receiver.finish());
     let stats=tx_report.live_video.context("missing live stats")?;
     let r=sink.0.lock().unwrap();
     println!("MANAGED_SUMMARY attempts={attempts} published={published} no_offer={misses} pool_busy={busy} input_full={full} sampled_unique={} submitted={} admitted={} failed={} audit_dropped={} stats={stats:?}",
@@ -356,7 +359,7 @@ fn managed_probe(remote:bool) -> Result<()> {
     ensure!(published>=10 && audit.used.len()>=10 && audit.admitted>=30,
         "insufficient managed sender coverage; not a sustained FPS gate");
     if remote {
-        remote_receiver.as_mut().context("missing SSH receiver")?.finish()?;
+        remote_result.context("missing SSH receiver")??;
         println!("VAAPI_ICE_SENDER_OK pool_released=2/2 receiver_playout_unverified=true");
     } else {
         ensure!(r.video>=30 && r.joins>=1 && r.audio>0,"insufficient loopback receiver coverage");
