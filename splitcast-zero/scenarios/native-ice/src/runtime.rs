@@ -175,6 +175,7 @@ pub fn run(mode: Mode, seconds: u64, stop: &AtomicBool) -> Result<()> {
     let mut session = Session::new(remote);
     let mut capture = None;
     let result = (|| -> Result<()> {
+        if let Some(ssh) = &ssh { crate::remote::preflight(ssh)?; }
         let display = diagnostic_display()?;
         capture = Some(Capture::launch(dir.parent().context("run directory")?)?);
         let epoch = capture.as_mut().unwrap().ready(stop)?;

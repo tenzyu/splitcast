@@ -34,7 +34,7 @@ pub(crate) fn collect(ssh: &SshPeer, run_id: &str, dir: &Path, decode: bool) -> 
     let command = format!("python3 -u -c '{}' archive {run_id} {mode}", SCRIPT.replace('\'', "'\\''"));
     let pending = dir.join("remote-evidence.tar.partial");
     let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&pending)?;
-    let mut cmd = ssh.command(&command);
+    let mut cmd = crate::remote::command(ssh, &command);
     cmd.stdin(Stdio::null()).stdout(Stdio::from(file)).stderr(Stdio::inherit());
     // SAFETY: only an async-signal-safe libc call in the child before exec.
     unsafe {

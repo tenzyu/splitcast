@@ -21,7 +21,7 @@ impl Recorder {
             "invalid recorder run identity");
         let script = include_str!("record-receiver.py");
         let command = format!("python3 -u -c '{}' {run_id} {seconds} {max_bytes}", script.replace('\'', "'\\''"));
-        let child = ssh.command(&command).stdin(Stdio::piped()).stdout(Stdio::piped())
+        let child = crate::remote::command(ssh, &command).stdin(Stdio::piped()).stdout(Stdio::piped())
             .stderr(Stdio::inherit()).spawn()?;
         let mut recorder = Self::from_child(child, run_id, max_bytes)?;
         recorder.ready(Duration::from_secs(15))?;

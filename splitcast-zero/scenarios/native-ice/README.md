@@ -24,7 +24,10 @@ Required existing environment:
 - ZC_KEY_FILE / ZC_PEER_KEY_FILE: local private / peer public Noise keys
 
 Remote keys remain in ~/.local/share/splitcast-zero/{local.key,peer.pub}.
-The receiver host needs python3, ffmpeg, and ffprobe in its SSH PATH.
+The Nix package supplies a pinned remote tool PATH (python3, ffmpeg, ffprobe).
+Build the package on the receiver or make that closure available there; an
+explicit ZC_REMOTE_TOOL_PATH can select an already installed runtime.
+The CLI checks remote tools, receiver and key files before launching osu!.
 No additional recorder command or fixed stream port is necessary.
 
 Use --loopback for an isolated sender/receiver diagnostic without WAN or recording.

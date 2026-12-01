@@ -88,6 +88,7 @@ in rustPlatform.buildRustPackage {
       install -Dm755 "$(cat cli-executables)" "$out/bin/splitcast-zero"
       wrapProgram "$out/bin/splitcast-zero" \
         --prefix PATH : ${lib.makeBinPath [openssh python3 captureLauncher]} \
+        --set-default ZC_REMOTE_TOOL_PATH ${lib.makeBinPath [python3 ffmpeg]} \
         --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [libva libdrm libvpl]} \
         --suffix LD_LIBRARY_PATH : /run/opengl-driver/lib \
         --set-default LIBVA_DRIVERS_PATH /run/opengl-driver/lib/dri
