@@ -109,7 +109,7 @@ fn managed_probe(remote:bool) -> Result<()> {
         bitrate_limit_bps:RATE,gop:GopPolicy::default()};
     let layout=VideoLayout::new(VISIBLE.0,VISIBLE.1,FrameRate::new(60,1)?)?;
     let seconds=std::env::var("ZC_MANAGED_SECONDS").unwrap_or_else(|_|"3".into()).parse::<u64>()?;
-    ensure!((3..=30).contains(&seconds),"diagnostic duration must be 3..30 seconds");
+    ensure!((3..=35).contains(&seconds),"diagnostic duration must be 3..35 seconds");
     let sink=Counter::default();
     let (sender,sender_keys,rx,mut remote_receiver)=if remote {
         let (driver,keys,receiver)=ice::connect()?;
