@@ -14,7 +14,7 @@ use flestr_media::{
 use flestr_platform::IntelVaDisplay;
 use splitcast_zero_capture_lease::Epoch;
 use splitcast_zero_encoding::vaapi::{CODED, VISIBLE};
-use std::{any::Any, ffi::{c_int,c_void}, num::NonZeroUsize, ptr, sync::{Arc, atomic::Ordering}, time::Instant};
+use std::{any::Any, ffi::{c_int,c_void}, num::NonZeroUsize, ptr, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}, time::Instant};
 
 #[cfg(test)]
 use flestr_media::VideoProviderRegistry;
@@ -57,21 +57,62 @@ impl EncodeTarget for Target {
     }
 }
 
-pub(super) fn provider(display: Arc<IntelVaDisplay>, adaptive: bool) -> Arc<dyn VideoProvider> {
-    Arc::new(Provider(display, adaptive))
+/// Bounded diagnostic record; owns no media or GPU resource.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeTiming {
+    pub tick: u64,
+    pub generation: u64,
+    pub started: Instant,
+    pub finished: Instant,
+    pub recreated: bool,
+    pub requested_bps: u64,
+    pub applied_bps: u64,
+}
+
+pub struct NativeTimingAudit {
+    records: Mutex<Vec<NativeTiming>>,
+    limit: usize,
+    dropped: AtomicUsize,
+}
+impl NativeTimingAudit {
+    pub fn new(limit: usize) -> Self {
+        Self { records: Mutex::new(Vec::with_capacity(limit)), limit, dropped: AtomicUsize::new(0) }
+    }
+
+    fn record(&self, timing: NativeTiming) {
+        // Never wait for a diagnostic reader or allocate in the encoder callback.
+        if let Ok(mut records) = self.records.try_lock() {
+            if records.len() < self.limit {
+                records.push(timing);
+                return;
+            }
+        }
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Call only after sender close; a nonzero drop count invalidates the trace.
+    pub fn snapshot(&self) -> Result<(Vec<NativeTiming>, usize)> {
+        let records = self.records.lock().map_err(|_| anyhow::anyhow!("native timing audit poisoned"))?;
+        Ok((records.clone(), self.dropped.load(Ordering::Relaxed)))
+    }
+}
+
+pub(super) fn provider(display: Arc<IntelVaDisplay>, adaptive: bool,
+                       audit: Option<Arc<NativeTimingAudit>>) -> Arc<dyn VideoProvider> {
+    Arc::new(Provider(display, adaptive, audit))
 }
 
 #[cfg(test)]
 pub fn registry(display: Arc<IntelVaDisplay>) -> Result<Arc<VideoProviderRegistry>> {
-    Ok(Arc::new(VideoProviderRegistry::new(vec![provider(display, false)])?))
+    Ok(Arc::new(VideoProviderRegistry::new(vec![provider(display, false, None)])?))
 }
 
 #[cfg(test)]
 pub fn registry_adaptive(display: Arc<IntelVaDisplay>) -> Result<Arc<VideoProviderRegistry>> {
-    Ok(Arc::new(VideoProviderRegistry::new(vec![provider(display, true)])?))
+    Ok(Arc::new(VideoProviderRegistry::new(vec![provider(display, true, None)])?))
 }
 
-struct Provider(Arc<IntelVaDisplay>, bool);
+struct Provider(Arc<IntelVaDisplay>, bool, Option<Arc<NativeTimingAudit>>);
 impl VideoProvider for Provider {
     fn backend(&self) -> VideoBackend { BACKEND }
     fn probe(&self) -> Vec<BackendProbeResult> {
@@ -105,7 +146,7 @@ impl VideoProvider for Provider {
         let gop=c_int::try_from(gop)?;
         let raw=open_codec(display,rate,gop)?;
         Ok(Box::new(Encoder { raw, display:display.clone(), rate, rate_limit:rate,
-            gop, adaptive:self.1, generation:None, force:true }))
+            gop, adaptive:self.1, generation:None, force:true, audit:self.2.clone() }))
     }
 }
 
@@ -151,6 +192,7 @@ struct Encoder {
     adaptive:bool,
     generation:Option<u64>,
     force:bool,
+    audit:Option<Arc<NativeTimingAudit>>,
 }
 // SAFETY: sole codec ownership moves to flestr's existing encoder worker.
 // All codec calls are exclusive; libva display lifetime is retained by Arc.
@@ -245,9 +287,17 @@ impl AsyncVideoEncoder for Encoder {
             Ok(result)=>result,
             Err(error)=>{self.force=true; EncodeResult::Failed(error)}
         };
+        let key_tick=job.key.tick;
+        let generation=job.key.stream_generation;
         drop(job);
-        evidence.callback_latency=start.elapsed();
+        let finished=Instant::now();
+        evidence.callback_latency=finished.duration_since(start);
         evidence.callback_at=done.timestamp();
+        if let Some(audit)=&self.audit {
+            audit.record(NativeTiming { tick:key_tick, generation, started:start, finished,
+                recreated:evidence.rate_change.is_some(), requested_bps:evidence.requested_bitrate,
+                applied_bps:evidence.applied_bitrate });
+        }
         done.finish_with_evidence(result,evidence);
     }
     fn begin_drain(&mut self)->Result<()> { self.close(); Ok(()) }
@@ -265,5 +315,26 @@ mod rate_tests {
         assert_eq!(choose_rate(6,12,12,[None,None]),Some(12));
         assert_eq!(choose_rate(6,12,20,[Some(3),None]),Some(3));
         assert_eq!(choose_rate(6,12,20,[Some(0),None]),None);
+    }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+    #[test]
+    fn timing_audit_is_bounded_and_nonblocking() {
+        let audit=NativeTimingAudit::new(1);
+        let now=Instant::now();
+        let record=NativeTiming { tick:7, generation:0, started:now, finished:now,
+            recreated:false, requested_bps:1, applied_bps:1 };
+        audit.record(record);
+        audit.record(NativeTiming { tick:8, ..record });
+        let held=audit.records.lock().unwrap();
+        audit.record(NativeTiming { tick:9, ..record });
+        drop(held);
+        let (records,dropped)=audit.snapshot().unwrap();
+        assert_eq!(records.len(),1);
+        assert_eq!(records[0].tick,7);
+        assert_eq!(dropped,2);
     }
 }

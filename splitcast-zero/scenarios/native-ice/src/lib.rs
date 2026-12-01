@@ -133,6 +133,8 @@ fn managed_probe(remote:bool) -> Result<()> {
     let layout=VideoLayout::new(VISIBLE.0,VISIBLE.1,FrameRate::new(60,1)?)?;
     let seconds=std::env::var("ZC_MANAGED_SECONDS").unwrap_or_else(|_|"3".into()).parse::<u64>()?;
     ensure!((3..=35).contains(&seconds),"diagnostic duration must be 3..35 seconds");
+    let native_timing=Arc::new(av_provider::NativeTimingAudit::new(4096));
+    source.set_native_timing_audit(native_timing.clone());
     let sink=Counter::default();
     let (sender,sender_keys,rx,mut remote_receiver)=if remote {
         let (driver,keys,receiver)=ice::connect()?;
@@ -257,10 +259,18 @@ fn managed_probe(remote:bool) -> Result<()> {
     for (tick,outcome) in &audit.nonadmitted {
         println!("MANAGED_NONADMITTED tick={tick} outcome={outcome:?}");
     }
+    let (native_records,native_dropped)=native_timing.snapshot()?;
+    println!("MANAGED_NATIVE_TIMING records={} dropped={native_dropped}",native_records.len());
+    for r in native_records {
+        println!("MANAGED_NATIVE tick={} generation={} start_us={} finish_us={} callback_ns={} recreated={} requested_bps={} applied_bps={}",
+            r.tick,r.generation,clock.sender_time_us(r.started),clock.sender_time_us(r.finished),
+            r.finished.duration_since(r.started).as_nanos(),r.recreated,r.requested_bps,r.applied_bps);
+    }
     println!("MANAGED_CLOSE tx={tx_report:?} rx={rx_report:?}");
     ensure!(epoch.is_current(),"source epoch changed");
     ensure!(source.pool_released(),
         "pool not released after managed close");
+    ensure!(native_dropped==0,"native timing audit incomplete");
     ensure!(events.dropped()==0 && audit.failed==0 && r.nonmonotonic==0,
         "audit loss, encoder failure or nonmonotonic receiver timestamps");
     ensure!(tx_report.wire_end==WireEndOutcome::Acknowledged

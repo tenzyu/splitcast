@@ -87,6 +87,7 @@ pub struct Source {
     next_id: u64,
     terminal: bool,
     backend: VideoBackend,
+    native_timing: Option<Arc<av_provider::NativeTimingAudit>>,
 }
 
 impl Source {
@@ -108,7 +109,12 @@ impl Source {
         let slots = (0..2).map(|_| Slot::new(display.clone()).map(Arc::new))
             .collect::<Result<Vec<_>>>()?;
         let vpp = unsafe { Vpp::new(display.handle())? };
-        Ok(Self { vpp, display, slots, epoch, previous: None, next_id: 1, terminal: false, backend })
+        Ok(Self { vpp, display, slots, epoch, previous: None, next_id: 1, terminal: false, backend, native_timing: None })
+    }
+
+    /// Enable an isolated diagnostic before opening the encoder.
+    pub fn set_native_timing_audit(&mut self, audit: Arc<av_provider::NativeTimingAudit>) {
+        self.native_timing=Some(audit);
     }
 
     /// Negotiate the native provider before starting the managed sender.
@@ -119,7 +125,7 @@ impl Source {
         if self.backend == av_provider::BACKEND {
             return Ok(VideoMode::with_provider(config, layout,
                 Arc::new(av_provider::Target(self.display.clone())),
-                av_provider::provider(self.display.clone(), adaptive))?);
+                av_provider::provider(self.display.clone(), adaptive, self.native_timing.clone()))?);
         }
         Ok(VideoMode::BuiltIn { config, target: Arc::new(Target(self.display.clone())) })
     }
