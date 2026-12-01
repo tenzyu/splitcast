@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_ARCHIVE: libc::rlim_t = 66 * 1024 * 1024;
+const MAX_ARCHIVE: libc::rlim_t = 100 * 1024 * 1024;
 const SCRIPT: &str = include_str!("bundle.py");
 
 fn wait(child: &mut Child, timeout: Duration) -> Result<()> {
@@ -45,7 +45,7 @@ pub(crate) fn collect(ssh: &SshPeer, run_id: &str, dir: &Path, decode: bool) -> 
         });
     }
     let mut child = cmd.spawn()?;
-    wait(&mut child, Duration::from_secs(300)).context("collect remote run evidence")?;
+    wait(&mut child, Duration::from_secs(480)).context("collect remote run evidence")?;
     File::open(&pending)?.sync_all()?;
     let path = dir.join("remote-evidence.tar");
     fs::rename(&pending, &path)?;

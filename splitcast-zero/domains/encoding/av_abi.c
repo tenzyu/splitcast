@@ -1,6 +1,7 @@
 /* Diagnostic-only FFmpeg adapter. The initialized display and NV12 ID
  * are borrowed from the caller and outlive codec drain and destruction. */
 #include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
@@ -15,6 +16,7 @@ static int open_codec(void *display, int w, int h, int cw, int ch, int64_t rate,
     int r = AVERROR(ENOMEM);
     *out = NULL;
     if (!codec) return AVERROR_ENCODER_NOT_FOUND;
+    if (rate <= 0 || rate > INT_MAX) return AVERROR(EINVAL);
     device = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VAAPI);
     if (!device) goto done;
     AVHWDeviceContext *dev = (AVHWDeviceContext *)device->data;
@@ -39,7 +41,15 @@ static int open_codec(void *display, int w, int h, int cw, int ch, int64_t rate,
     ctx->time_base = (AVRational){1,persistent ? 1000000 : 60};
     ctx->framerate = (AVRational){60,1};
     ctx->gop_size = gop; ctx->max_b_frames = 0;
+    /* The transport owns the target. Match the R10 OBS reference's
+     * one-second HRD/CPB instead of implicitly selecting unconstrained AVBR.
+     * This is a coded-rate constraint, not a frame queue or pacer. */
     ctx->bit_rate = rate;
+    ctx->rc_max_rate = rate;
+    ctx->rc_buffer_size = (int)rate;
+    ctx->rc_initial_buffer_occupancy = (int)rate;
+    r = av_opt_set(ctx->priv_data, "rc_mode", "CBR", 0);
+    if (r < 0) goto done;
     if (persistent) ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
     ctx->color_primaries = AVCOL_PRI_BT709;
     ctx->color_trc = AVCOL_TRC_BT709;

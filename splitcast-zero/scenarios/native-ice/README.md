@@ -5,7 +5,7 @@ Use matching pinned flestr receiver on neko7 and the existing authenticated
 Tailnet SSH / Noise configuration. No service activation or public listener.
 
     nix build --max-jobs 0 .#splitcast-zero --out-link result-zero
-    ZC_ISOLATED_PROBE=1 LIBVA_DRIVER_NAME=iHD ./result-zero/bin/splitcast-zero run --diagnostic --seconds 35
+    ZC_ISOLATED_PROBE=1 LIBVA_DRIVER_NAME=iHD ./result-zero/bin/splitcast-zero run --diagnostic --seconds 600
 
 This is one isolated session: launch the game, wait for the R10 epoch, connect
 Native ICE, start the owned remote recorder, acquire on upstream video budget,
@@ -15,26 +15,36 @@ the game opens. The CLI exits without killing the game; close osu! normally.
 Ctrl+C requests cooperative stop. A terminated CLI closes the capture control
 pipe; the producer remains independent. A second launch does not take over.
 
-Required existing environment:
-- ZC_SIGNAL_PEER: Tailnet IPv4, SSH only
-- ZC_SIGNAL_SSH_HOST: trusted SSH config alias
-- ZC_ICE_BIND / ZC_PEER_ICE_BIND: explicit RFC1918 binds
-- ZC_STUN: non-Tailnet IPv4:port
-- ZC_PEER_RECEIVER: absolute path of the pinned receiver executable on neko7
-- ZC_KEY_FILE / ZC_PEER_KEY_FILE: local private / peer public Noise keys
+The package resolves the trusted SSH alias neko7 through SSH configuration
+and accepts only a Tailnet IPv4. Native ICE uses the IPv4 routes to the
+selected STUN endpoint (stun.l.google.com:19302 by default). Both binds
+must be RFC1918. The existing Noise files default to
+~/.local/share/splitcast-zero/{local.key,peer.pub} on both hosts.
+The remote receiver must be installed at the pin-derived path
+~/.local/share/splitcast-zero/flestr-<revision>/bin/flestr-receiver.
+No alternate revision is selected.
 
-Remote keys remain in ~/.local/share/splitcast-zero/{local.key,peer.pub}.
-The Nix package supplies a pinned remote tool PATH (python3, ffmpeg, ffprobe).
-Build the package on the receiver or make that closure available there; an
-explicit ZC_REMOTE_TOOL_PATH can select an already installed runtime.
-The CLI checks remote tools, receiver and key files before launching osu!.
+Overrides for an existing different configuration: ZC_SIGNAL_SSH_HOST,
+ZC_SIGNAL_PEER, ZC_ICE_BIND, ZC_PEER_ICE_BIND, ZC_STUN,
+ZC_PEER_RECEIVER (absolute path), ZC_KEY_FILE, ZC_PEER_KEY_FILE,
+and ZC_REMOTE_TOOL_PATH. The Nix package supplies a pinned remote tool
+PATH (python3, ffmpeg, ffprobe). Route, identity, receiver and tool preflight
+run before launching osu!; no keys are generated or logged.
 No additional recorder command or fixed stream port is necessary.
 
 Use --loopback for an isolated sender/receiver diagnostic without WAN or recording.
-The explicit finite 3–180 s horizon sizes evidence and child lifetime; it is not
-an indefinite-production acceptance claim. Use a 35 s run for the first 30 s
-steady recording acceptance. A 180 s run supports sustained testing; physical
-performance, gameplay isolation and repeated acceptance still require evidence.
+The explicit finite 3–600 s horizon sizes evidence and child lifetime; it is not
+an indefinite-production acceptance claim. Use 600 s for selection, warmup and
+a complete play; Ctrl+C stops cooperatively earlier. For a 600 s run the
+sender journal permits 295,200 records, the recorder 2,205,000,000 bytes,
+and the collected archive 100 MiB. The runtime does not infer a gameplay
+measurement window from the recording start.
+
+The H.264 encoder uses the upstream bitrate target with explicit CBR and
+a one-second CPB, following the rate-control contract of the R10 OBS reference.
+Do not bypass native congestion/admission control, add B-frame reordering,
+or alter the measured BT.709 Limited color pipeline to compensate for
+coded-rate collapse. Visual parity requires a physical paired comparison.
 
 Sender: ZC_EVIDENCE_ROOT or ~/.local/state/splitcast-zero/runs/<run-id>/
   capture/launcher.log, capture/proxy.log

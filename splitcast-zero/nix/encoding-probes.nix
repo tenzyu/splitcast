@@ -1,4 +1,4 @@
-{ lib, rustPlatform, pkg-config, jq, makeWrapper, libva, libdrm, libvpl, ffmpeg, openssh, python3, captureLauncher ? null, probeKind ? "native-ice" }:
+{ lib, rustPlatform, pkg-config, jq, makeWrapper, libva, libdrm, libvpl, ffmpeg, openssh, python3, iproute2, captureLauncher ? null, probeKind ? "native-ice" }:
 let
   root = ../.;
   lease = ../domains/capture/lease;
@@ -6,6 +6,8 @@ let
   adapter = ../adapters/flestr;
   transport = ../domains/transport;
   scenario = ../scenarios/native-ice;
+  upstream = (builtins.fromTOML (builtins.readFile (adapter + "/Cargo.toml"))).dependencies.flestr;
+  receiverRelative = ".local/share/splitcast-zero/flestr-${builtins.substring 0 7 upstream.rev}/bin/flestr-receiver";
   rustSources = dir: [ (dir + "/Cargo.toml") (dir + "/Cargo.lock") (dir + "/src") ];
   leaseSources = rustSources lease ++ [ (lease + "/build.rs") (lease + "/lease_protocol.c") (lease + "/lease_protocol.h") ];
   encodingSources = rustSources encoding ++ [ (encoding + "/build.rs") (encoding + "/av_abi.c") (encoding + "/va_abi.c") ];
@@ -87,7 +89,8 @@ in rustPlatform.buildRustPackage {
     ${lib.optionalString (probeKind == "native-ice") ''
       install -Dm755 "$(cat cli-executables)" "$out/bin/splitcast-zero"
       wrapProgram "$out/bin/splitcast-zero" \
-        --prefix PATH : ${lib.makeBinPath [openssh python3 captureLauncher]} \
+        --prefix PATH : ${lib.makeBinPath [openssh python3 captureLauncher iproute2]} \
+        --set ZC_PINNED_RECEIVER_RELATIVE ${lib.escapeShellArg receiverRelative} \
         --set-default ZC_REMOTE_TOOL_PATH ${lib.makeBinPath [python3 ffmpeg]} \
         --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [libva libdrm libvpl]} \
         --suffix LD_LIBRARY_PATH : /run/opengl-driver/lib \

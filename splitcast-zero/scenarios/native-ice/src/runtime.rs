@@ -128,7 +128,7 @@ fn retirement_backlog_is_bounded_and_overflow_cannot_pass() {
 
 /// Finite, explicitly requested isolation horizon. The media scheduler does
 /// not use this value. It sizes evidence and remote child lifetime only.
-pub const MAX_SECONDS: u64 = 180;
+pub const MAX_SECONDS: u64 = 600;
 const RATE: u64 = 12_000_000;
 
 #[derive(Clone, Copy)]
@@ -152,10 +152,10 @@ impl Budget {
 
 #[test]
 fn long_session_budget_has_finite_caps() {
-    let budget = Budget::new(180).unwrap();
-    assert_eq!(budget.journal_records, 93_600);
-    assert_eq!(budget.recording_bytes, 735_000_000);
-    assert!(Budget::new(181).is_err());
+    let budget = Budget::new(MAX_SECONDS).unwrap();
+    assert_eq!(budget.journal_records, 295_200);
+    assert_eq!(budget.recording_bytes, 2_205_000_000);
+    assert!(Budget::new(MAX_SECONDS + 1).is_err());
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,12 +175,16 @@ pub fn run(mode: Mode, seconds: u64, stop: &AtomicBool) -> Result<()> {
     let mut session = Session::new(remote);
     let mut capture = None;
     let result = (|| -> Result<()> {
-        if let Some(ssh) = &ssh { crate::remote::preflight(ssh)?; }
+        let config = if let Some(ssh) = &ssh {
+            let config = ice::IceConfig::resolve(ssh)?;
+            crate::remote::preflight(ssh, config.receiver())?;
+            Some(config)
+        } else { None };
         let display = diagnostic_display()?;
         capture = Some(Capture::launch(dir.parent().context("run directory")?)?);
         let epoch = capture.as_mut().unwrap().ready(stop)?;
         let source = Source::new_vaapi(display, epoch.clone())?;
-        run_session(ssh.as_ref(), budget, source, epoch,
+        run_session(ssh.as_ref().zip(config), budget, source, epoch,
             &mut journal, &mut session, stop)
     })();
     if stop.load(Ordering::Relaxed) { session.note_operator_stop(); }
@@ -222,9 +226,9 @@ pub fn run(mode: Mode, seconds: u64, stop: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-fn run_session(ssh:Option<&ice::SshPeer>, resources:Budget, mut source:Source,
+fn run_session(peer:Option<(&ice::SshPeer, ice::IceConfig)>, resources:Budget, mut source:Source,
     epoch:Arc<Epoch>, journal:&mut Journal, lifecycle:&mut Session, stop:&AtomicBool) -> Result<()> {
-    let remote=ssh.is_some();
+    let remote=peer.is_some();
     // Manual high-capacity loopback transport isolates fixed-rate encoder
     // behavior from WAN congestion. Not a proposed deployment configuration.
     let config=VideoConfig{codec:VideoCodec::H264,backend:BackendChoice::Require(av_provider::BACKEND),
@@ -236,8 +240,8 @@ fn run_session(ssh:Option<&ice::SshPeer>, resources:Budget, mut source:Source,
     source.set_native_timing_audit(native_timing.clone());
     let sink=Counter::default();
     let mut recorder=None;
-    let (sender,sender_keys,rx,mut remote_receiver)=if let Some(ssh)=ssh {
-        let (driver,keys,receiver)=ice::connect(ssh, journal.identity().0, 0, seconds+90)?;
+    let (sender,sender_keys,rx,mut remote_receiver)=if let Some((ssh,config))=peer {
+        let (driver,keys,receiver)=ice::connect(ssh, config, journal.identity().0, 0, seconds+90)?;
         recorder=Some(Recorder::start(ssh, journal.identity().0, seconds, resources.recording_bytes)?);
         (driver,keys,None,Some(receiver))
     } else {

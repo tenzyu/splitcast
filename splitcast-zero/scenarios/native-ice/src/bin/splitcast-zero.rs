@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const HELP: &str = "Usage: splitcast-zero run --diagnostic --seconds 3..180 [--loopback]\n\
+const HELP: &str = "Usage: splitcast-zero run --diagnostic --seconds 3..600 [--loopback]\n\
 Requires an authorized isolated R10 capture session (ZC_ISOLATED_PROBE=1).\n\
 Ctrl+C requests a cooperative sender stop; it does not stop the game.\n\
 Starts an isolated game, owns capture authorization and the remote recorder, then collects evidence.";
@@ -50,7 +50,7 @@ fn parse(args: &[String]) -> Result<Command> {
             "--loopback" if remote => remote = false,
             "--seconds" if seconds.is_none() => {
                 let value = rest.next().context("missing --seconds value")?.parse::<u64>()?;
-                ensure!((3..=splitcast_zero_native_ice::MAX_SECONDS).contains(&value), "diagnostic duration must be 3..180 seconds");
+                ensure!((3..=splitcast_zero_native_ice::MAX_SECONDS).contains(&value), "diagnostic duration must be 3..600 seconds");
                 seconds = Some(value);
             }
             _ => bail!("unknown or duplicate argument: {arg}"),
@@ -86,9 +86,11 @@ mod tests {
         assert_eq!(parse(&args(&["--help"])).unwrap(), Command::Help);
         assert_eq!(parse(&args(&["run", "--diagnostic", "--seconds", "30", "--loopback"])).unwrap(),
             Command::Run { seconds: 30, remote: false });
+        assert_eq!(parse(&args(&["run", "--diagnostic", "--seconds", "600"])).unwrap(),
+            Command::Run { seconds: 600, remote: true });
         for bad in [
             &["run", "--seconds", "30"][..], &["run", "--diagnostic"][..],
-            &["run", "--diagnostic", "--seconds", "181"][..],
+            &["run", "--diagnostic", "--seconds", "601"][..],
             &["run", "--diagnostic", "--seconds", "30", "--seconds", "3"][..],
         ] { assert!(parse(&args(bad)).is_err()); }
     }

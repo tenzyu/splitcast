@@ -15,15 +15,15 @@ import tarfile
 
 MIB = 1024 * 1024
 LIMITS = {
-    "receiver/receiver.log": 16 * MIB,
+    "receiver/receiver.log": 48 * MIB,
     "receiver/receiver.stderr.log": 8 * MIB,
     "receiver/receiver-playout.jsonl": 32 * MIB,
     "recorder/recorder.stderr.log": 8 * MIB,
     "recorder/recorder-receipt.json": 4096,
     "recording-verification.json": 1024 * 1024,
 }
-MAX_ARCHIVE = 66 * MIB
-MAX_RECORDING = 768 * MIB
+MAX_ARCHIVE = 100 * MIB
+MAX_RECORDING = 3 * 1024 * MIB
 
 
 def digest(stream):
@@ -48,17 +48,21 @@ def inspect_recording(path, run_id):
     probe = subprocess.check_output([
         "ffprobe", "-v", "error", "-count_frames", "-show_streams",
         "-show_format", "-of", "json", str(path),
-    ], timeout=75)
+    ], timeout=180)
     info = json.loads(probe)
     subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-nostdin",
                     "-i", str(path), "-f", "null", "-"],
-                   check=True, timeout=75, stdout=subprocess.DEVNULL)
+                   check=True, timeout=180, stdout=subprocess.DEVNULL)
     video = next(s for s in info["streams"] if s["codec_type"] == "video")
     audio = next(s for s in info["streams"] if s["codec_type"] == "audio")
     with path.open("rb") as f:
         return {"decoded": True, "run_id": run_id, "relative_path": "recorder/recording.mkv",
                 "bytes": os.fstat(f.fileno()).st_size, "sha256": digest(f),
                 "video_codec": video["codec_name"], "video_frames": int(video["nb_read_frames"]),
+                "video_format": {name: video.get(name) for name in (
+                    "width", "height", "profile", "pix_fmt", "has_b_frames",
+                    "color_range", "color_space", "color_transfer",
+                    "color_primaries", "chroma_location")},
                 "audio_codec": audio["codec_name"], "audio_frames": int(audio["nb_read_frames"]),
                 "duration_seconds": float(info["format"]["duration"])}
 

@@ -16,13 +16,8 @@ pub(crate) fn command(ssh: &SshPeer, script: &str) -> Command {
     ssh.command(&with_tools(&std::env::var("ZC_REMOTE_TOOL_PATH").unwrap_or_default(), script))
 }
 
-pub(crate) fn preflight(ssh: &SshPeer) -> Result<()> {
-    let receiver = std::env::var("ZC_PEER_RECEIVER").unwrap_or_default();
-    ensure!(receiver.is_empty() || std::path::Path::new(&receiver).is_absolute(),
-        "ZC_PEER_RECEIVER must be absolute");
-    let receiver = if receiver.is_empty() {
-        "\"$HOME/.local/share/cargo/bin/flestr-receiver\"".to_owned()
-    } else { quote(&receiver) };
+pub(crate) fn preflight(ssh: &SshPeer, receiver: &str) -> Result<()> {
+    let receiver = quote(receiver);
     let script = format!("set -e; command -v python3; command -v ffmpeg; command -v ffprobe; test -x {receiver}; test -r \"$HOME/.local/share/splitcast-zero/local.key\"; test -r \"$HOME/.local/share/splitcast-zero/peer.pub\"");
     let mut child = command(ssh, &script).stdin(Stdio::null()).spawn().context("remote tool preflight")?;
     let deadline = Instant::now() + Duration::from_secs(15);

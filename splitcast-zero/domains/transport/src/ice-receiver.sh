@@ -13,7 +13,7 @@ printf 'ZC_REMOTE_RUN_ID %s\n' "$room" >&2
 receiver_bin=${4:-"$HOME/.local/share/cargo/bin/flestr-receiver"}
 port=${5:-4570}
 lifetime=${6:-180}
-[[ "$lifetime" =~ ^[0-9]{1,3}$ ]] && (( lifetime >= 90 && lifetime <= 270 )) || exit 2
+[[ "$lifetime" =~ ^[0-9]{1,3}$ ]] && (( lifetime >= 90 && lifetime <= 690 )) || exit 2
 # Bound each diagnostic log even if the receiver runs unexpectedly long.
 ulimit -f 65536
 stun_args=()

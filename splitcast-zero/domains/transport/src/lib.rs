@@ -5,7 +5,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use flestr_core::{PeerKeys, InstantUs};
 use flestr_net::{Driver, IceGatherConfig, IceOffer, DEFAULT_BUFFER_BYTES,
     signaling::{SignalingPayload, SignalingRole, SignalingSession, OutboundEnvelope, MAX_ENVELOPE_BYTES}};
-use std::{io::{BufRead, BufReader, Read, Write}, net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+use std::{io::{BufRead, BufReader, Read, Write}, net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs}, path::Path,
     os::unix::process::CommandExt, process::{Child, Command, Stdio}, sync::mpsc, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 pub struct ReceiverProcess(Child);
@@ -97,9 +97,24 @@ pub struct SshPeer {
 
 impl SshPeer {
     pub fn from_env() -> Result<Self> {
-        let ip: Ipv4Addr = std::env::var("ZC_SIGNAL_PEER").context("ZC_SIGNAL_PEER required")?.parse()?;
-        let alias = std::env::var("ZC_SIGNAL_SSH_HOST").context("ZC_SIGNAL_SSH_HOST required")?;
+        let alias = optional_env("ZC_SIGNAL_SSH_HOST")?.unwrap_or_else(|| "neko7".to_owned());
         ensure!(valid_ssh_host_alias(&alias), "invalid SSH host alias");
+        let ip: Ipv4Addr = match optional_env("ZC_SIGNAL_PEER")? {
+            Some(value) => value.parse()?,
+            None => {
+                let mut cmd = Command::new("ssh");
+                cmd.args(["-G", "-T", "--", &alias]);
+                let config = short_output(cmd, "SSH host configuration")?;
+                let host = config.lines().find_map(|line| line.strip_prefix("hostname "))
+                    .context("missing SSH HostName")?;
+                (host, 0).to_socket_addrs()
+                    .context("resolve SSH HostName; configure MagicDNS or ZC_SIGNAL_PEER")?
+                    .find_map(|a| match a {
+                        SocketAddr::V4(v4) if tailnet_ip(*v4.ip()) => Some(*v4.ip()),
+                        _ => None,
+                    }).context("SSH HostName has no Tailnet IPv4; set ZC_SIGNAL_PEER")?
+            }
+        };
         ensure!(tailnet_ip(ip), "SSH signaling must target a Tailnet IPv4 address");
         Ok(Self { ip, alias })
     }
@@ -113,14 +128,122 @@ impl SshPeer {
     }
 }
 
-pub fn connect(ssh: &SshPeer, run_id: &str, stream_port: u16, lifetime_seconds: u64) -> Result<(Driver, PeerKeys, ReceiverProcess)> {
+fn optional_env(name: &str) -> Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("read {name}")),
+    }
+}
+
+/// Only for preflight control commands. Signaling retains its bidirectional pipe.
+fn short_output(mut command: Command, stage: &str) -> Result<String> {
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped())
+        .stderr(Stdio::inherit()).spawn().with_context(|| stage.to_owned())?;
+    let status = match wait_for_exit(&mut child, Duration::from_secs(15)) {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error).with_context(|| stage.to_owned());
+        }
+    };
+    ensure!(status.success(), "{stage}: {status}");
+    let mut output = String::new();
+    child.stdout.take().context("missing preflight output")?.take(65_537)
+        .read_to_string(&mut output)?;
+    ensure!(output.len() <= 65_536, "{stage}: oversized response");
+    Ok(output)
+}
+
+fn route_source(output: &str) -> Result<Ipv4Addr> {
+    let mut words = output.split_whitespace();
+    let ip = words.find(|word| *word == "src").and_then(|_| words.next())
+        .context("IPv4 route has no source address")?.parse()?;
+    ensure!(private_bind(ip), "ICE source must be RFC1918 IPv4");
+    Ok(ip)
+}
+
+fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Resolved once before the game is launched. No discovery on the media path.
+pub struct IceConfig {
+    local: Ipv4Addr,
+    peer: Ipv4Addr,
+    stun: SocketAddrV4,
+    keys: PeerKeys,
+    receiver: String,
+}
+
+impl IceConfig {
+    pub fn resolve(ssh: &SshPeer) -> Result<Self> {
+        let stun = match optional_env("ZC_STUN")? {
+            Some(value) => value.parse::<SocketAddrV4>()?,
+            None => ("stun.l.google.com", 19302).to_socket_addrs()?
+                .find_map(|addr| match addr {
+                    SocketAddr::V4(v4) if media_endpoint(v4.into()) => Some(v4),
+                    _ => None,
+                }).context("STUN has no permitted IPv4 endpoint")?,
+        };
+        ensure!(media_endpoint(stun.into()) && stun.port()!=0,
+            "STUN must be a non-Tailnet unicast endpoint");
+        let local = match optional_env("ZC_ICE_BIND")? {
+            Some(value) => value.parse()?,
+            None => {
+                let mut cmd = Command::new("ip");
+                cmd.args(["-4", "route", "get", &stun.ip().to_string()]);
+                route_source(&short_output(cmd, "local ICE route")?)?
+            }
+        };
+        let peer = match optional_env("ZC_PEER_ICE_BIND")? {
+            Some(value) => value.parse()?,
+            None => route_source(&short_output(
+                ssh.command(&format!("ip -4 route get {}", stun.ip())),
+                "remote ICE route")?)?,
+        };
+        ensure!(private_bind(local) && private_bind(peer), "ICE binds must be RFC1918 IPv4 addresses");
+        let receiver = match optional_env("ZC_PEER_RECEIVER")? {
+            Some(value) => value,
+            None => {
+                let relative = std::env::var("ZC_PINNED_RECEIVER_RELATIVE")
+                    .context("run the Nix package or set ZC_PEER_RECEIVER")?;
+                ensure!(!relative.is_empty() && Path::new(&relative).components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_))),
+                    "invalid pinned receiver relative path");
+                let output = short_output(ssh.command(&format!(
+                    "p=\"$HOME\"/{}; test -x \"$p\" && readlink -f -- \"$p\"",
+                    quote(&relative))), "pinned remote receiver")?;
+                output.trim_end().to_owned()
+            }
+        };
+        ensure!(Path::new(&receiver).is_absolute() && !receiver.contains(['\n', '\r']),
+            "ZC_PEER_RECEIVER must be an absolute remote executable path");
+        let keys = PeerKeys::new(read_key("ZC_KEY_FILE", "local.key", true)?,
+            read_key("ZC_PEER_KEY_FILE", "peer.pub", false)?);
+        println!("ZC_ICE_CONFIG local={local} peer={peer} stun={stun} receiver={receiver}");
+        Ok(Self { local, peer, stun, keys, receiver })
+    }
+
+    pub fn receiver(&self) -> &str { &self.receiver }
+}
+
+#[test]
+fn route_source_rejects_nonprivate_and_missing_sources() {
+    assert_eq!(route_source("8.8.8.8 via 10.0.0.1 dev eth0 src 10.0.0.2 uid 1000").unwrap(),
+        "10.0.0.2".parse::<Ipv4Addr>().unwrap());
+    for value in ["8.8.8.8 dev eth0", "8.8.8.8 src 100.64.1.2", "8.8.8.8 src 1.2.3.4",
+        "8.8.8.8 src ::1", "8.8.8.8 src"] {
+        assert!(route_source(value).is_err(), "{value}");
+    }
+    assert_eq!(quote("a'b"), "'a'\\''b'");
+}
+
+pub fn connect(ssh: &SshPeer, config: IceConfig, run_id: &str, stream_port: u16,
+    lifetime_seconds: u64) -> Result<(Driver, PeerKeys, ReceiverProcess)> {
     ensure!(valid_run_id(run_id), "invalid run identity");
-    let local: Ipv4Addr = std::env::var("ZC_ICE_BIND").context("ZC_ICE_BIND required")?.parse()?;
-    let peer: Ipv4Addr = std::env::var("ZC_PEER_ICE_BIND").context("ZC_PEER_ICE_BIND required")?.parse()?;
-    let stun: SocketAddrV4 = std::env::var("ZC_STUN").context("ZC_STUN IPv4:port required")?.parse()?;
-    ensure!(private_bind(local) && private_bind(peer), "ICE binds must be explicit RFC1918 IPv4 addresses");
-    ensure!(media_endpoint(stun.into()) && stun.port()!=0, "STUN must be a non-Tailnet unicast endpoint");
-    let keys = PeerKeys::new(read_key("ZC_KEY_FILE", true)?, read_key("ZC_PEER_KEY_FILE", false)?);
+    let IceConfig { local, peer, stun, keys, receiver: binary } = config;
     let room = run_id;
     let topic = SignalingSession::derive_topic("open.flestr-", &keys.local_public()?,
         &keys.remote_public()?, room.as_bytes());
@@ -132,9 +255,6 @@ pub fn connect(ssh: &SshPeer, run_id: &str, stream_port: u16, lifetime_seconds: 
     // Socket addresses and room are parsed/generated; the executable path is shell-quoted.
     // Do not log encrypted envelopes; remote telemetry stays on the receiver host.
     let script = include_str!("ice-receiver.sh");
-    let binary = std::env::var("ZC_PEER_RECEIVER").unwrap_or_default();
-    ensure!(binary.is_empty() || std::path::Path::new(&binary).is_absolute(),
-        "ZC_PEER_RECEIVER must be an absolute path on the receiver host");
     let command = format!("bash -c '{}' -- {room} {peer} {stun} '{}' {stream_port} {lifetime_seconds}",
         script.replace('\'', "'\\''"), binary.replace('\'', "'\\''"));
     let mut receiver = ReceiverProcess(ssh.command(&command)
@@ -213,7 +333,7 @@ esac
         let mut child = ReceiverProcess(Command::new("bash").env("HOME", &temp)
             .env("FAKE_MODE", mode)
             .args(["-c", include_str!("ice-receiver.sh"), "--", &room, "127.0.0.1", ""])
-            .arg(&fake).arg("0")
+            .arg(&fake).arg("0").arg("690")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?);
         let stdout = child.0.stdout.take().context("missing supervisor stdout")?;
         let (tx, rx) = mpsc::sync_channel(1);
@@ -333,9 +453,13 @@ fn tailnet_endpoint_range() {
     }
 }
 
-fn read_key(var:&str, private:bool)->Result<Vec<u8>> {
+fn read_key(var:&str, default_name:&str, private:bool)->Result<Vec<u8>> {
     use std::{io::Read,os::unix::fs::MetadataExt};
-    let path=std::env::var_os(var).context("required Noise key file environment")?;
+    let path = match std::env::var_os(var) {
+        Some(path) => std::path::PathBuf::from(path),
+        None => std::path::PathBuf::from(std::env::var_os("HOME").context("HOME required for Noise identity")?)
+            .join(".local/share/splitcast-zero").join(default_name),
+    };
     let mut file=std::fs::File::open(path).with_context(||format!("open {var}"))?;
     let meta=file.metadata()?;
     ensure!(meta.is_file() && meta.len()<=256,"invalid {var} file");
