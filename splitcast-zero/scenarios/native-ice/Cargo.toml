@@ -8,6 +8,9 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+getrandom = "0.4"
+serde_json = "1"
+sha2 = "0.10"
 splitcast-zero-capture-lease = { path = "../../domains/capture/lease" }
 splitcast-zero-encoding = { path = "../../domains/encoding", features = ["ffmpeg-probe"] }
 splitcast-zero-flestr = { path = "../../adapters/flestr" }

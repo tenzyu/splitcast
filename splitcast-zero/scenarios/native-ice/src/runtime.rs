@@ -1,6 +1,7 @@
 //! Scenario-owned media session; diagnostics are callers, not the runtime.
 use anyhow::{Context, Result, ensure};
 use crate::lifecycle::{ActiveSession, StopReason};
+use crate::journal::{AttemptOutcome, Journal, Record};
 use splitcast_zero_capture_lease::{Epoch, now_ns};
 use splitcast_zero_encoding::vaapi::VISIBLE;
 use splitcast_zero_flestr::{Source, Update, av_provider, diagnostic_display};
@@ -123,13 +124,6 @@ fn sender_event_trace_is_bounded() {
     assert!(!audit.trace_complete());
 }
 
-#[derive(Debug)]
-enum AttemptOutcome {
-    Published { capture_id:u64, generation:u64, vpp_ns:u64 },
-    NoOffer,
-    PoolBusy,
-    InputFull,
-}
 struct AttemptTiming {
     tick:u64,
     started:Instant,
@@ -182,10 +176,23 @@ pub fn run_diagnostic(remote:bool) -> Result<()> {
     ensure!(!remote || !cfg!(debug_assertions), "ICE diagnostic requires --release");
     let seconds=std::env::var("ZC_MANAGED_SECONDS").unwrap_or_else(|_|"3".into()).parse::<u64>()?;
     ensure!((3..=35).contains(&seconds),"diagnostic duration must be 3..35 seconds");
-    run_session(remote, Duration::from_secs(seconds))
+    let mut journal = Journal::open_default()?;
+    let (run_id, dir) = journal.identity();
+    println!("ZC_RUN_ID {run_id} sender_evidence={}", dir.display());
+    let result = run_session(remote, Duration::from_secs(seconds), &mut journal);
+    let evidence = journal.finish(result.is_ok(), Duration::from_secs(5));
+    if let Err(ref error) = evidence { eprintln!("ZC_JOURNAL_INCOMPLETE {error:#}"); }
+    result?;
+    evidence?;
+    if remote {
+        println!("VAAPI_ICE_SENDER_OK pool_released=2/2 receiver_playout_unverified=true");
+    } else {
+        println!("VAAPI_MANAGED_OK pool_released=2/2 loopback_only=true");
+    }
+    Ok(())
 }
 
-fn run_session(remote:bool, active_duration:Duration) -> Result<()> {
+fn run_session(remote:bool, active_duration:Duration, journal:&mut Journal) -> Result<()> {
     let runtime=std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR")?;
     let epoch=Epoch::open(PathBuf::from(runtime).join("splitcast-zero-obs"))?;
     let display=diagnostic_display()?;
@@ -249,7 +256,10 @@ fn run_session(remote:bool, active_duration:Duration) -> Result<()> {
         loop {
             if lifecycle.poll(Instant::now()) == Some(StopReason::DurationElapsed) { break; }
             ensure!(epoch.is_current(),"source epoch revoked");
-            for event in events.try_iter() { audit.consume(event); }
+            for event in events.try_iter() {
+                journal.offer(Record::Audit { event, observed_us: clock.sender_time_us(Instant::now()) });
+                audit.consume(event);
+            }
             let state=budget.snapshot_and_update();
             if let Some(b)=*state {
                 // Existing upstream watch is advisory; coalescing is allowed.
@@ -277,6 +287,8 @@ fn run_session(remote:bool, active_duration:Duration) -> Result<()> {
                         Update::PoolBusy=>{ busy+=1; AttemptOutcome::PoolBusy }
                         Update::InputFull=>{ full+=1; AttemptOutcome::InputFull }
                     };
+                    journal.offer(Record::Attempt { tick:b.tick, start_us:clock.sender_time_us(started),
+                        finish_us:clock.sender_time_us(finished), due_us:due.map(|d|clock.sender_time_us(d)), outcome });
                     retain_attempt(&mut attempt_records,AttemptTiming { tick:b.tick,started,finished,due,outcome });
                 }
             }
@@ -315,7 +327,10 @@ fn run_session(remote:bool, active_duration:Duration) -> Result<()> {
             .context("receiver close timeout")??),
         None=>None,
     };
-    for event in events.try_iter(){ audit.consume(event); }
+    for event in events.try_iter(){
+        journal.offer(Record::Audit { event, observed_us: clock.sender_time_us(Instant::now()) });
+        audit.consume(event);
+    }
     // Finish the remote lifecycle before emitting potentially large traces.
     // Preserve diagnostics even if the remote process reports failure.
     let remote_result=remote_receiver.as_mut().map(|receiver|receiver.finish());
@@ -357,7 +372,10 @@ fn run_session(remote:bool, active_duration:Duration) -> Result<()> {
     }
     let (native_records,native_dropped)=native_timing.snapshot()?;
     println!("MANAGED_NATIVE_TIMING records={} dropped={native_dropped}",native_records.len());
+    let tail_deadline=Instant::now()+Duration::from_secs(3);
     for r in native_records {
+        journal.offer_after_drain(Record::Native { tick:r.tick, generation:r.generation, start_us:clock.sender_time_us(r.started),
+            finish_us:clock.sender_time_us(r.finished), recreated:r.recreated, requested_bps:r.requested_bps, applied_bps:r.applied_bps }, tail_deadline);
         println!("MANAGED_NATIVE tick={} generation={} start_us={} finish_us={} callback_ns={} recreated={} requested_bps={} applied_bps={}",
             r.tick,r.generation,clock.sender_time_us(r.started),clock.sender_time_us(r.finished),
             r.finished.duration_since(r.started).as_nanos(),r.recreated,r.requested_bps,r.applied_bps);
@@ -378,10 +396,8 @@ fn run_session(remote:bool, active_duration:Duration) -> Result<()> {
         "insufficient managed sender coverage; not a sustained FPS gate");
     if remote {
         remote_result.context("missing SSH receiver")??;
-        println!("VAAPI_ICE_SENDER_OK pool_released=2/2 receiver_playout_unverified=true");
     } else {
         ensure!(r.video>=30 && r.joins>=1 && r.audio>0,"insufficient loopback receiver coverage");
-        println!("VAAPI_MANAGED_OK pool_released=2/2 loopback_only=true");
     }
     Ok(())
 }

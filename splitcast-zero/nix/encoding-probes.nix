@@ -14,7 +14,7 @@ let
       cargoRoot = "scenarios/native-ice";
       target = "splitcast_zero_native_ice";
       binary = "zero-native-ice-probes";
-      cargoHash = "sha256-HikzR7YhJ+dk/yynNtV9YixiVRfMPjs6Y2pqqzR2uRw=";
+      cargoHash = "sha256-AR0kEXplc3kxxXRuvh/azfI4OpDYU7OK+PMxXQ1jLgY=";
       sources = leaseSources ++ encodingSources ++ rustSources adapter ++ rustSources transport ++ rustSources scenario;
       gpu = true;
     };
