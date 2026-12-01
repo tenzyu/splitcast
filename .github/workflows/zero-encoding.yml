@@ -21,6 +21,17 @@ jobs:
       - run: cargo test --locked --offline --manifest-path splitcast-zero/domains/capture/lease/Cargo.toml
       - run: python3 -m unittest discover -s splitcast-zero/scenarios/osu-lazer/tests -p 'test_*.py'
       - run: python3 -m unittest discover -s splitcast-zero/verification/tests -p 'test_*.py'
+  recorder:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y ffmpeg
+      - run: ZC_REQUIRE_RECORDER_TCP=1 python3 -m unittest discover -s splitcast-zero/scenarios/native-ice/tests -p 'test_*.py' -v
   obs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
