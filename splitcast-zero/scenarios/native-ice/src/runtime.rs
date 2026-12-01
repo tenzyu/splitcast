@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use crate::lifecycle::{Proof, Session};
 use crate::journal::{AttemptOutcome, Journal, Record};
+use crate::recorder::Recorder;
 use splitcast_zero_capture_lease::{Epoch, now_ns};
 use splitcast_zero_encoding::vaapi::VISIBLE;
 use splitcast_zero_flestr::{Source, Update, av_provider, diagnostic_display};
@@ -182,6 +183,14 @@ pub fn run_diagnostic_with_stop(remote:bool, stop:&AtomicBool) -> Result<()> {
 }
 
 pub fn run_diagnostic_for(remote:bool, seconds:u64, stop:&AtomicBool) -> Result<()> {
+    run_diagnostic_policy(remote, false, seconds, stop)
+}
+
+pub fn run_recorded_diagnostic(seconds:u64, stop:&AtomicBool) -> Result<()> {
+    run_diagnostic_policy(true, true, seconds, stop)
+}
+
+fn run_diagnostic_policy(remote:bool, record:bool, seconds:u64, stop:&AtomicBool) -> Result<()> {
     ensure!(std::env::var("ZC_ISOLATED_PROBE").as_deref()==Ok("1"),"isolated test only");
     ensure!(!remote || !cfg!(debug_assertions), "ICE diagnostic requires --release");
     ensure!((3..=35).contains(&seconds),"diagnostic duration must be 3..35 seconds");
@@ -190,7 +199,7 @@ pub fn run_diagnostic_for(remote:bool, seconds:u64, stop:&AtomicBool) -> Result<
     println!("ZC_RUN_ID {run_id} sender_evidence={}", dir.display());
     let (run_id, dir) = (run_id.to_owned(), dir.to_owned());
     let mut session = Session::new(remote);
-    let result = run_session(remote, Duration::from_secs(seconds), &mut journal, &mut session, stop);
+    let result = run_session(remote, record, Duration::from_secs(seconds), &mut journal, &mut session, stop);
     session.cleanup(result.is_ok());
     let evidence = journal.finish(result.is_ok(), Duration::from_secs(5));
     if let Err(ref error) = evidence { eprintln!("ZC_JOURNAL_INCOMPLETE {error:#}"); }
@@ -208,7 +217,7 @@ pub fn run_diagnostic_for(remote:bool, seconds:u64, stop:&AtomicBool) -> Result<
     Ok(())
 }
 
-fn run_session(remote:bool, active_duration:Duration, journal:&mut Journal, lifecycle:&mut Session, stop:&AtomicBool) -> Result<()> {
+fn run_session(remote:bool, record:bool, active_duration:Duration, journal:&mut Journal, lifecycle:&mut Session, stop:&AtomicBool) -> Result<()> {
     let runtime=std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR")?;
     let epoch=Epoch::open(PathBuf::from(runtime).join("splitcast-zero-obs"))?;
     let display=diagnostic_display()?;
@@ -223,8 +232,13 @@ fn run_session(remote:bool, active_duration:Duration, journal:&mut Journal, life
     let native_timing=Arc::new(av_provider::NativeTimingAudit::new(TRACE_LIMIT));
     source.set_native_timing_audit(native_timing.clone());
     let sink=Counter::default();
+    let mut recorder=None;
     let (sender,sender_keys,rx,mut remote_receiver)=if remote {
-        let (driver,keys,receiver)=ice::connect(journal.identity().0)?;
+        let ssh=ice::SshPeer::from_env()?;
+        let (driver,keys,receiver)=ice::connect(&ssh, journal.identity().0, if record {0} else {4570})?;
+        if record {
+            recorder=Some(Recorder::start(&ssh, journal.identity().0, seconds)?);
+        }
         (driver,keys,None,Some(receiver))
     } else {
         let tx=UdpSocket::bind("127.0.0.1:0")?;
@@ -239,6 +253,10 @@ fn run_session(remote:bool, active_duration:Duration, journal:&mut Journal, life
             MediaReceivePolicy::compressed(),sink.clone(),None)?;
         (sender,sender_keys,Some(rx),None)
     };
+    if stop.load(Ordering::Relaxed) {
+        lifecycle.cancel_startup();
+        anyhow::bail!("operator stopped before sender startup");
+    }
     let transport=SenderConfig::default()
         .with_video_bitrate_limit(VideoBitRateLimit::from_bps(RATE)?);
     // Do not use the loopback's artificial pacing on a real link.
@@ -275,6 +293,12 @@ fn run_session(remote:bool, active_duration:Duration, journal:&mut Journal, life
             if lifecycle.poll(now, stop.load(Ordering::Relaxed)).is_some() { break; }
             if now>=next_control_poll {
                 next_control_poll=now+Duration::from_millis(250);
+                if let Some(recorder)=&mut recorder {
+                    if let Some(status)=recorder.poll_exit()? {
+                        lifecycle.completion.recorder_flush=Proof::Failed;
+                        anyhow::bail!("recorder exited before source seal: {status}");
+                    }
+                }
                 if let Some(receiver)=&mut remote_receiver {
                     if let Some(status)=receiver.poll_exit()? {
                         lifecycle.completion.receiver_exit=Proof::Failed;
@@ -374,6 +398,10 @@ fn run_session(remote:bool, active_duration:Duration, journal:&mut Journal, life
         None if rx_report.is_some() => Proof::Verified,
         None => Proof::Unknown,
     };
+    let recorder_result=recorder.as_mut().map(|r|r.finish());
+    if let Some(result)=&recorder_result {
+        lifecycle.completion.recorder_flush=if result.is_ok() {Proof::Verified} else {Proof::Unknown};
+    }
     let stats=tx_report.live_video.context("missing live stats")?;
     let r=sink.0.lock().unwrap();
     println!("MANAGED_SUMMARY attempts={attempts} published={published} no_offer={misses} pool_busy={busy} input_full={full} sampled_unique={} submitted={} admitted={} failed={} audit_dropped={} stats={stats:?}",
@@ -437,6 +465,7 @@ fn run_session(remote:bool, active_duration:Duration, journal:&mut Journal, life
         "insufficient managed sender coverage; not a sustained FPS gate");
     if remote {
         remote_result.context("missing SSH receiver")??;
+        if let Some(result)=recorder_result { result?; }
     } else {
         ensure!(r.video>=30 && r.joins>=1 && r.audio>0,"insufficient loopback receiver coverage");
     }

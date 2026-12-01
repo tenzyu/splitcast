@@ -21,14 +21,15 @@ The sender requires:
 - ZC_KEY_FILE and ZC_PEER_KEY_FILE: private/public Noise key files.
 
 The receiver reads local.key and peer.pub from ~/.local/share/splitcast-zero.
-Use the existing trusted SSH host keys. Attach a single NUT consumer on
-127.0.0.1:4570 at the receiver. No public listener, persistent activation or
+Use the existing trusted SSH host keys. The foreground diagnostic starts one
+stream-copy recorder on the receiver host (requires python3 and ffmpeg in PATH).
+The pinned receiver chooses an ephemeral loopback NUT port. No public listener, persistent activation or
 ordinary gameplay.
 
     ZC_ISOLATED_PROBE=1 LIBVA_DRIVER_NAME=iHD ./result-ice/bin/splitcast-zero run --diagnostic --seconds 30
 
 The foreground CLI requests a cooperative sender stop on Ctrl+C or SIGTERM.
-It does not launch or terminate the game, or start the remote recorder yet.
+It does not launch or terminate the game. It owns the remote diagnostic recorder.
 The game must already be running in its own process group with an authorized
 R10 capture epoch. Keep the existing 3–35 s diagnostic policy until sustained
 operation is independently verified.
@@ -36,8 +37,12 @@ operation is independently verified.
 The sender announces a random run ID and evidence directory. Receiver logs
 are now under `~/.local/share/splitcast-zero/runs/<run-id>/receiver/` on the
 receiver host; the same ID is used as the ICE signaling room. Existing keys
-remain in `~/.local/share/splitcast-zero/`. The loopback output port is still
-4570. Do not reuse a run directory or collect stale root-level receiver logs.
+remain in `~/.local/share/splitcast-zero/`. The foreground remote CLI selects an ephemeral loopback output port and verifies
+that the owned ffmpeg process has an established TCP connection before sender
+startup. The recorder writes its MKV, log and scoped receipt under
+runs/<run-id>/recorder/. The legacy ignored hardware test still uses 4570
+with a manually attached consumer. Do not reuse a run directory or collect
+stale root-level receiver logs.
 
 The sender writes `session-status.json` beside its journal. Its diagnostic
 result is not a whole-session receipt. Receiver process exit, receiver

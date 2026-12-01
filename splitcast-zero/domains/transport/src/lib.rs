@@ -88,15 +88,36 @@ fn valid_run_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub fn connect(run_id: &str) -> Result<(Driver, PeerKeys, ReceiverProcess)> {
+/// A validated, authenticated Tailnet SSH endpoint shared by the scenario's
+/// control children. No media is sent through this command.
+pub struct SshPeer {
+    ip: Ipv4Addr,
+    alias: String,
+}
+
+impl SshPeer {
+    pub fn from_env() -> Result<Self> {
+        let ip: Ipv4Addr = std::env::var("ZC_SIGNAL_PEER").context("ZC_SIGNAL_PEER required")?.parse()?;
+        let alias = std::env::var("ZC_SIGNAL_SSH_HOST").context("ZC_SIGNAL_SSH_HOST required")?;
+        ensure!(valid_ssh_host_alias(&alias), "invalid SSH host alias");
+        ensure!(tailnet_ip(ip), "SSH signaling must target a Tailnet IPv4 address");
+        Ok(Self { ip, alias })
+    }
+
+    pub fn command(&self, remote_command: &str) -> Command {
+        let mut cmd = Command::new("ssh");
+        cmd.process_group(0).args(["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+            "-o", "ConnectTimeout=5", "-o", &format!("HostName={}", self.ip),
+            "--", &self.alias, remote_command]);
+        cmd
+    }
+}
+
+pub fn connect(ssh: &SshPeer, run_id: &str, stream_port: u16) -> Result<(Driver, PeerKeys, ReceiverProcess)> {
     ensure!(valid_run_id(run_id), "invalid run identity");
-    let signal_ip: Ipv4Addr = std::env::var("ZC_SIGNAL_PEER").context("ZC_SIGNAL_PEER required")?.parse()?;
-    let signal_host = std::env::var("ZC_SIGNAL_SSH_HOST").context("ZC_SIGNAL_SSH_HOST required")?;
-    ensure!(valid_ssh_host_alias(&signal_host), "invalid SSH host alias");
     let local: Ipv4Addr = std::env::var("ZC_ICE_BIND").context("ZC_ICE_BIND required")?.parse()?;
     let peer: Ipv4Addr = std::env::var("ZC_PEER_ICE_BIND").context("ZC_PEER_ICE_BIND required")?.parse()?;
     let stun: SocketAddrV4 = std::env::var("ZC_STUN").context("ZC_STUN IPv4:port required")?.parse()?;
-    ensure!(tailnet_ip(signal_ip), "SSH signaling must target a Tailnet IPv4 address");
     ensure!(private_bind(local) && private_bind(peer), "ICE binds must be explicit RFC1918 IPv4 addresses");
     ensure!(media_endpoint(stun.into()) && stun.port()!=0, "STUN must be a non-Tailnet unicast endpoint");
     let keys = PeerKeys::new(read_key("ZC_KEY_FILE", true)?, read_key("ZC_PEER_KEY_FILE", false)?);
@@ -114,13 +135,9 @@ pub fn connect(run_id: &str) -> Result<(Driver, PeerKeys, ReceiverProcess)> {
     let binary = std::env::var("ZC_PEER_RECEIVER").unwrap_or_default();
     ensure!(binary.is_empty() || std::path::Path::new(&binary).is_absolute(),
         "ZC_PEER_RECEIVER must be an absolute path on the receiver host");
-    let command = format!("bash -c '{}' -- {room} {peer} {stun} '{}'",
+    let command = format!("bash -c '{}' -- {room} {peer} {stun} '{}' {stream_port}",
         script.replace('\'', "'\\''"), binary.replace('\'', "'\\''"));
-    let mut receiver = ReceiverProcess(Command::new("ssh")
-        .process_group(0)
-        .args(["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-            "-o", "ConnectTimeout=5", "-o", &format!("HostName={signal_ip}"),
-            "--", &signal_host, &command])
+    let mut receiver = ReceiverProcess(ssh.command(&command)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?);
     let driver = exchange(pending, session, &mut receiver)?;
     ensure!(media_endpoint(driver.local_addr()?) && media_endpoint(driver.peer_addr()),

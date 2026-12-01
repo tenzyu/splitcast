@@ -69,6 +69,11 @@ impl Session {
         Self { phase: Phase::Startup, stop: None, completion: Completion::new(remote) }
     }
 
+    pub(crate) fn cancel_startup(&mut self) {
+        assert_eq!(self.phase, Phase::Startup);
+        self.stop.get_or_insert(StopReason::OperatorRequested);
+    }
+
     pub(crate) fn ready(&mut self, now: Instant, duration: Duration) {
         assert_eq!(self.phase, Phase::Startup);
         self.phase = Phase::Active { deadline: now + duration };

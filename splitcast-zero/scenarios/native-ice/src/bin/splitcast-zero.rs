@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const HELP: &str = "Usage: splitcast-zero run --diagnostic --seconds 3..35 [--loopback]\n\
 Requires an authorized isolated R10 capture session (ZC_ISOLATED_PROBE=1).\n\
 Ctrl+C requests a cooperative sender stop; it does not stop the game.\n\
-This diagnostic does not yet launch the game or recorder.";
+Remote diagnostic owns the recorder; an authorized game must already be running.";
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -67,7 +67,11 @@ fn main() -> Result<()> {
         Command::Run { seconds, remote } => {
             ensure!(std::env::var("ZC_ISOLATED_PROBE").as_deref() == Ok("1"), "isolated test only");
             install_stop_handler()?;
-            splitcast_zero_native_ice::run_diagnostic_for(remote, seconds, &STOP)
+            if remote {
+                splitcast_zero_native_ice::run_recorded_diagnostic(seconds, &STOP)
+            } else {
+                splitcast_zero_native_ice::run_diagnostic_for(false, seconds, &STOP)
+            }
         }
     }
 }
