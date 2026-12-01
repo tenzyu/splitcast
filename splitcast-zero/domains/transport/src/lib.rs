@@ -6,11 +6,15 @@ use flestr_core::{PeerKeys, InstantUs};
 use flestr_net::{Driver, IceGatherConfig, IceOffer, DEFAULT_BUFFER_BYTES,
     signaling::{SignalingPayload, SignalingRole, SignalingSession, OutboundEnvelope, MAX_ENVELOPE_BYTES}};
 use std::{io::{BufRead, BufReader, Read, Write}, net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    process::{Child, Command, Stdio}, sync::mpsc, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+    os::unix::process::CommandExt, process::{Child, Command, Stdio}, sync::mpsc, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 pub struct ReceiverProcess(Child);
 
 impl ReceiverProcess {
+    pub fn poll_exit(&mut self) -> Result<Option<std::process::ExitStatus>> {
+        Ok(self.0.try_wait()?)
+    }
+
     pub fn request_abort(&mut self) {
         drop(self.0.stdin.take());
     }
@@ -80,7 +84,12 @@ fn read_envelope(line: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub fn connect() -> Result<(Driver, PeerKeys, ReceiverProcess)> {
+fn valid_run_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn connect(run_id: &str) -> Result<(Driver, PeerKeys, ReceiverProcess)> {
+    ensure!(valid_run_id(run_id), "invalid run identity");
     let signal_ip: Ipv4Addr = std::env::var("ZC_SIGNAL_PEER").context("ZC_SIGNAL_PEER required")?.parse()?;
     let signal_host = std::env::var("ZC_SIGNAL_SSH_HOST").context("ZC_SIGNAL_SSH_HOST required")?;
     ensure!(valid_ssh_host_alias(&signal_host), "invalid SSH host alias");
@@ -91,7 +100,7 @@ pub fn connect() -> Result<(Driver, PeerKeys, ReceiverProcess)> {
     ensure!(private_bind(local) && private_bind(peer), "ICE binds must be explicit RFC1918 IPv4 addresses");
     ensure!(media_endpoint(stun.into()) && stun.port()!=0, "STUN must be a non-Tailnet unicast endpoint");
     let keys = PeerKeys::new(read_key("ZC_KEY_FILE", true)?, read_key("ZC_PEER_KEY_FILE", false)?);
-    let room = hex::encode(random_16()?);
+    let room = run_id;
     let topic = SignalingSession::derive_topic("open.flestr-", &keys.local_public()?,
         &keys.remote_public()?, room.as_bytes());
     let session = SignalingSession::new(&keys, SignalingRole::Initiator, &topic, random_16()?)?;
@@ -108,6 +117,7 @@ pub fn connect() -> Result<(Driver, PeerKeys, ReceiverProcess)> {
     let command = format!("bash -c '{}' -- {room} {peer} {stun} '{}'",
         script.replace('\'', "'\\''"), binary.replace('\'', "'\\''"));
     let mut receiver = ReceiverProcess(Command::new("ssh")
+        .process_group(0)
         .args(["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
             "-o", "ConnectTimeout=5", "-o", &format!("HostName={signal_ip}"),
             "--", &signal_host, &command])
@@ -182,9 +192,10 @@ esac
 "#))?;
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700))?;
     for (mode, expected) in [("normal", 0), ("slow_stdout_eof", 0), ("slow_stdout_error", 23), ("error", 23), ("eof", 1), ("stubborn", 1)] {
+        let room = hex::encode(random_16()?);
         let mut child = ReceiverProcess(Command::new("bash").env("HOME", &temp)
             .env("FAKE_MODE", mode)
-            .args(["-c", include_str!("ice-receiver.sh"), "--", "test", "127.0.0.1", ""])
+            .args(["-c", include_str!("ice-receiver.sh"), "--", &room, "127.0.0.1", ""])
             .arg(&fake).arg("0")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?);
         let stdout = child.0.stdout.take().context("missing supervisor stdout")?;
@@ -199,12 +210,15 @@ esac
         child.0.stdin.as_mut().context("missing control stdin")?.write_all(b"test\n")?;
         let line = rx.recv_timeout(Duration::from_secs(3)).context("fake receiver handshake timeout")??;
         ensure!(line.trim() == r#"{"envelope":"test"}"#, "unexpected envelope: {line}");
-        let pid: u32 = std::fs::read_to_string(data.join("fake-pid"))?.parse()?;
+        let pid: u32 = std::fs::read_to_string(data.join("runs").join(&room).join("receiver/fake-pid"))?.parse()?;
         if expected == 1 { drop(child.0.stdin.take()); }
         let started = Instant::now();
         let status = wait_for_exit(&mut child.0, Duration::from_secs(8))?;
         ensure!(status.code() == Some(expected), "{mode}: {status}");
         ensure!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "{mode}: orphan receiver");
+        let evidence = data.join("runs").join(&room).join("receiver");
+        ensure!(evidence.join("receiver.log").is_file() && !data.join("receiver.log").exists(),
+            "receiver evidence escaped run directory");
         println!("RECEIVER_LIFECYCLE {mode} status={status} elapsed_ms={} reaped=true", started.elapsed().as_millis());
     }
     Ok(())

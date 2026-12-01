@@ -1,6 +1,6 @@
 //! Scenario-owned media session; diagnostics are callers, not the runtime.
 use anyhow::{Context, Result, ensure};
-use crate::lifecycle::{ActiveSession, StopReason};
+use crate::lifecycle::{Proof, Session};
 use crate::journal::{AttemptOutcome, Journal, Record};
 use splitcast_zero_capture_lease::{Epoch, now_ns};
 use splitcast_zero_encoding::vaapi::VISIBLE;
@@ -19,7 +19,7 @@ use flestr::{
 };
 use flestr_media::{GopPolicy, VideoCodec};
 use std::{collections::BTreeSet, net::{UdpSocket}, path::PathBuf,
-    sync::Mutex, time::{Duration, Instant}};
+    sync::{Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 
 #[derive(Default, Debug)]
 struct Received {
@@ -60,19 +60,20 @@ struct Audit {
     encoded: Vec<(u64,LiveEncodeOutcome,Instant)>,
     encoded_count: usize,
     gaps: Vec<flestr::LiveVideoGap>,
+    gaps_dropped: usize,
 }
 impl Default for Audit {
     fn default() -> Self {
         Self { submitted:0, admitted:0, used:BTreeSet::new(), failed:0,
             submissions:Vec::with_capacity(TRACE_LIMIT), encoded:Vec::with_capacity(TRACE_LIMIT),
-            encoded_count:0, gaps:Vec::new() }
+            encoded_count:0, gaps:Vec::with_capacity(TRACE_LIMIT), gaps_dropped:0 }
     }
 }
 impl Audit {
     fn consume(&mut self, event: LiveVideoAuditEvent) {
         match event {
             LiveVideoAuditEvent::Submitted{tick,pts_us,capture_id}=>{
-                self.submitted+=1; self.used.insert(capture_id);
+                self.submitted+=1; if self.used.len()<TRACE_LIMIT { self.used.insert(capture_id); }
                 if self.submissions.len()<TRACE_LIMIT { self.submissions.push((tick,pts_us,capture_id)); }
             }
             LiveVideoAuditEvent::Encoded{tick,outcome}=>{
@@ -81,12 +82,12 @@ impl Audit {
                 self.failed+=usize::from(matches!(outcome,LiveEncodeOutcome::Failed));
                 if self.encoded.len()<TRACE_LIMIT { self.encoded.push((tick,outcome,Instant::now())); }
             }
-            LiveVideoAuditEvent::Gap(gap)=>self.gaps.push(gap),
+            LiveVideoAuditEvent::Gap(gap)=>{ if self.gaps.len()<TRACE_LIMIT { self.gaps.push(gap); } else { self.gaps_dropped+=1; } },
             _=>{}
         }
     }
     fn trace_complete(&self)->bool {
-        self.submitted==self.submissions.len() && self.encoded_count==self.encoded.len()
+        self.gaps_dropped==0 && self.submitted==self.submissions.len() && self.encoded_count==self.encoded.len()
             && self.submitted==self.encoded_count
             && self.submissions.iter().map(|r|r.0).eq(self.encoded.iter().map(|r|r.0))
     }
@@ -172,6 +173,10 @@ fn isolated_vaapi_ice_probe() -> Result<()> {
 
 /// The isolated diagnostic is a policy, not a production session.
 pub fn run_diagnostic(remote:bool) -> Result<()> {
+    run_diagnostic_with_stop(remote, &AtomicBool::new(false))
+}
+
+pub fn run_diagnostic_with_stop(remote:bool, stop:&AtomicBool) -> Result<()> {
     ensure!(std::env::var("ZC_ISOLATED_PROBE").as_deref()==Ok("1"),"isolated test only");
     ensure!(!remote || !cfg!(debug_assertions), "ICE diagnostic requires --release");
     let seconds=std::env::var("ZC_MANAGED_SECONDS").unwrap_or_else(|_|"3".into()).parse::<u64>()?;
@@ -179,11 +184,18 @@ pub fn run_diagnostic(remote:bool) -> Result<()> {
     let mut journal = Journal::open_default()?;
     let (run_id, dir) = journal.identity();
     println!("ZC_RUN_ID {run_id} sender_evidence={}", dir.display());
-    let result = run_session(remote, Duration::from_secs(seconds), &mut journal);
+    let (run_id, dir) = (run_id.to_owned(), dir.to_owned());
+    let mut session = Session::new(remote);
+    let result = run_session(remote, Duration::from_secs(seconds), &mut journal, &mut session, stop);
+    session.cleanup(result.is_ok());
     let evidence = journal.finish(result.is_ok(), Duration::from_secs(5));
     if let Err(ref error) = evidence { eprintln!("ZC_JOURNAL_INCOMPLETE {error:#}"); }
+    let report = session.terminal(evidence.is_ok(), result.is_ok(), &run_id);
+    let status = crate::journal::write_status(&dir, &report);
+    if let Err(ref error) = status { eprintln!("ZC_SESSION_STATUS_INCOMPLETE {error:#}"); }
     result?;
     evidence?;
+    status?;
     if remote {
         println!("VAAPI_ICE_SENDER_OK pool_released=2/2 receiver_playout_unverified=true");
     } else {
@@ -192,7 +204,7 @@ pub fn run_diagnostic(remote:bool) -> Result<()> {
     Ok(())
 }
 
-fn run_session(remote:bool, active_duration:Duration, journal:&mut Journal) -> Result<()> {
+fn run_session(remote:bool, active_duration:Duration, journal:&mut Journal, lifecycle:&mut Session, stop:&AtomicBool) -> Result<()> {
     let runtime=std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR")?;
     let epoch=Epoch::open(PathBuf::from(runtime).join("splitcast-zero-obs"))?;
     let display=diagnostic_display()?;
@@ -208,7 +220,7 @@ fn run_session(remote:bool, active_duration:Duration, journal:&mut Journal) -> R
     source.set_native_timing_audit(native_timing.clone());
     let sink=Counter::default();
     let (sender,sender_keys,rx,mut remote_receiver)=if remote {
-        let (driver,keys,receiver)=ice::connect()?;
+        let (driver,keys,receiver)=ice::connect(journal.identity().0)?;
         (driver,keys,None,Some(receiver))
     } else {
         let tx=UdpSocket::bind("127.0.0.1:0")?;
@@ -244,17 +256,28 @@ fn run_session(remote:bool, active_duration:Duration, journal:&mut Journal) -> R
     };
     let verbose=std::env::var("ZC_MANAGED_VERBOSE").as_deref()==Ok("1");
     println!("MANAGED_OPENED loopback={} rate_cap={RATE} adaptive_recreation={remote} seconds={seconds} debug_assertions={} layout={layout:?}",!remote,cfg!(debug_assertions));
-    let mut lifecycle=ActiveSession::new(Instant::now(), active_duration);
+    lifecycle.ready(Instant::now(), active_duration);
+    let mut next_control_poll=Instant::now();
     let mut last_attempt=None;
     let (mut attempts,mut published,mut misses,mut busy,mut full)=(0,0,0,0,0);
     let mut audit=Audit::default();
-    let mut vpp_times=Vec::new();
-    let mut request_times=Vec::new();
+    let mut vpp_times=Vec::with_capacity(TRACE_LIMIT);
+    let mut request_times=Vec::with_capacity(TRACE_LIMIT);
     let mut attempt_records=Vec::with_capacity(TRACE_LIMIT);
     let (mut budget_late,mut publish_late)=(0,0);
     let result=(||->Result<()> {
         loop {
-            if lifecycle.poll(Instant::now()) == Some(StopReason::DurationElapsed) { break; }
+            let now=Instant::now();
+            if lifecycle.poll(now, stop.load(Ordering::Relaxed)).is_some() { break; }
+            if now>=next_control_poll {
+                next_control_poll=now+Duration::from_millis(250);
+                if let Some(receiver)=&mut remote_receiver {
+                    if let Some(status)=receiver.poll_exit()? {
+                        lifecycle.completion.receiver_exit=Proof::Failed;
+                        anyhow::bail!("receiver exited before source seal: {status}");
+                    }
+                }
+            }
             ensure!(epoch.is_current(),"source epoch revoked");
             for event in events.try_iter() {
                 journal.offer(Record::Audit { event, observed_us: clock.sender_time_us(Instant::now()) });
@@ -278,8 +301,10 @@ fn run_session(remote:bool, active_duration:Duration, journal:&mut Journal) -> R
                     let outcome=match update {
                         Update::Published{frame,capture_id,vpp_ns}=>{
                             published+=1;
-                            vpp_times.push(vpp_ns);
-                            request_times.push(finished.duration_since(started).as_nanos().min(u128::from(u64::MAX)) as u64);
+                            if vpp_times.len()<TRACE_LIMIT {
+                                vpp_times.push(vpp_ns);
+                                request_times.push(finished.duration_since(started).as_nanos().min(u128::from(u64::MAX)) as u64);
+                            }
                             publish_late+=usize::from(due.is_some_and(|d|finished>=d));
                             AttemptOutcome::Published{capture_id,generation:frame.generation,vpp_ns}
                         }
@@ -308,6 +333,7 @@ fn run_session(remote:bool, active_duration:Duration, journal:&mut Journal) -> R
         if let Some(rx)=&rx {let _=rx.abort().wait_timeout(Duration::from_secs(6));}
         return Err(e);
     }
+    lifecycle.drain();
     // Once acquisition stops, no further source update may publish an offer.
     // The source still owns its BOs until the sender retires references.
     let close_result = handle.close(Cut::Captured).wait_timeout(Duration::from_secs(8))
@@ -315,6 +341,7 @@ fn run_session(remote:bool, active_duration:Duration, journal:&mut Journal) -> R
     let tx_report=match close_result {
         Ok(report)=>report,
         Err(error)=>{
+            lifecycle.completion.sender_end=Proof::Failed;
             if let Some(receiver)=&mut remote_receiver { receiver.request_abort(); }
             let _=video.try_unavailable();
             let _=handle.abort().wait_timeout(Duration::from_secs(6));
@@ -322,6 +349,10 @@ fn run_session(remote:bool, active_duration:Duration, journal:&mut Journal) -> R
             return Err(error);
         }
     };
+    lifecycle.completion.sender_end=if tx_report.wire_end==WireEndOutcome::Acknowledged {
+        Proof::Verified
+    } else { Proof::Failed };
+    lifecycle.completion.gpu_pool=if source.pool_released() { Proof::Verified } else { Proof::Failed };
     let rx_report=match &rx {
         Some(rx)=>Some(rx.closed().wait_timeout(Duration::from_secs(8))
             .context("receiver close timeout")??),
@@ -334,6 +365,12 @@ fn run_session(remote:bool, active_duration:Duration, journal:&mut Journal) -> R
     // Finish the remote lifecycle before emitting potentially large traces.
     // Preserve diagnostics even if the remote process reports failure.
     let remote_result=remote_receiver.as_mut().map(|receiver|receiver.finish());
+    lifecycle.completion.receiver_exit=match &remote_result {
+        Some(Ok(())) => Proof::Verified,
+        Some(Err(_)) => Proof::Unknown,
+        None if rx_report.is_some() => Proof::Verified,
+        None => Proof::Unknown,
+    };
     let stats=tx_report.live_video.context("missing live stats")?;
     let r=sink.0.lock().unwrap();
     println!("MANAGED_SUMMARY attempts={attempts} published={published} no_offer={misses} pool_busy={busy} input_full={full} sampled_unique={} submitted={} admitted={} failed={} audit_dropped={} stats={stats:?}",

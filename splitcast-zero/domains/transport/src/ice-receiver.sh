@@ -1,7 +1,15 @@
 set -euo pipefail
 umask 077
-cd "$HOME/.local/share/splitcast-zero"
+data="$HOME/.local/share/splitcast-zero"
+cd "$data"
 room=$1 peer=$2 stun=$3
+[[ "$room" =~ ^[0-9a-f]{32}$ ]] || { echo "invalid run identity" >&2; exit 2; }
+mkdir -p -- "$data/runs"
+# A repeated identity must never truncate the earlier run.
+mkdir -- "$data/runs/$room"
+mkdir -- "$data/runs/$room/receiver"
+cd "$data/runs/$room/receiver"
+printf 'ZC_REMOTE_RUN_ID %s\n' "$room" >&2
 receiver_bin=${4:-"$HOME/.local/share/cargo/bin/flestr-receiver"}
 port=${5:-4570}
 stun_args=()
@@ -46,7 +54,7 @@ trap 'exit 143' TERM
 mkfifo "$work/in" "$work/out"
 : > receiver.log
 exec 3<&0
-"$receiver_bin" --transport udp --signaling stdio --headless --signal-room "$room" --bind "$peer:0" "${stun_args[@]}" --key-file local.key --peer-key-file peer.pub --stream-port "$port" --miss-policy gap-pass --exit-after-stream --playout-log receiver-playout.jsonl <"$work/in" >"$work/out" 2>receiver.stderr.log 3<&- &
+"$receiver_bin" --transport udp --signaling stdio --headless --signal-room "$room" --bind "$peer:0" "${stun_args[@]}" --key-file "$data/local.key" --peer-key-file "$data/peer.pub" --stream-port "$port" --miss-policy gap-pass --exit-after-stream --playout-log receiver-playout.jsonl <"$work/in" >"$work/out" 2>receiver.stderr.log 3<&- &
 receiver=$!
 awk '/"envelope":/ {print; fflush(); next} {print >> "receiver.log"; fflush("receiver.log")}' <"$work/out" 3<&- &
 logger=$!

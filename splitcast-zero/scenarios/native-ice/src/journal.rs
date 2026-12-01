@@ -178,6 +178,7 @@ impl Journal {
         let Self { run_id, dir, handoff, done } = self;
         let Handoff { tx, attempted, accepted, .. } = handoff;
         drop(tx);
+        println!("ZC_JOURNAL_ACCOUNTING run_id={run_id} attempted={attempted} accepted={accepted} dropped={}", attempted-accepted);
         let report = done.recv_timeout(timeout).context("journal flush deadline/disconnect")??;
         ensure!(report.count == accepted, "writer count mismatch");
         println!("ZC_JOURNAL run_id={run_id} attempted={attempted} persisted={} dropped={}",
@@ -197,6 +198,18 @@ impl Journal {
         File::open(&dir)?.sync_all()?;
         Ok(())
     }
+}
+
+pub(crate) fn write_status(dir: &Path, status: &Value) -> Result<()> {
+    let pending = dir.join("session-status.tmp");
+    let final_path = dir.join("session-status.json");
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&pending)?;
+    serde_json::to_writer(&mut file, status)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    fs::rename(&pending, &final_path)?;
+    File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 #[cfg(test)]

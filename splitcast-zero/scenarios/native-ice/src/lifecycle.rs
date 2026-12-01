@@ -1,25 +1,130 @@
+use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopReason {
     DurationElapsed,
+    OperatorRequested,
+    StartupFailed,
+    ActiveFailed,
+    DrainFailed,
 }
 
-pub(crate) struct ActiveSession {
-    deadline: Instant,
-    stop: Option<StopReason>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Startup,
+    Active { deadline: Instant },
+    StopRequested,
+    Draining,
+    Cleanup,
+    Terminal,
 }
 
-impl ActiveSession {
-    pub(crate) fn new(start: Instant, duration: Duration) -> Self {
-        Self { deadline: start + duration, stop: None }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Proof {
+    Unknown,
+    Verified,
+    Failed,
+    NotApplicable,
+}
+
+/// These fields describe distinct authorities. A process exit is not a
+/// receiver playout receipt, and sender retirement is not GPU pool release.
+pub(crate) struct Completion {
+    pub source_sealed: Proof,
+    pub sender_end: Proof,
+    pub gpu_pool: Proof,
+    pub receiver_exit: Proof,
+    pub receiver_playout: Proof,
+    pub recorder_flush: Proof,
+    pub observer: Proof,
+}
+
+impl Completion {
+    fn new(remote: bool) -> Self {
+        Self {
+            source_sealed: Proof::Unknown, sender_end: Proof::Unknown,
+            gpu_pool: Proof::Unknown, receiver_exit: Proof::Unknown,
+            receiver_playout: Proof::Unknown,
+            recorder_flush: if remote { Proof::Unknown } else { Proof::NotApplicable },
+            observer: Proof::Unknown,
+        }
     }
 
-    pub(crate) fn poll(&mut self, now: Instant) -> Option<StopReason> {
-        if now >= self.deadline {
-            self.stop.get_or_insert(StopReason::DurationElapsed);
+    fn complete(&self) -> bool {
+        [self.source_sealed, self.sender_end, self.gpu_pool, self.receiver_exit,
+            self.receiver_playout, self.recorder_flush, self.observer].into_iter()
+            .all(|p| matches!(p, Proof::Verified | Proof::NotApplicable))
+    }
+}
+
+pub(crate) struct Session {
+    phase: Phase,
+    stop: Option<StopReason>,
+    pub completion: Completion,
+}
+
+impl Session {
+    pub(crate) fn new(remote: bool) -> Self {
+        Self { phase: Phase::Startup, stop: None, completion: Completion::new(remote) }
+    }
+
+    pub(crate) fn ready(&mut self, now: Instant, duration: Duration) {
+        assert_eq!(self.phase, Phase::Startup);
+        self.phase = Phase::Active { deadline: now + duration };
+    }
+
+    pub(crate) fn poll(&mut self, now: Instant, operator_requested: bool) -> Option<StopReason> {
+        if let Phase::Active { deadline } = self.phase {
+            self.stop = if operator_requested { Some(StopReason::OperatorRequested) }
+                else if now >= deadline { Some(StopReason::DurationElapsed) }
+                else { None };
+            if self.stop.is_some() { self.phase = Phase::StopRequested; }
         }
         self.stop
+    }
+
+    pub(crate) fn drain(&mut self) {
+        assert_eq!(self.phase, Phase::StopRequested);
+        // Caller has exited acquisition loop; not proof of capture epoch
+        // revocation or release of an outstanding GPU read.
+        self.completion.source_sealed = Proof::Verified;
+        self.phase = Phase::Draining;
+    }
+
+    pub(crate) fn cleanup(&mut self, media_ok: bool) {
+        if !media_ok {
+            let reason = match self.phase {
+                Phase::Startup => StopReason::StartupFailed,
+                Phase::Active { .. } => StopReason::ActiveFailed,
+                _ => StopReason::DrainFailed,
+            };
+            self.stop.get_or_insert(reason);
+        }
+        self.phase = Phase::Cleanup;
+    }
+
+    pub(crate) fn terminal(&mut self, observer_ok: bool, media_ok: bool, run_id: &str) -> Value {
+        assert_eq!(self.phase, Phase::Cleanup);
+        self.completion.observer = if observer_ok { Proof::Verified } else { Proof::Failed };
+        self.phase = Phase::Terminal;
+        let c = &self.completion;
+        json!({
+            "schema": 1, "scope": "session-status", "run_id": run_id,
+            "phase": "terminal", "stop_reason": self.stop.map(|r| format!("{r:?}")),
+            "diagnostic_pass": media_ok && observer_ok,
+            "completion_verified": media_ok && c.complete(),
+            "physical_acceptance": "unverified",
+            "obligations": {
+                "acquisition_sealed": format!("{:?}", c.source_sealed),
+                "sender_end": format!("{:?}", c.sender_end),
+                "gpu_pool": format!("{:?}", c.gpu_pool),
+                "receiver_exit": format!("{:?}", c.receiver_exit),
+                "receiver_playout": format!("{:?}", c.receiver_playout),
+                "recorder_flush": format!("{:?}", c.recorder_flush),
+                "observer": format!("{:?}", c.observer),
+            }
+        })
     }
 }
 
@@ -30,9 +135,50 @@ mod tests {
     #[test]
     fn active_deadline_is_relative_to_readiness_and_stop_is_sticky() {
         let start = Instant::now();
-        let mut session = ActiveSession::new(start, Duration::from_secs(180));
-        assert_eq!(session.poll(start + Duration::from_secs(179)), None);
-        assert_eq!(session.poll(start + Duration::from_secs(180)), Some(StopReason::DurationElapsed));
-        assert_eq!(session.poll(start), Some(StopReason::DurationElapsed));
+        let mut session = Session::new(true);
+        session.ready(start, Duration::from_secs(180));
+        assert_eq!(session.poll(start + Duration::from_secs(179), false), None);
+        assert_eq!(session.poll(start + Duration::from_secs(180), false), Some(StopReason::DurationElapsed));
+        assert_eq!(session.poll(start, true), Some(StopReason::DurationElapsed));
+        session.drain();
+        assert_eq!(session.completion.source_sealed, Proof::Verified);
+    }
+
+    #[test]
+    fn operator_stop_does_not_imply_other_obligations() {
+        let now = Instant::now();
+        let mut session = Session::new(true);
+        session.ready(now, Duration::from_secs(180));
+        assert_eq!(session.poll(now, true), Some(StopReason::OperatorRequested));
+        session.drain();
+        session.completion.sender_end = Proof::Verified;
+        session.completion.gpu_pool = Proof::Verified;
+        session.completion.receiver_exit = Proof::Verified;
+        session.cleanup(true);
+        let report = session.terminal(true, true, "test");
+        assert_eq!(report["diagnostic_pass"], true);
+        assert_eq!(report["completion_verified"], false);
+        assert_eq!(report["obligations"]["receiver_playout"], "Unknown");
+        assert_eq!(report["obligations"]["recorder_flush"], "Unknown");
+    }
+
+    #[test]
+    fn startup_and_drain_failures_remain_incomplete() {
+        let mut startup = Session::new(true);
+        startup.cleanup(false);
+        let report = startup.terminal(false, false, "test");
+        assert_eq!(report["stop_reason"], "StartupFailed");
+        assert_eq!(report["completion_verified"], false);
+        let now = Instant::now();
+        let mut drain = Session::new(true);
+        drain.ready(now, Duration::ZERO);
+        drain.poll(now, false);
+        drain.drain();
+        drain.completion.sender_end = Proof::Failed;
+        drain.cleanup(false);
+        let report = drain.terminal(false, false, "test");
+        assert_eq!(report["stop_reason"], "DurationElapsed");
+        assert_eq!(report["diagnostic_pass"], false);
+        assert_eq!(report["obligations"]["gpu_pool"], "Unknown");
     }
 }
