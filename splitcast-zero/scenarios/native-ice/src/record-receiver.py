@@ -3,6 +3,7 @@
 No media protocol, listener, or network fallback. A receipt covers this
 recorder's file and exit only, not receiver playout or physical acceptance.
 """
+import ctypes
 import hashlib
 import json
 import os
@@ -11,11 +12,12 @@ import re
 import resource
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import time
 
-MAX_BYTES = 128 * 1024 * 1024
+MAX_BYTES = 768 * 1024 * 1024
 READY_SECONDS = 8
 RUN_ID = re.compile(r"[0-9a-f]{32}\Z")
 LISTENER = re.compile(rb"^Local media stream listening on tcp://127\.0\.0\.1:(\d+)\r?$", re.M)
@@ -63,16 +65,25 @@ def check_control():
         raise RuntimeError("recorder control lost")
 
 
-def bound_file_size():
-    resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_BYTES, MAX_BYTES))
+def prepare_child(max_bytes, parent_pid):
+    resource.setrlimit(resource.RLIMIT_FSIZE, (max_bytes, max_bytes))
+    # Linux: terminate the owned ffmpeg even if its supervisor is SIGKILLed.
+    # Check the fork-to-prctl race before exec.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0 or os.getppid() != parent_pid:
+        os._exit(125)
 
 
-def seal(run_id, directory):
+def interrupted(signum, _frame):
+    raise InterruptedError(f"recorder interrupted: signal {signum}")
+
+
+def seal(run_id, directory, max_bytes):
     recording = directory / "recording.mkv"
     digest = hashlib.sha256()
     with recording.open("rb") as stream:
         size = os.fstat(stream.fileno()).st_size
-        if not 0 < size <= MAX_BYTES:
+        if not 0 < size <= max_bytes:
             raise ValueError("recording missing, empty or oversized")
         while chunk := stream.read(1024 * 1024):
             digest.update(chunk)
@@ -85,17 +96,22 @@ def seal(run_id, directory):
         stream.write("\n")
         stream.flush()
         os.fsync(stream.fileno())
-    os.replace(pending, directory / "recorder-receipt.json")
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    final = directory / "recorder-receipt.json"
+    os.replace(pending, final)
     try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        final.unlink(missing_ok=True)
+        raise
     return value
 
 
-def run(run_id, seconds, root, ffmpeg):
-    if not RUN_ID.fullmatch(run_id) or not 3 <= seconds <= 35:
+def run(run_id, seconds, root, ffmpeg, max_bytes):
+    if not RUN_ID.fullmatch(run_id) or not 3 <= seconds <= 180 or not 1 <= max_bytes <= MAX_BYTES:
         raise ValueError("invalid recorder identity or diagnostic duration")
     session = root / run_id
     port = listener_port(session / "receiver/receiver.stderr.log")
@@ -105,6 +121,7 @@ def run(run_id, seconds, root, ffmpeg):
     started = time.monotonic()
     try:
         check_control()
+        parent_pid = os.getpid()
         with (directory / "recorder.stderr.log").open("xb") as log:
             child = subprocess.Popen([
                 ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "warning",
@@ -112,7 +129,7 @@ def run(run_id, seconds, root, ffmpeg):
                 "-map", "0:v:0", "-map", "0:a:0", "-c", "copy",
                 "-f", "matroska", "-n", str(directory / "recording.mkv"),
             ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
-                preexec_fn=bound_file_size, start_new_session=True)
+                preexec_fn=lambda: prepare_child(max_bytes, parent_pid), start_new_session=True)
             while True:
                 check_control()
                 if child.poll() is not None:
@@ -130,7 +147,7 @@ def run(run_id, seconds, root, ffmpeg):
                 time.sleep(.05)
             if child.returncode != 0:
                 raise RuntimeError(f"recorder failed: {child.returncode}")
-        receipt = seal(run_id, directory)
+        receipt = seal(run_id, directory, max_bytes)
         print(f"ZC_RECORDER_FLUSHED {run_id} {receipt['bytes']} {receipt['sha256']}", flush=True)
         return receipt
     finally:
@@ -145,7 +162,9 @@ def run(run_id, seconds, root, ffmpeg):
 
 if __name__ == "__main__":
     os.umask(0o077)
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, interrupted)
     executable = shutil.which("ffmpeg")
     if not executable:
         raise SystemExit("ffmpeg missing on receiver")
-    run(sys.argv[1], int(sys.argv[2]), Path.home() / ".local/share/splitcast-zero/runs", executable)
+    run(sys.argv[1], int(sys.argv[2]), Path.home() / ".local/share/splitcast-zero/runs", executable, int(sys.argv[3]))

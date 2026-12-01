@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use crate::lifecycle::{Proof, Session};
 use crate::journal::{AttemptOutcome, Journal, Record};
-use crate::recorder::Recorder;
+use crate::{recorder::Recorder, capture::Capture, bundle};
 use splitcast_zero_capture_lease::{Epoch, now_ns};
 use splitcast_zero_encoding::vaapi::VISIBLE;
 use splitcast_zero_flestr::{Source, Update, av_provider, diagnostic_display};
@@ -19,7 +19,7 @@ use flestr::{
     parameters::{BitRate, VideoBitRateLimit},
 };
 use flestr_media::{GopPolicy, VideoCodec};
-use std::{collections::BTreeSet, net::{UdpSocket}, path::PathBuf,
+use std::{collections::{BTreeSet, VecDeque}, net::UdpSocket,
     sync::{Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 
 #[derive(Default, Debug)]
@@ -50,195 +50,194 @@ impl MediaSink for Counter {
     }
 }
 
-const TRACE_LIMIT:usize=4096;
+// Submission/retirement correspondence is a streaming invariant, not a
+// second per-frame journal. The queue contains only outstanding identities.
+const OUTSTANDING_LIMIT: usize = 1024;
+const MIN_UNIQUE: usize = 10;
 
 struct Audit {
     submitted: usize,
     admitted: usize,
     used: BTreeSet<u64>,
     failed: usize,
-    submissions: Vec<(u64,u64,u64)>,
-    encoded: Vec<(u64,LiveEncodeOutcome,Instant)>,
-    encoded_count: usize,
-    gaps: Vec<flestr::LiveVideoGap>,
-    gaps_dropped: usize,
+    encoded: usize,
+    gaps: usize,
+    pending: VecDeque<u64>,
+    consistent: bool,
 }
 impl Default for Audit {
     fn default() -> Self {
-        Self { submitted:0, admitted:0, used:BTreeSet::new(), failed:0,
-            submissions:Vec::with_capacity(TRACE_LIMIT), encoded:Vec::with_capacity(TRACE_LIMIT),
-            encoded_count:0, gaps:Vec::with_capacity(TRACE_LIMIT), gaps_dropped:0 }
+        Self {
+            submitted: 0, admitted: 0, used: BTreeSet::new(), failed: 0,
+            encoded: 0, gaps: 0, pending: VecDeque::with_capacity(OUTSTANDING_LIMIT),
+            consistent: true,
+        }
     }
 }
 impl Audit {
     fn consume(&mut self, event: LiveVideoAuditEvent) {
         match event {
-            LiveVideoAuditEvent::Submitted{tick,pts_us,capture_id}=>{
-                self.submitted+=1; if self.used.len()<TRACE_LIMIT { self.used.insert(capture_id); }
-                if self.submissions.len()<TRACE_LIMIT { self.submissions.push((tick,pts_us,capture_id)); }
+            LiveVideoAuditEvent::Submitted { tick, capture_id, .. } => {
+                self.submitted += 1;
+                if self.used.len() < MIN_UNIQUE { self.used.insert(capture_id); }
+                if self.pending.len() < OUTSTANDING_LIMIT { self.pending.push_back(tick); }
+                else { self.consistent = false; }
             }
-            LiveVideoAuditEvent::Encoded{tick,outcome}=>{
-                self.encoded_count+=1;
-                self.admitted+=usize::from(matches!(outcome,LiveEncodeOutcome::Completed(VideoAdmissionStatus::Admitted{..})));
-                self.failed+=usize::from(matches!(outcome,LiveEncodeOutcome::Failed));
-                if self.encoded.len()<TRACE_LIMIT { self.encoded.push((tick,outcome,Instant::now())); }
+            LiveVideoAuditEvent::Encoded { tick, outcome } => {
+                self.encoded += 1;
+                self.admitted += usize::from(matches!(outcome, LiveEncodeOutcome::Completed(VideoAdmissionStatus::Admitted { .. })));
+                self.failed += usize::from(matches!(outcome, LiveEncodeOutcome::Failed));
+                if self.pending.pop_front() != Some(tick) { self.consistent = false; }
             }
-            LiveVideoAuditEvent::Gap(gap)=>{ if self.gaps.len()<TRACE_LIMIT { self.gaps.push(gap); } else { self.gaps_dropped+=1; } },
-            _=>{}
+            LiveVideoAuditEvent::Gap(_) => self.gaps += 1,
+            _ => {}
         }
     }
-    fn trace_complete(&self)->bool {
-        self.gaps_dropped==0 && self.submitted==self.submissions.len() && self.encoded_count==self.encoded.len()
-            && self.submitted==self.encoded_count
-            && self.submissions.iter().map(|r|r.0).eq(self.encoded.iter().map(|r|r.0))
+    fn trace_complete(&self) -> bool {
+        self.consistent && self.pending.is_empty() && self.submitted == self.encoded
     }
 }
+
 #[test]
-fn diagnostic_audit_preserves_submitted_identity_and_retirement_order() {
-    let mut audit=Audit::default();
-    for tick in [7,8,9] {
-        audit.consume(LiveVideoAuditEvent::Submitted{tick,pts_us:tick*16666,capture_id:1});
+fn retirement_correspondence_is_streaming_and_fail_closed() {
+    let mut audit = Audit::default();
+    for tick in 0..20_000 {
+        audit.consume(LiveVideoAuditEvent::Submitted { tick, pts_us: tick * 16666, capture_id: tick });
+        audit.consume(LiveVideoAuditEvent::Encoded { tick, outcome: LiveEncodeOutcome::Completed(VideoAdmissionStatus::Admitted { join: true }) });
     }
-    audit.consume(LiveVideoAuditEvent::Encoded{
-        tick:7,outcome:LiveEncodeOutcome::Completed(VideoAdmissionStatus::Admitted{join:true}),
-    });
-    audit.consume(LiveVideoAuditEvent::Encoded{
-        tick:8,outcome:LiveEncodeOutcome::Completed(VideoAdmissionStatus::RecoveryPending),
-    });
-    assert!(!audit.trace_complete());
-    audit.consume(LiveVideoAuditEvent::Encoded{tick:9,outcome:LiveEncodeOutcome::Failed});
-    assert_eq!((audit.submitted,audit.admitted,audit.failed,audit.used.len()),(3,1,1,1));
-    assert_eq!(audit.submissions,vec![(7,7*16666,1),(8,8*16666,1),(9,9*16666,1)]);
-    assert_eq!(audit.encoded[1].1,LiveEncodeOutcome::Completed(VideoAdmissionStatus::RecoveryPending));
+    assert_eq!(audit.submitted, 20_000);
+    assert_eq!(audit.used.len(), MIN_UNIQUE);
     assert!(audit.trace_complete());
-    audit.encoded.swap(0,1);
-    assert!(!audit.trace_complete());
-}
-#[test]
-fn sender_event_trace_is_bounded() {
-    let mut audit=Audit::default();
-    for tick in 0..=TRACE_LIMIT as u64 {
-        audit.consume(LiveVideoAuditEvent::Submitted{tick,pts_us:tick*16666,capture_id:1});
-        audit.consume(LiveVideoAuditEvent::Encoded{tick,outcome:LiveEncodeOutcome::Skipped});
-    }
-    assert_eq!(audit.submissions.len(),TRACE_LIMIT);
-    assert_eq!(audit.encoded.len(),TRACE_LIMIT);
+    audit.consume(LiveVideoAuditEvent::Submitted { tick: 20_000, pts_us: 0, capture_id: 1 });
+    audit.consume(LiveVideoAuditEvent::Encoded { tick: 20_001, outcome: LiveEncodeOutcome::Skipped });
     assert!(!audit.trace_complete());
 }
 
-struct AttemptTiming {
-    tick:u64,
-    started:Instant,
-    finished:Instant,
-    due:Option<Instant>,
-    outcome:AttemptOutcome,
-}
-fn retain_attempt(records:&mut Vec<AttemptTiming>, record:AttemptTiming) {
-    if records.len()<TRACE_LIMIT { records.push(record); }
-}
 #[test]
-fn attempt_trace_is_bounded() {
-    let mut records=Vec::with_capacity(TRACE_LIMIT);
-    let now=Instant::now();
-    for tick in 0..=TRACE_LIMIT as u64 {
-        retain_attempt(&mut records,AttemptTiming { tick,started:now,finished:now,due:None,
-            outcome:AttemptOutcome::PoolBusy });
+fn retirement_backlog_is_bounded_and_overflow_cannot_pass() {
+    let mut audit = Audit::default();
+    for tick in 0..=OUTSTANDING_LIMIT as u64 {
+        audit.consume(LiveVideoAuditEvent::Submitted { tick, pts_us: 0, capture_id: 1 });
     }
-    assert_eq!(records.len(),TRACE_LIMIT);
-    assert_eq!(records.last().unwrap().tick,TRACE_LIMIT as u64-1);
+    assert_eq!(audit.pending.len(), OUTSTANDING_LIMIT);
+    for tick in 0..=OUTSTANDING_LIMIT as u64 {
+        audit.consume(LiveVideoAuditEvent::Encoded { tick, outcome: LiveEncodeOutcome::Skipped });
+    }
+    assert!(!audit.trace_complete());
 }
 
-fn percentiles(mut values:Vec<u64>)->(u64,u64,u64) {
-    values.sort_unstable();
-    if values.is_empty(){return (0,0,0)}
-    (values[(values.len()-1)/2],values[(values.len()*95).div_ceil(100)-1],*values.last().unwrap())
+/// Finite, explicitly requested isolation horizon. The media scheduler does
+/// not use this value. It sizes evidence and remote child lifetime only.
+pub const MAX_SECONDS: u64 = 180;
+const RATE: u64 = 12_000_000;
+
+#[derive(Clone, Copy)]
+struct Budget {
+    seconds: u64,
+    journal_records: u64,
+    recording_bytes: u64,
 }
+impl Budget {
+    fn new(seconds: u64) -> Result<Self> {
+        ensure!((3..=MAX_SECONDS).contains(&seconds), "isolated session duration must be 3..{MAX_SECONDS} seconds");
+        // 60 video ticks/s, reserve 8 records per tick, plus 15 s drain margin.
+        // Handoff saturation still fails closed; this is capacity, not a measured rate.
+        let journal_records = 60 * (seconds + 15) * 8;
+        // 12 Mbit/s video cap plus 2 Mbit/s PCM/overhead allowance,
+        // doubled with 30 s headroom. The explicit limit is enforced by ffmpeg.
+        let recording_bytes = ((RATE + 2_000_000) / 8) * (seconds + 30) * 2;
+        Ok(Self { seconds, journal_records, recording_bytes })
+    }
+}
+
 #[test]
-fn diagnostic_percentiles() {
-    assert_eq!(percentiles(vec![5,1,4,2,3]),(3,5,5));
-    assert_eq!(percentiles(vec![]),(0,0,0));
+fn long_session_budget_has_finite_caps() {
+    let budget = Budget::new(180).unwrap();
+    assert_eq!(budget.journal_records, 93_600);
+    assert_eq!(budget.recording_bytes, 735_000_000);
+    assert!(Budget::new(181).is_err());
 }
 
-#[test]
-#[ignore = "requires isolated R10 game and actual Intel VAAPI; loopback only"]
-fn isolated_vaapi_managed_probe() -> Result<()> {
-    run_diagnostic(false)
-}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode { Remote, Loopback }
 
-#[test]
-#[ignore = "requires SSH signaling, explicit native ICE binds, pinned Noise keys and isolated R10 game"]
-fn isolated_vaapi_ice_probe() -> Result<()> {
-    ensure!(!cfg!(debug_assertions), "ICE diagnostic requires --release");
-    run_diagnostic(true)
-}
-
-/// The isolated diagnostic is a policy, not a production session.
-pub fn run_diagnostic(remote:bool) -> Result<()> {
-    run_diagnostic_with_stop(remote, &AtomicBool::new(false))
-}
-
-pub fn run_diagnostic_with_stop(remote:bool, stop:&AtomicBool) -> Result<()> {
-    let seconds=std::env::var("ZC_MANAGED_SECONDS").unwrap_or_else(|_|"3".into()).parse::<u64>()?;
-    run_diagnostic_for(remote, seconds, stop)
-}
-
-pub fn run_diagnostic_for(remote:bool, seconds:u64, stop:&AtomicBool) -> Result<()> {
-    run_diagnostic_policy(remote, false, seconds, stop)
-}
-
-pub fn run_recorded_diagnostic(seconds:u64, stop:&AtomicBool) -> Result<()> {
-    run_diagnostic_policy(true, true, seconds, stop)
-}
-
-fn run_diagnostic_policy(remote:bool, record:bool, seconds:u64, stop:&AtomicBool) -> Result<()> {
+/// The only operator entry point. Physical use remains explicitly isolated.
+pub fn run(mode: Mode, seconds: u64, stop: &AtomicBool) -> Result<()> {
     ensure!(std::env::var("ZC_ISOLATED_PROBE").as_deref()==Ok("1"),"isolated test only");
-    ensure!(!remote || !cfg!(debug_assertions), "ICE diagnostic requires --release");
-    ensure!((3..=35).contains(&seconds),"diagnostic duration must be 3..35 seconds");
-    let mut journal = Journal::open_default()?;
+    ensure!(!cfg!(debug_assertions), "physical session requires --release");
+    let budget = Budget::new(seconds)?;
+    let remote = mode == Mode::Remote;
+    let ssh = if remote { Some(ice::SshPeer::from_env()?) } else { None };
+    let mut journal = Journal::open_default(budget.journal_records)?;
     let (run_id, dir) = journal.identity();
-    println!("ZC_RUN_ID {run_id} sender_evidence={}", dir.display());
     let (run_id, dir) = (run_id.to_owned(), dir.to_owned());
+    println!("ZC_RUN_ID {run_id} sender_evidence={}", dir.display());
     let mut session = Session::new(remote);
-    let result = run_session(remote, record, Duration::from_secs(seconds), &mut journal, &mut session, stop);
+    let mut capture = None;
+    let result = (|| -> Result<()> {
+        let display = diagnostic_display()?;
+        capture = Some(Capture::launch(dir.parent().context("run directory")?)?);
+        let epoch = capture.as_mut().unwrap().ready(stop)?;
+        let source = Source::new_vaapi(display, epoch.clone())?;
+        run_session(ssh.as_ref(), budget, source, epoch,
+            &mut journal, &mut session, stop)
+    })();
+    if stop.load(Ordering::Relaxed) { session.note_operator_stop(); }
     session.cleanup(result.is_ok());
-    let evidence = journal.finish(result.is_ok(), Duration::from_secs(5));
-    if let Err(ref error) = evidence { eprintln!("ZC_JOURNAL_INCOMPLETE {error:#}"); }
-    let report = session.terminal(evidence.is_ok(), result.is_ok(), &run_id);
-    let status = crate::journal::write_status(&dir, &report);
-    if let Err(ref error) = status { eprintln!("ZC_SESSION_STATUS_INCOMPLETE {error:#}"); }
-    result?;
-    evidence?;
-    status?;
-    if remote {
-        println!("VAAPI_ICE_SENDER_OK pool_released=2/2 receiver_playout_unverified=true");
-    } else {
-        println!("VAAPI_MANAGED_OK pool_released=2/2 loopback_only=true");
+    let release = match capture.as_mut() { Some(c) => c.release(), None => Ok(()) };
+    if capture.is_some() {
+        session.completion.authorization_released = if release.is_ok() { Proof::Verified } else { Proof::Unknown };
     }
+    let evidence = journal.finish(result.is_ok(), Duration::from_secs(5));
+    let collected = match &ssh {
+        Some(ssh) => bundle::collect(ssh, &run_id, dir.parent().unwrap(),
+            result.is_ok() && release.is_ok()).map(Some),
+        None => Ok(None),
+    };
+    if let Ok(Some(report)) = &collected {
+        if session.completion.receiver_exit == Proof::Verified {
+            session.completion.receiver_playout = if report["receiver_playout"] == true { Proof::Verified } else { Proof::Failed };
+        }
+        session.completion.recording_verified = if report["recording_verified"] == true { Proof::Verified } else { Proof::Failed };
+    }
+    let media_ok = result.is_ok() && release.is_ok() && collected.is_ok();
+    let mut report = session.terminal(evidence.is_ok(), media_ok, &run_id);
+    report["failures"] = serde_json::json!({
+        "media": result.as_ref().err().map(|e|format!("{e:#}")),
+        "authorization": release.as_ref().err().map(|e|format!("{e:#}")),
+        "journal": evidence.as_ref().err().map(|e|format!("{e:#}")),
+        "remote_evidence": collected.as_ref().err().map(|e|format!("{e:#}")),
+    });
+    crate::journal::write_status(&dir, &report)?;
+    println!("ZC_SESSION_STATUS {report}");
+    if remote {
+        println!("ZC_RECORDING_REMOTE ~/.local/share/splitcast-zero/runs/{run_id}/recorder/recording.mkv");
+    }
+    result?;
+    release?;
+    evidence?;
+    collected?;
+    ensure!(report["completion_verified"] == true, "session incomplete: inspect run evidence");
     Ok(())
 }
 
-fn run_session(remote:bool, record:bool, active_duration:Duration, journal:&mut Journal, lifecycle:&mut Session, stop:&AtomicBool) -> Result<()> {
-    let runtime=std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR")?;
-    let epoch=Epoch::open(PathBuf::from(runtime).join("splitcast-zero-obs"))?;
-    let display=diagnostic_display()?;
-    let mut source=Source::new_vaapi(display,epoch.clone())?;
+fn run_session(ssh:Option<&ice::SshPeer>, resources:Budget, mut source:Source,
+    epoch:Arc<Epoch>, journal:&mut Journal, lifecycle:&mut Session, stop:&AtomicBool) -> Result<()> {
+    let remote=ssh.is_some();
     // Manual high-capacity loopback transport isolates fixed-rate encoder
     // behavior from WAN congestion. Not a proposed deployment configuration.
-    const RATE:u64=12_000_000;
     let config=VideoConfig{codec:VideoCodec::H264,backend:BackendChoice::Require(av_provider::BACKEND),
         bitrate_limit_bps:RATE,gop:GopPolicy::default()};
     let layout=VideoLayout::new(VISIBLE.0,VISIBLE.1,FrameRate::new(60,1)?)?;
-    let seconds=active_duration.as_secs();
-    let native_timing=Arc::new(av_provider::NativeTimingAudit::new(TRACE_LIMIT));
+    let seconds=resources.seconds;
+    let active_duration=Duration::from_secs(seconds);
+    let native_timing=Arc::new(av_provider::NativeTimingAudit::new(1024));
     source.set_native_timing_audit(native_timing.clone());
     let sink=Counter::default();
     let mut recorder=None;
-    let (sender,sender_keys,rx,mut remote_receiver)=if remote {
-        let ssh=ice::SshPeer::from_env()?;
-        let (driver,keys,receiver)=ice::connect(&ssh, journal.identity().0, if record {0} else {4570})?;
-        if record {
-            recorder=Some(Recorder::start(&ssh, journal.identity().0, seconds)?);
-        }
+    let (sender,sender_keys,rx,mut remote_receiver)=if let Some(ssh)=ssh {
+        let (driver,keys,receiver)=ice::connect(ssh, journal.identity().0, 0, seconds+90)?;
+        recorder=Some(Recorder::start(ssh, journal.identity().0, seconds, resources.recording_bytes)?);
         (driver,keys,None,Some(receiver))
     } else {
         let tx=UdpSocket::bind("127.0.0.1:0")?;
@@ -276,16 +275,12 @@ fn run_session(remote:bool, record:bool, active_duration:Duration, journal:&mut 
             anyhow::bail!("sender start failed after UDP connection: {outcome:?}");
         }
     };
-    let verbose=std::env::var("ZC_MANAGED_VERBOSE").as_deref()==Ok("1");
     println!("MANAGED_OPENED loopback={} rate_cap={RATE} adaptive_recreation={remote} seconds={seconds} debug_assertions={} layout={layout:?}",!remote,cfg!(debug_assertions));
     lifecycle.ready(Instant::now(), active_duration);
     let mut next_control_poll=Instant::now();
     let mut last_attempt=None;
     let (mut attempts,mut published,mut misses,mut busy,mut full)=(0,0,0,0,0);
     let mut audit=Audit::default();
-    let mut vpp_times=Vec::with_capacity(TRACE_LIMIT);
-    let mut request_times=Vec::with_capacity(TRACE_LIMIT);
-    let mut attempt_records=Vec::with_capacity(TRACE_LIMIT);
     let (mut budget_late,mut publish_late)=(0,0);
     let result=(||->Result<()> {
         loop {
@@ -311,6 +306,11 @@ fn run_session(remote:bool, record:bool, active_duration:Duration, journal:&mut 
                 journal.offer(Record::Audit { event, observed_us: clock.sender_time_us(Instant::now()) });
                 audit.consume(event);
             }
+            native_timing.drain(|r| journal.offer(Record::Native {
+                tick:r.tick, generation:r.generation, start_us:clock.sender_time_us(r.started),
+                finish_us:clock.sender_time_us(r.finished), recreated:r.recreated,
+                requested_bps:r.requested_bps, applied_bps:r.applied_bps,
+            }))?;
             let state=budget.snapshot_and_update();
             if let Some(b)=*state {
                 // Existing upstream watch is advisory; coalescing is allowed.
@@ -329,10 +329,6 @@ fn run_session(remote:bool, record:bool, active_duration:Duration, journal:&mut 
                     let outcome=match update {
                         Update::Published{frame,capture_id,vpp_ns}=>{
                             published+=1;
-                            if vpp_times.len()<TRACE_LIMIT {
-                                vpp_times.push(vpp_ns);
-                                request_times.push(finished.duration_since(started).as_nanos().min(u128::from(u64::MAX)) as u64);
-                            }
                             publish_late+=usize::from(due.is_some_and(|d|finished>=d));
                             AttemptOutcome::Published{capture_id,generation:frame.generation,vpp_ns}
                         }
@@ -342,7 +338,6 @@ fn run_session(remote:bool, record:bool, active_duration:Duration, journal:&mut 
                     };
                     journal.offer(Record::Attempt { tick:b.tick, start_us:clock.sender_time_us(started),
                         finish_us:clock.sender_time_us(finished), due_us:due.map(|d|clock.sender_time_us(d)), outcome });
-                    retain_attempt(&mut attempt_records,AttemptTiming { tick:b.tick,started,finished,due,outcome });
                 }
             }
             // Wake on upstream budget change. Timeout exists solely for
@@ -359,6 +354,11 @@ fn run_session(remote:bool, record:bool, active_duration:Duration, journal:&mut 
         let _=video.try_unavailable();
         let _=handle.abort().wait_timeout(Duration::from_secs(6));
         if let Some(rx)=&rx {let _=rx.abort().wait_timeout(Duration::from_secs(6));}
+        let _=native_timing.drain(|r| journal.offer(Record::Native {
+            tick:r.tick, generation:r.generation, start_us:clock.sender_time_us(r.started),
+            finish_us:clock.sender_time_us(r.finished), recreated:r.recreated,
+            requested_bps:r.requested_bps, applied_bps:r.applied_bps,
+        }));
         return Err(e);
     }
     lifecycle.drain();
@@ -380,6 +380,8 @@ fn run_session(remote:bool, record:bool, active_duration:Duration, journal:&mut 
     lifecycle.completion.sender_end=if tx_report.wire_end==WireEndOutcome::Acknowledged {
         Proof::Verified
     } else { Proof::Failed };
+    let pool_released = source.pool_released();
+    lifecycle.completion.gpu_pool=if pool_released { Proof::Verified } else { Proof::Failed };
     let rx_report=match &rx {
         Some(rx)=>Some(rx.closed().wait_timeout(Duration::from_secs(8))
             .context("receiver close timeout")??),
@@ -398,13 +400,17 @@ fn run_session(remote:bool, record:bool, active_duration:Duration, journal:&mut 
         None if rx_report.is_some() => Proof::Verified,
         None => Proof::Unknown,
     };
+    if let Some(report)=&rx_report {
+        lifecycle.completion.receiver_playout=if report.peer_drain==flestr::DrainOutcome::PlayoutComplete
+            && report.wire_end==WireEndOutcome::Received { Proof::Verified } else { Proof::Failed };
+    }
     let recorder_result=recorder.as_mut().map(|r|r.finish());
     if let Some(result)=&recorder_result {
         lifecycle.completion.recorder_flush=if result.is_ok() {Proof::Verified} else {Proof::Unknown};
     }
     let stats=tx_report.live_video.context("missing live stats")?;
     let r=sink.0.lock().unwrap();
-    println!("MANAGED_SUMMARY attempts={attempts} published={published} no_offer={misses} pool_busy={busy} input_full={full} sampled_unique={} submitted={} admitted={} failed={} audit_dropped={} stats={stats:?}",
+    println!("MANAGED_SUMMARY attempts={attempts} published={published} no_offer={misses} pool_busy={busy} input_full={full} sampled_unique_at_least={} submitted={} admitted={} failed={} audit_dropped={} stats={stats:?}",
         audit.used.len(),audit.submitted,audit.admitted,audit.failed,events.dropped());
     if !remote {
         println!("LOOPBACK_RECEIVED received={} joins={} audio_blocks={} bytes={} nonmonotonic={}",
@@ -414,46 +420,19 @@ fn run_session(remote:bool, record:bool, active_duration:Duration, journal:&mut 
     }
     println!("VPP_COMPLETION synchronized={}",source.synchronized_completions());
     println!("MANAGED_ENCODER_STATUS {:?}",handle.video_encoder_status().snapshot());
-    println!("MANAGED_TIMING vpp_p50_p95_max_ns={:?} request_p50_p95_max_ns={:?} budget_already_due={budget_late} published_after_due={publish_late}",
-        percentiles(vpp_times),percentiles(request_times));
-    for gap in &audit.gaps { println!("MANAGED_GAP first={} end={} reason={:?}",gap.first,gap.end,gap.reason); }
-    // Observer timestamps are upper bounds, not sender retirement timestamps.
-    println!("MANAGED_EVENT_TIMING submitted={} encoded={} complete={}",audit.submissions.len(),audit.encoded.len(),audit.trace_complete());
-    for (tick,pts_us,capture_id) in &audit.submissions {
-        println!("MANAGED_SUBMITTED tick={tick} pts_us={pts_us} capture_id={capture_id}");
-    }
-    for (tick,outcome,observed) in &audit.encoded {
-        println!("MANAGED_ENCODED tick={tick} observed_us={} outcome={outcome:?}",clock.sender_time_us(*observed));
-    }
-    let attempt_dropped=attempts-attempt_records.len();
-    println!("MANAGED_ATTEMPT_TIMING records={} dropped={attempt_dropped}",attempt_records.len());
-    for a in &attempt_records {
-        let due=a.due.map(|d|clock.sender_time_us(d));
-        println!("MANAGED_ATTEMPT tick={} start_us={} finish_us={} due_us={due:?} outcome={:?}",
-            a.tick,clock.sender_time_us(a.started),clock.sender_time_us(a.finished),a.outcome);
-        if verbose {
-            if let AttemptOutcome::Published{capture_id,generation,vpp_ns}=&a.outcome {
-                println!("MANAGED_UPDATE tick={} capture_id={capture_id} generation={generation} vpp_ns={vpp_ns} sender_us={}",
-                    a.tick,clock.sender_time_us(a.finished));
-            }
-        }
-    }
-    let (native_records,native_dropped)=native_timing.snapshot()?;
-    println!("MANAGED_NATIVE_TIMING records={} dropped={native_dropped}",native_records.len());
+    println!("MANAGED_TIMING budget_already_due={budget_late} published_after_due={publish_late}");
     let tail_deadline=Instant::now()+Duration::from_secs(3);
-    for r in native_records {
-        journal.offer_after_drain(Record::Native { tick:r.tick, generation:r.generation, start_us:clock.sender_time_us(r.started),
-            finish_us:clock.sender_time_us(r.finished), recreated:r.recreated, requested_bps:r.requested_bps, applied_bps:r.applied_bps }, tail_deadline);
-        println!("MANAGED_NATIVE tick={} generation={} start_us={} finish_us={} callback_ns={} recreated={} requested_bps={} applied_bps={}",
-            r.tick,r.generation,clock.sender_time_us(r.started),clock.sender_time_us(r.finished),
-            r.finished.duration_since(r.started).as_nanos(),r.recreated,r.requested_bps,r.applied_bps);
-    }
+    native_timing.drain(|r| journal.offer_after_drain(Record::Native {
+        tick:r.tick, generation:r.generation, start_us:clock.sender_time_us(r.started),
+        finish_us:clock.sender_time_us(r.finished), recreated:r.recreated,
+        requested_bps:r.requested_bps, applied_bps:r.applied_bps,
+    }, tail_deadline))?;
+    let native_dropped = native_timing.dropped();
+    println!("MANAGED_NATIVE_TIMING dropped={native_dropped}");
     println!("MANAGED_CLOSE tx={tx_report:?} rx={rx_report:?}");
     ensure!(epoch.is_current(),"source epoch changed");
-    let pool_released = source.pool_released();
-    lifecycle.completion.gpu_pool=if pool_released { Proof::Verified } else { Proof::Failed };
     ensure!(pool_released, "pool not released after managed close");
-    ensure!(native_dropped==0 && attempt_dropped==0 && audit.trace_complete(),"diagnostic timing audit incomplete");
+    ensure!(native_dropped==0 && audit.trace_complete(),"diagnostic timing audit incomplete");
     ensure!(events.dropped()==0 && audit.failed==0 && r.nonmonotonic==0,
         "audit loss, encoder failure or nonmonotonic receiver timestamps");
     ensure!(tx_report.wire_end==WireEndOutcome::Acknowledged
@@ -461,7 +440,7 @@ fn run_session(remote:bool, record:bool, active_duration:Duration, journal:&mut 
         "wire end not accepted");
     ensure!(stats.end_exclusive==stats.retired_exclusive &&
         stats.end_exclusive==stats.picture_submissions+stats.skipped_ticks(),"tick accounting mismatch");
-    ensure!(published>=10 && audit.used.len()>=10 && audit.admitted>=30,
+    ensure!(published>=10 && audit.used.len()>=MIN_UNIQUE && audit.admitted>=30,
         "insufficient managed sender coverage; not a sustained FPS gate");
     if remote {
         remote_result.context("missing SSH receiver")??;

@@ -1,61 +1,48 @@
-# Native ICE integration
+# Splitcast Zero foreground session
 
-Owns managed sender orchestration and the end-to-end test. It connects
-Capture Lease, native Encoding/Flestr provider and Media Transport. It owns no
-producer buffer, GPU synchronization primitive or alternate transport.
+Run on the capture host with OBS and any previous capture-enabled osu! closed.
+Use matching pinned flestr receiver on neko7 and the existing authenticated
+Tailnet SSH / Noise configuration. No service activation or public listener.
 
-Build matching candidate packages on the source host:
+    nix build --max-jobs 0 .#splitcast-zero --out-link result-zero
+    ZC_ISOLATED_PROBE=1 LIBVA_DRIVER_NAME=iHD ./result-zero/bin/splitcast-zero run --diagnostic --seconds 35
 
-    nix build --max-jobs 0 .#zero-capture-launcher --out-link result-capture
-    nix build --max-jobs 0 .#zero-native-ice-probes --out-link result-ice
-    ./result-capture/bin/osu-lazer-capture
+This is one isolated session: launch the game, wait for the R10 epoch, connect
+Native ICE, start the owned remote recorder, acquire on upstream video budget,
+drain, release capture authorization, decode the recording on the receiver,
+collect and verify bounded evidence. Start a fullscreen local replay/menu when
+the game opens. The CLI exits without killing the game; close osu! normally.
+Ctrl+C requests cooperative stop. A terminated CLI closes the capture control
+pipe; the producer remains independent. A second launch does not take over.
 
-Use the pinned `flestr` CLI on the receiver host. Keep OBS closed on the
-source; use an isolated replay/menu session. Exchange only Noise public keys.
-The sender requires:
-- ZC_SIGNAL_PEER: authenticated Tailnet IPv4 for SSH only.
-- ZC_SIGNAL_SSH_HOST: existing trusted SSH configuration alias for that receiver; the Tailnet IP remains the explicit HostName override.
-- ZC_ICE_BIND and ZC_PEER_ICE_BIND: explicit RFC1918 IPv4 addresses.
-- ZC_STUN: explicitly chosen non-Tailnet IPv4:port.
-- ZC_PEER_RECEIVER: absolute path of pinned flestr-receiver on receiver host.
-- ZC_KEY_FILE and ZC_PEER_KEY_FILE: private/public Noise key files.
+Required existing environment:
+- ZC_SIGNAL_PEER: Tailnet IPv4, SSH only
+- ZC_SIGNAL_SSH_HOST: trusted SSH config alias
+- ZC_ICE_BIND / ZC_PEER_ICE_BIND: explicit RFC1918 binds
+- ZC_STUN: non-Tailnet IPv4:port
+- ZC_PEER_RECEIVER: absolute path of the pinned receiver executable on neko7
+- ZC_KEY_FILE / ZC_PEER_KEY_FILE: local private / peer public Noise keys
 
-The receiver reads local.key and peer.pub from ~/.local/share/splitcast-zero.
-Use the existing trusted SSH host keys. The foreground diagnostic starts one
-stream-copy recorder on the receiver host (requires python3 and ffmpeg in PATH).
-The pinned receiver chooses an ephemeral loopback NUT port. No public listener, persistent activation or
-ordinary gameplay.
+Remote keys remain in ~/.local/share/splitcast-zero/{local.key,peer.pub}.
+The receiver host needs python3, ffmpeg, and ffprobe in its SSH PATH.
+No additional recorder command or fixed stream port is necessary.
 
-    ZC_ISOLATED_PROBE=1 LIBVA_DRIVER_NAME=iHD ./result-ice/bin/splitcast-zero run --diagnostic --seconds 30
+Use --loopback for an isolated sender/receiver diagnostic without WAN or recording.
+The explicit finite 3–180 s horizon sizes evidence and child lifetime; it is not
+an indefinite-production acceptance claim. Use a 35 s run for the first 30 s
+steady recording acceptance. A 180 s run supports sustained testing; physical
+performance, gameplay isolation and repeated acceptance still require evidence.
 
-The foreground CLI requests a cooperative sender stop on Ctrl+C or SIGTERM.
-It does not launch or terminate the game. It owns the remote diagnostic recorder.
-The game must already be running in its own process group with an authorized
-R10 capture epoch. Keep the existing 3–35 s diagnostic policy until sustained
-operation is independently verified.
+Sender: ZC_EVIDENCE_ROOT or ~/.local/state/splitcast-zero/runs/<run-id>/
+  capture/launcher.log, capture/proxy.log
+  sender/events.jsonl, sender/journal-receipt.json, sender/session-status.json
+  remote-evidence.tar, remote-evidence.json
+Receiver: ~/.local/share/splitcast-zero/runs/<run-id>/
+  receiver/receiver.log, receiver/receiver.stderr.log, receiver/receiver-playout.jsonl
+  recorder/recording.mkv, recorder/recorder-receipt.json, recorder/recorder.stderr.log
 
-The sender announces a random run ID and evidence directory. Receiver logs
-are now under `~/.local/share/splitcast-zero/runs/<run-id>/receiver/` on the
-receiver host; the same ID is used as the ICE signaling room. Existing keys
-remain in `~/.local/share/splitcast-zero/`. The foreground remote CLI selects an ephemeral loopback output port and verifies
-that the owned ffmpeg process has an established TCP connection before sender
-startup. The recorder writes its MKV, log and scoped receipt under
-runs/<run-id>/recorder/. The legacy ignored hardware test still uses 4570
-with a manually attached consumer. Do not reuse a run directory or collect
-stale root-level receiver logs.
-
-The sender writes `session-status.json` beside its journal. Its diagnostic
-result is not a whole-session receipt. Receiver process exit, receiver
-playout, recorder flush and sender observation are separate obligations.
-Unknown obligations remain open even when a sender diagnostic passes.
-
-`isolated_vaapi_managed_probe` is the independent managed loopback scenario
-with no WAN. The old `zero-encoding-probes` package/binary aliases the Native
-ICE scenario for existing operator scripts; use the explicit new names.
-
-Acceptance requires a 30 s clean decoded recording, synchronized VPP >0,
-released NV12 pool 2/2, authenticated receiver drain and no quarantine.
-Collect actual receiver logs and recording; End ACK is not playout evidence.
-Verify bounded quarantine and gameplay forward progress in software first.
-Physical fault injection needs separate explicit authorization. Triple-Zero, physical failure isolation and BO
-reclamation remain open. [Prior adapter evidence](../../research/flestr-baseline.md).
+The recording remains on the receiver. Decode and digest verification occur
+there; only the bounded metadata and logs cross SSH after capture disarm.
+CLI zero exit requires every applicable session obligation. It does not certify
+P1–P6, changed image content, Triple-Zero or physical latency. Inspect the
+actual recording and correlate journal/receiver evidence for those gates.

@@ -15,7 +15,6 @@ use std::{
 };
 
 const CHANNEL_CAPACITY: usize = 1024;
-const RECORD_LIMIT: u64 = 32_768;
 const MAX_LINE_BYTES: usize = 1024;
 
 #[derive(Clone, Copy, Debug)]
@@ -118,7 +117,7 @@ pub(crate) struct Journal {
 }
 
 impl Journal {
-    pub(crate) fn open_default() -> Result<Self> {
+    pub(crate) fn open_default(limit:u64) -> Result<Self> {
         let root = match std::env::var_os("ZC_EVIDENCE_ROOT") {
             Some(path) => PathBuf::from(path),
             None => {
@@ -129,7 +128,7 @@ impl Journal {
                 state.join("splitcast-zero/runs")
             }
         };
-        Self::open(&root, CHANNEL_CAPACITY, RECORD_LIMIT)
+        Self::open(&root, CHANNEL_CAPACITY, limit)
     }
 
     fn open(root: &Path, capacity: usize, limit: u64) -> Result<Self> {
@@ -195,7 +194,10 @@ impl Journal {
         file.write_all(b"\n")?;
         file.sync_all()?;
         fs::rename(&pending, &final_path)?;
-        File::open(&dir)?.sync_all()?;
+        if let Err(error) = File::open(&dir).and_then(|d| d.sync_all()) {
+            let _ = fs::remove_file(&final_path);
+            return Err(error).context("sender receipt visibility not durable");
+        }
         Ok(())
     }
 }
@@ -208,7 +210,10 @@ pub(crate) fn write_status(dir: &Path, status: &Value) -> Result<()> {
     file.write_all(b"\n")?;
     file.sync_all()?;
     fs::rename(&pending, &final_path)?;
-    File::open(dir)?.sync_all()?;
+    if let Err(error) = File::open(dir).and_then(|d| d.sync_all()) {
+        let _ = fs::remove_file(&final_path);
+        return Err(error).context("session status visibility not durable");
+    }
     Ok(())
 }
 

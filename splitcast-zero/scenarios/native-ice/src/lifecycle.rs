@@ -38,6 +38,8 @@ pub(crate) struct Completion {
     pub receiver_playout: Proof,
     pub recorder_flush: Proof,
     pub observer: Proof,
+    pub authorization_released: Proof,
+    pub recording_verified: Proof,
 }
 
 impl Completion {
@@ -48,12 +50,14 @@ impl Completion {
             receiver_playout: Proof::Unknown,
             recorder_flush: if remote { Proof::Unknown } else { Proof::NotApplicable },
             observer: Proof::Unknown,
+            authorization_released: Proof::Unknown,
+            recording_verified: if remote { Proof::Unknown } else { Proof::NotApplicable },
         }
     }
 
     fn complete(&self) -> bool {
         [self.source_sealed, self.sender_end, self.gpu_pool, self.receiver_exit,
-            self.receiver_playout, self.recorder_flush, self.observer].into_iter()
+            self.receiver_playout, self.recorder_flush, self.observer, self.authorization_released, self.recording_verified].into_iter()
             .all(|p| matches!(p, Proof::Verified | Proof::NotApplicable))
     }
 }
@@ -67,6 +71,10 @@ pub(crate) struct Session {
 impl Session {
     pub(crate) fn new(remote: bool) -> Self {
         Self { phase: Phase::Startup, stop: None, completion: Completion::new(remote) }
+    }
+
+    pub(crate) fn note_operator_stop(&mut self) {
+        if self.phase == Phase::Startup { self.stop.get_or_insert(StopReason::OperatorRequested); }
     }
 
     pub(crate) fn cancel_startup(&mut self) {
@@ -128,6 +136,8 @@ impl Session {
                 "receiver_playout": format!("{:?}", c.receiver_playout),
                 "recorder_flush": format!("{:?}", c.recorder_flush),
                 "observer": format!("{:?}", c.observer),
+                "authorization_released": format!("{:?}", c.authorization_released),
+                "recording_verified": format!("{:?}", c.recording_verified),
             }
         })
     }

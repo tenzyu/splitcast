@@ -15,7 +15,7 @@ No service registration, nixfiles activation, public listener or fallback.
 | adapters/obs | OBS import/cache/render and final read fence | `nix build .#zero-obs-plugin` |
 | adapters/flestr | same-display VAAPI/QSV provider and bounded NV12 pool | `nix build .#zero-encoder-probes` |
 | scenarios/osu-lazer | game selection, launch, authorization and diagnostic environment | `nix build .#zero-capture-launcher` |
-| scenarios/native-ice | managed sender, end-to-end gates | `nix build .#zero-native-ice-probes` |
+| scenarios/native-ice | managed sender, end-to-end gates | `nix build .#splitcast-zero` |
 | verification | dependency rules and diagnostic evidence joins | `python3 splitcast-zero/verification/check-boundaries.py` |
 | research | historical experiments and evidence; never a runtime dependency | [capture evidence](research/capture/README.md) |
 

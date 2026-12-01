@@ -15,8 +15,9 @@ let
     case "''${1:-}" in
       "") exec ${final.bash}/bin/bash ${source}/launch.sh auto ;;
       --stop) exec ${final.bash}/bin/bash ${source}/launch.sh stop ;;
+      --managed) exec ${final.bash}/bin/bash ${source}/launch.sh managed ;;
       --diagnostic) exec ${final.bash}/bin/bash ${source}/launch.sh session ;;
-      *) echo "usage: osu-lazer-capture [--stop|--diagnostic]" >&2; exit 2 ;;
+      *) echo "usage: osu-lazer-capture [--stop|--diagnostic|--managed]" >&2; exit 2 ;;
     esac
   '';
   desktop = final.makeDesktopItem {

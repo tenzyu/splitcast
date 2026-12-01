@@ -12,22 +12,23 @@ pub(crate) struct Recorder {
     child: Child,
     lines: Receiver<String>,
     run_id: String,
+    max_bytes: u64,
 }
 
 impl Recorder {
-    pub(crate) fn start(ssh: &SshPeer, run_id: &str, seconds: u64) -> Result<Self> {
+    pub(crate) fn start(ssh: &SshPeer, run_id: &str, seconds: u64, max_bytes:u64) -> Result<Self> {
         ensure!(run_id.len()==32 && run_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             "invalid recorder run identity");
         let script = include_str!("record-receiver.py");
-        let command = format!("python3 -u -c '{}' {run_id} {seconds}", script.replace('\'', "'\\''"));
+        let command = format!("python3 -u -c '{}' {run_id} {seconds} {max_bytes}", script.replace('\'', "'\\''"));
         let child = ssh.command(&command).stdin(Stdio::piped()).stdout(Stdio::piped())
             .stderr(Stdio::inherit()).spawn()?;
-        let mut recorder = Self::from_child(child, run_id)?;
+        let mut recorder = Self::from_child(child, run_id, max_bytes)?;
         recorder.ready(Duration::from_secs(15))?;
         Ok(recorder)
     }
 
-    fn from_child(mut child: Child, run_id: &str) -> Result<Self> {
+    fn from_child(mut child: Child, run_id: &str, max_bytes:u64) -> Result<Self> {
         let stdout = child.stdout.take().context("missing recorder control stdout")?;
         let (tx, lines) = mpsc::sync_channel(2);
         thread::spawn(move || {
@@ -42,7 +43,7 @@ impl Recorder {
                 }
             }
         });
-        Ok(Self { child, lines, run_id: run_id.to_owned() })
+        Ok(Self { child, lines, run_id: run_id.to_owned(), max_bytes })
     }
 
     fn ready(&mut self, timeout: Duration) -> Result<()> {
@@ -62,7 +63,7 @@ impl Recorder {
         ensure!(parts.len()==4 && parts[0]=="ZC_RECORDER_FLUSHED" && parts[1]==self.run_id,
             "invalid recorder receipt identity");
         let bytes: u64 = parts[2].parse()?;
-        ensure!((1..=128*1024*1024).contains(&bytes) && parts[3].len()==64 &&
+        ensure!((1..=self.max_bytes).contains(&bytes) && parts[3].len()==64 &&
             parts[3].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             "invalid recorder receipt metadata");
         println!("{line}");
@@ -105,7 +106,7 @@ mod tests {
             let child=Command::new("bash").args(["-c",
                 "printf 'ZC_RECORDER_READY test\\n'; read -r _; printf '%s\\n' \"$1\"",
                 "--",marker]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-            let mut recorder=Recorder::from_child(child,"test")?;
+            let mut recorder=Recorder::from_child(child,"test",128*1024*1024)?;
             recorder.ready(Duration::from_secs(2))?;
             recorder.child.stdin.as_mut().unwrap().write_all(b"finish\n")?;
             assert_eq!(recorder.finish().is_ok(), expected);

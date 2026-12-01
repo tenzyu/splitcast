@@ -48,7 +48,7 @@ class RecorderTests(unittest.TestCase):
         with patch.object(recorder, "check_control"), patch.object(
             recorder, "tcp_connected", return_value=True
         ):
-            return recorder.run(self.run_id, 3, self.root, self.fake(code))
+            return recorder.run(self.run_id, 3, self.root, self.fake(code), 128*1024*1024)
 
     def test_real_child_receipt(self):
         receipt = self.run_fake(
@@ -75,7 +75,7 @@ class RecorderTests(unittest.TestCase):
             recorder, "tcp_connected", return_value=True
         ):
             with self.assertRaisesRegex(RuntimeError, "control lost"):
-                recorder.run(self.run_id, 3, self.root, path)
+                recorder.run(self.run_id, 3, self.root, path, 128*1024*1024)
         self.assertFalse((self.session / "recorder/recorder-receipt.json").exists())
 
     def test_socket_authority(self):
@@ -94,7 +94,7 @@ class RecorderTests(unittest.TestCase):
     def test_duplicate_directory_reject(self):
         (self.session / "recorder").mkdir()
         with self.assertRaises(FileExistsError):
-            recorder.run(self.run_id, 3, self.root, self.fake("pass"))
+            recorder.run(self.run_id, 3, self.root, self.fake("pass"), 128*1024*1024)
 
     def test_real_ffmpeg_nut_stream_copy(self):
         required = os.environ.get("ZC_REQUIRE_RECORDER_TCP") == "1"
@@ -118,10 +118,11 @@ class RecorderTests(unittest.TestCase):
                 ffmpeg, "-hide_banner", "-loglevel", "error",
                 "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=10",
                 "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
-                "-t", "1", "-c:v", "mpeg4", "-c:a", "pcm_s16le", "-f", "nut", "pipe:1"
+                "-t", "1", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                "-c:a", "pcm_s16le", "-f", "nut", "pipe:1"
             ], timeout=15)
             with subprocess.Popen(
-                [sys.executable, "-u", str(SCRIPT), self.run_id, "3"],
+                [sys.executable, "-u", str(SCRIPT), self.run_id, "3", str(128*1024*1024)],
                 env={**os.environ, "HOME": str(self.home)},
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             ) as child:
@@ -158,6 +159,25 @@ class RecorderTests(unittest.TestCase):
             self.assertEqual({s["codec_type"] for s in streams}, {"video", "audio"})
             subprocess.run([ffmpeg, "-v", "error", "-xerror", "-i", str(output),
                             "-f", "null", "-"], check=True, timeout=10)
+            # Real ffmpeg output, actual independent decode and hash on the
+            # receiver, archive transfer format and local verifier. Receiver
+            # terminal/playout rows here are fixtures, not native ICE evidence.
+            (self.session / "receiver/receiver.log").write_text(json.dumps({"session": {
+                "stream": "Ended", "issues": {"start_rejection": None, "end_rejection": None}
+            }})+"\n")
+            (self.session / "receiver/receiver-playout.jsonl").write_text('{"stream":"Video","kind":"frame"}\n')
+            bundle = SCRIPT.with_name("bundle.py")
+            archive = self.home / "remote.tar"
+            with archive.open("wb") as f:
+                subprocess.run([sys.executable, str(bundle), "archive", self.run_id, "decode"],
+                               env={**os.environ, "HOME": str(self.home)}, stdout=f, check=True, timeout=30)
+            report = json.loads(subprocess.check_output(
+                [sys.executable, str(bundle), "verify", self.run_id, str(archive)], timeout=10))
+            self.assertTrue(report["receiver_playout"], report)
+            self.assertTrue(report["recording_verified"], report)
+            self.assertEqual(report["recording"]["video_frames"], 10)
+            self.assertNotIn("recorder/recording.mkv", report["files"])
+
 
 
 if __name__ == "__main__":

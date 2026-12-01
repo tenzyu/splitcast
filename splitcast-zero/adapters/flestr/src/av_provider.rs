@@ -70,31 +70,31 @@ pub struct NativeTiming {
 }
 
 pub struct NativeTimingAudit {
-    records: Mutex<Vec<NativeTiming>>,
-    limit: usize,
+    tx: std::sync::mpsc::SyncSender<NativeTiming>,
+    rx: Mutex<std::sync::mpsc::Receiver<NativeTiming>>,
     dropped: AtomicUsize,
 }
 impl NativeTimingAudit {
-    pub fn new(limit: usize) -> Self {
-        Self { records: Mutex::new(Vec::with_capacity(limit)), limit, dropped: AtomicUsize::new(0) }
+    pub fn new(capacity: usize) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(capacity);
+        Self { tx, rx: Mutex::new(rx), dropped: AtomicUsize::new(0) }
     }
 
     fn record(&self, timing: NativeTiming) {
-        // Never wait for a diagnostic reader or allocate in the encoder callback.
-        if let Ok(mut records) = self.records.try_lock() {
-            if records.len() < self.limit {
-                records.push(timing);
-                return;
-            }
+        // The encoder never waits for the observer or storage.
+        if self.tx.try_send(timing).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
-        self.dropped.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Call only after sender close; a nonzero drop count invalidates the trace.
-    pub fn snapshot(&self) -> Result<(Vec<NativeTiming>, usize)> {
-        let records = self.records.lock().map_err(|_| anyhow::anyhow!("native timing audit poisoned"))?;
-        Ok((records.clone(), self.dropped.load(Ordering::Relaxed)))
+    /// Drain a bounded batch, without holding a lock on the producer.
+    pub fn drain(&self, mut consume: impl FnMut(NativeTiming)) -> Result<()> {
+        let rx = self.rx.lock().map_err(|_| anyhow::anyhow!("native timing receiver poisoned"))?;
+        for timing in rx.try_iter().take(1024) { consume(timing); }
+        Ok(())
     }
+
+    pub fn dropped(&self) -> usize { self.dropped.load(Ordering::Relaxed) }
 }
 
 pub(super) fn provider(display: Arc<IntelVaDisplay>, adaptive: bool,
@@ -329,10 +329,12 @@ mod timing_tests {
             recreated:false, requested_bps:1, applied_bps:1 };
         audit.record(record);
         audit.record(NativeTiming { tick:8, ..record });
-        let held=audit.records.lock().unwrap();
+        let held=audit.rx.lock().unwrap();
         audit.record(NativeTiming { tick:9, ..record });
         drop(held);
-        let (records,dropped)=audit.snapshot().unwrap();
+        let mut records = Vec::new();
+        audit.drain(|r| records.push(r)).unwrap();
+        let dropped=audit.dropped();
         assert_eq!(records.len(),1);
         assert_eq!(records[0].tick,7);
         assert_eq!(dropped,2);

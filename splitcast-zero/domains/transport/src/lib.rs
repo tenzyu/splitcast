@@ -113,7 +113,7 @@ impl SshPeer {
     }
 }
 
-pub fn connect(ssh: &SshPeer, run_id: &str, stream_port: u16) -> Result<(Driver, PeerKeys, ReceiverProcess)> {
+pub fn connect(ssh: &SshPeer, run_id: &str, stream_port: u16, lifetime_seconds: u64) -> Result<(Driver, PeerKeys, ReceiverProcess)> {
     ensure!(valid_run_id(run_id), "invalid run identity");
     let local: Ipv4Addr = std::env::var("ZC_ICE_BIND").context("ZC_ICE_BIND required")?.parse()?;
     let peer: Ipv4Addr = std::env::var("ZC_PEER_ICE_BIND").context("ZC_PEER_ICE_BIND required")?.parse()?;
@@ -135,7 +135,7 @@ pub fn connect(ssh: &SshPeer, run_id: &str, stream_port: u16) -> Result<(Driver,
     let binary = std::env::var("ZC_PEER_RECEIVER").unwrap_or_default();
     ensure!(binary.is_empty() || std::path::Path::new(&binary).is_absolute(),
         "ZC_PEER_RECEIVER must be an absolute path on the receiver host");
-    let command = format!("bash -c '{}' -- {room} {peer} {stun} '{}' {stream_port}",
+    let command = format!("bash -c '{}' -- {room} {peer} {stun} '{}' {stream_port} {lifetime_seconds}",
         script.replace('\'', "'\\''"), binary.replace('\'', "'\\''"));
     let mut receiver = ReceiverProcess(ssh.command(&command)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?);

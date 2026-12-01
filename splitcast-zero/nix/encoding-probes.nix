@@ -1,4 +1,4 @@
-{ lib, rustPlatform, pkg-config, jq, makeWrapper, libva, libdrm, libvpl, ffmpeg, openssh, probeKind ? "native-ice" }:
+{ lib, rustPlatform, pkg-config, jq, makeWrapper, libva, libdrm, libvpl, ffmpeg, openssh, python3, captureLauncher ? null, probeKind ? "native-ice" }:
 let
   root = ../.;
   lease = ../domains/capture/lease;
@@ -76,17 +76,18 @@ in rustPlatform.buildRustPackage {
   '';
   installPhase = ''
     runHook preInstall
+    ${lib.optionalString (probeKind != "native-ice") ''
     install -Dm755 "$(cat probe-executables)" "$out/bin/${spec.binary}"
     wrapProgram "$out/bin/${spec.binary}" \
       --prefix PATH : ${lib.makeBinPath [openssh]} ${lib.optionalString spec.gpu ''
         --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [libva libdrm libvpl]} \
         --suffix LD_LIBRARY_PATH : /run/opengl-driver/lib \
         --set-default LIBVA_DRIVERS_PATH /run/opengl-driver/lib/dri''}
+    ''}
     ${lib.optionalString (probeKind == "native-ice") ''
-      ln -s zero-native-ice-probes "$out/bin/zero-encoding-probes"
       install -Dm755 "$(cat cli-executables)" "$out/bin/splitcast-zero"
       wrapProgram "$out/bin/splitcast-zero" \
-        --prefix PATH : ${lib.makeBinPath [openssh]} \
+        --prefix PATH : ${lib.makeBinPath [openssh python3 captureLauncher]} \
         --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [libva libdrm libvpl]} \
         --suffix LD_LIBRARY_PATH : /run/opengl-driver/lib \
         --set-default LIBVA_DRIVERS_PATH /run/opengl-driver/lib/dri
@@ -95,7 +96,7 @@ in rustPlatform.buildRustPackage {
   '';
   meta = {
     description = "Splitcast Zero ${probeKind} diagnostic harness";
-    mainProgram = spec.binary;
+    mainProgram = if probeKind == "native-ice" then "splitcast-zero" else spec.binary;
     platforms = ["x86_64-linux"];
   };
 }

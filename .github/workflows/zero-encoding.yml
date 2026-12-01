@@ -85,7 +85,7 @@ jobs:
           - owner: transport
             installables: .#flestr .#zero-transport-probes
           - owner: integration
-            installables: .#zero-native-ice-probes
+            installables: .#splitcast-zero
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
