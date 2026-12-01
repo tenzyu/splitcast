@@ -95,6 +95,37 @@ fn diagnostic_audit_preserves_nonadmitted_tick_identity() {
         (9,LiveEncodeOutcome::Failed),
     ]);
 }
+const TRACE_LIMIT:usize=4096;
+
+#[derive(Debug)]
+enum AttemptOutcome {
+    Published { capture_id:u64, generation:u64, vpp_ns:u64 },
+    NoOffer,
+    PoolBusy,
+    InputFull,
+}
+struct AttemptTiming {
+    tick:u64,
+    started:Instant,
+    finished:Instant,
+    due:Option<Instant>,
+    outcome:AttemptOutcome,
+}
+fn retain_attempt(records:&mut Vec<AttemptTiming>, record:AttemptTiming) {
+    if records.len()<TRACE_LIMIT { records.push(record); }
+}
+#[test]
+fn attempt_trace_is_bounded() {
+    let mut records=Vec::with_capacity(TRACE_LIMIT);
+    let now=Instant::now();
+    for tick in 0..=TRACE_LIMIT as u64 {
+        retain_attempt(&mut records,AttemptTiming { tick,started:now,finished:now,due:None,
+            outcome:AttemptOutcome::PoolBusy });
+    }
+    assert_eq!(records.len(),TRACE_LIMIT);
+    assert_eq!(records.last().unwrap().tick,TRACE_LIMIT as u64-1);
+}
+
 fn percentiles(mut values:Vec<u64>)->(u64,u64,u64) {
     values.sort_unstable();
     if values.is_empty(){return (0,0,0)}
@@ -133,7 +164,7 @@ fn managed_probe(remote:bool) -> Result<()> {
     let layout=VideoLayout::new(VISIBLE.0,VISIBLE.1,FrameRate::new(60,1)?)?;
     let seconds=std::env::var("ZC_MANAGED_SECONDS").unwrap_or_else(|_|"3".into()).parse::<u64>()?;
     ensure!((3..=35).contains(&seconds),"diagnostic duration must be 3..35 seconds");
-    let native_timing=Arc::new(av_provider::NativeTimingAudit::new(4096));
+    let native_timing=Arc::new(av_provider::NativeTimingAudit::new(TRACE_LIMIT));
     source.set_native_timing_audit(native_timing.clone());
     let sink=Counter::default();
     let (sender,sender_keys,rx,mut remote_receiver)=if remote {
@@ -179,6 +210,7 @@ fn managed_probe(remote:bool) -> Result<()> {
     let mut audit=Audit::default();
     let mut vpp_times=Vec::new();
     let mut request_times=Vec::new();
+    let mut attempt_records=Vec::with_capacity(TRACE_LIMIT);
     let (mut budget_late,mut publish_late)=(0,0);
     let result=(||->Result<()> {
         loop {
@@ -198,21 +230,21 @@ fn managed_probe(remote:bool) -> Result<()> {
                     let started=Instant::now();
                     let due=clock.video_due(b.tick);
                     budget_late+=usize::from(due.is_some_and(|d|started>=d));
-                    match source.update(&mut video,&handle,b.tick,
-                        now_ns()+6_000_000)? {
+                    let update=source.update(&mut video,&handle,b.tick,now_ns()+6_000_000)?;
+                    let finished=Instant::now();
+                    let outcome=match update {
                         Update::Published{frame,capture_id,vpp_ns}=>{
                             published+=1;
-                            let finished=Instant::now();
                             vpp_times.push(vpp_ns);
                             request_times.push(finished.duration_since(started).as_nanos().min(u128::from(u64::MAX)) as u64);
                             publish_late+=usize::from(due.is_some_and(|d|finished>=d));
-                            if verbose { println!("MANAGED_UPDATE tick={} capture_id={capture_id} generation={} vpp_ns={vpp_ns} sender_us={}",
-                                b.tick,frame.generation,clock.sender_time_us(finished)); }
+                            AttemptOutcome::Published{capture_id,generation:frame.generation,vpp_ns}
                         }
-                        Update::NoOffer=>misses+=1,
-                        Update::PoolBusy=>busy+=1,
-                        Update::InputFull=>full+=1,
-                    }
+                        Update::NoOffer=>{ misses+=1; AttemptOutcome::NoOffer }
+                        Update::PoolBusy=>{ busy+=1; AttemptOutcome::PoolBusy }
+                        Update::InputFull=>{ full+=1; AttemptOutcome::InputFull }
+                    };
+                    retain_attempt(&mut attempt_records,AttemptTiming { tick:b.tick,started,finished,due,outcome });
                 }
             }
             // Wake on upstream budget change. Timeout exists solely for
@@ -259,6 +291,19 @@ fn managed_probe(remote:bool) -> Result<()> {
     for (tick,outcome) in &audit.nonadmitted {
         println!("MANAGED_NONADMITTED tick={tick} outcome={outcome:?}");
     }
+    let attempt_dropped=attempts-attempt_records.len();
+    println!("MANAGED_ATTEMPT_TIMING records={} dropped={attempt_dropped}",attempt_records.len());
+    for a in &attempt_records {
+        let due=a.due.map(|d|clock.sender_time_us(d));
+        println!("MANAGED_ATTEMPT tick={} start_us={} finish_us={} due_us={due:?} outcome={:?}",
+            a.tick,clock.sender_time_us(a.started),clock.sender_time_us(a.finished),a.outcome);
+        if verbose {
+            if let AttemptOutcome::Published{capture_id,generation,vpp_ns}=&a.outcome {
+                println!("MANAGED_UPDATE tick={} capture_id={capture_id} generation={generation} vpp_ns={vpp_ns} sender_us={}",
+                    a.tick,clock.sender_time_us(a.finished));
+            }
+        }
+    }
     let (native_records,native_dropped)=native_timing.snapshot()?;
     println!("MANAGED_NATIVE_TIMING records={} dropped={native_dropped}",native_records.len());
     for r in native_records {
@@ -270,7 +315,7 @@ fn managed_probe(remote:bool) -> Result<()> {
     ensure!(epoch.is_current(),"source epoch changed");
     ensure!(source.pool_released(),
         "pool not released after managed close");
-    ensure!(native_dropped==0,"native timing audit incomplete");
+    ensure!(native_dropped==0 && attempt_dropped==0,"diagnostic timing audit incomplete");
     ensure!(events.dropped()==0 && audit.failed==0 && r.nonmonotonic==0,
         "audit loss, encoder failure or nonmonotonic receiver timestamps");
     ensure!(tx_report.wire_end==WireEndOutcome::Acknowledged
