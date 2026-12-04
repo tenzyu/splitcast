@@ -39,9 +39,9 @@ else
 fi
 set +e
 if [[ "$mode" == session || "$mode" == auto ]]; then
-    "$proxy" "$dir/socket" "$dir/ARM" >"$work/proxy.log" 2>&1 &
+    "$proxy" "$dir/socket" "$dir/ARM" "osu!" bash "$PWD/producer.sh" >"$work/proxy.log" 2>&1 &
 else
-    "$proxy" "$dir/socket" "$dir/ARM" > >(tee "$work/proxy.log") 2>&1 &
+    "$proxy" "$dir/socket" "$dir/ARM" "osu!" bash "$PWD/producer.sh" > >(tee "$work/proxy.log") 2>&1 &
 fi
 pid=$!
 if [[ "$mode" == session ]]; then

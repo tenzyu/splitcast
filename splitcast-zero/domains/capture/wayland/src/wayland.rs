@@ -1,7 +1,7 @@
 //! Wayland protocol adapter. It establishes eligibility and retires ownership
 //! before forwarding release; it does not select consumer deadlines or import textures.
 use std::{cell::RefCell, fs::File, os::{fd::OwnedFd, unix::fs::MetadataExt}, rc::{Rc, Weak}};
-use crate::authority::{Allocation, Shared, APP, Key};
+use crate::authority::{Allocation, Shared, Key};
 use wl_proxy::{object::{Object,ObjectCoreApi,ObjectRcUtils,ObjectUtils}, protocols::{ObjectInterface,
     wayland::{wl_display::{WlDisplay,WlDisplayHandler},wl_registry::{WlRegistry,WlRegistryHandler},wl_compositor::{WlCompositor,WlCompositorHandler},wl_surface::{WlSurface,WlSurfaceHandler},wl_buffer::{WlBuffer,WlBufferHandler},wl_callback::WlCallback},
     linux_dmabuf_v1::{zwp_linux_dmabuf_v1::{ZwpLinuxDmabufV1,ZwpLinuxDmabufV1Handler},zwp_linux_buffer_params_v1::{ZwpLinuxBufferParamsV1,ZwpLinuxBufferParamsV1Handler,ZwpLinuxBufferParamsV1Flags}},
@@ -52,7 +52,7 @@ impl WlSurfaceHandler for Surface {
             self.role.borrow_mut().active = pending.is_some();
             let (token, selected) = {
                 let r = self.role.borrow();
-                (r.token, r.active && r.toplevel && r.app == APP)
+                (r.token, r.active && r.toplevel && r.app == self.shared.app())
             };
             if let Some(buffer) = pending {
                 if let Ok(mut b) = buffer.try_get_handler_mut::<Buffer>() {
@@ -102,7 +102,7 @@ impl XdgToplevelHandler for Toplevel {
             self.0.source_lost(role.token);
         }
         role.app = app_id.to_owned();
-        self.0.track_toplevel(role.token, role.toplevel && role.app == APP);
+        self.0.track_toplevel(role.token, role.toplevel && role.app == self.0.app());
         eprintln!("OBSERVED_APP_ID {app_id:?}");
         slf.send_set_app_id(app_id);
     }

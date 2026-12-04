@@ -1,6 +1,7 @@
 { lib, runCommand, gcc, python3, ffmpeg, bash, coreutils
-, captureProxy, obsPlugin, captureLauncher }:
+, captureProxy, captureLease, obsPlugin, captureLauncher }:
 assert captureProxy.version == obsPlugin.version;
+assert captureProxy.version == captureLease.version;
 assert lib.getVersion captureLauncher == captureProxy.version;
 runCommand "splitcast-zero-capture-check-${captureProxy.version}" {
   nativeBuildInputs = [ gcc python3 ffmpeg bash coreutils ];
@@ -17,6 +18,7 @@ runCommand "splitcast-zero-capture-check-${captureProxy.version}" {
   done
   python3 -m unittest discover -s scenarios/osu-lazer/tests -p 'test_*.py'
   python3 -m unittest discover -s verification/tests -p 'test_*.py'
+  test -x ${captureLease}/bin/probe
   test -x ${captureProxy}/bin/zc-obs-proxy
   test -f ${obsPlugin}/lib/obs-plugins/splitcast-zero-obs.so
   test -x ${captureLauncher}/bin/osu-lazer-capture

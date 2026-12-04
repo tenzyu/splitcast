@@ -2,6 +2,7 @@ final: prev:
 let
   source = ../scenarios/osu-lazer;
   proxy = final.callPackage ../domains/capture/wayland/proxy.nix {};
+  lease = final.callPackage ./capture-lease.nix {};
   plugin = final.callPackage ../adapters/obs/plugin.nix {};
   launcher = final.writeShellScriptBin "osu-lazer-capture" ''
     export PATH="${final.lib.makeBinPath [ final.coreutils final.bash ]}:$PATH"
@@ -30,9 +31,10 @@ let
   };
 in {
   splitcast-zero-obs-proxy = proxy;
+  splitcast-zero-capture-lease = lease;
   obs-studio-plugins = prev.obs-studio-plugins // { splitcast-zero = plugin; };
   osu-lazer-capture = final.symlinkJoin {
-    name = "osu-lazer-capture-0.1.3";
+    name = "osu-lazer-capture-0.1.4";
     paths = [ launcher desktop ];
     meta.mainProgram = "osu-lazer-capture";
   };

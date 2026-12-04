@@ -1,7 +1,7 @@
 { stdenv, lib, obs-studio, pkg-config, libglvnd, simde }:
 stdenv.mkDerivation {
   pname = "splitcast-zero-obs";
-  version = "0.1.3";
+  version = "0.1.4";
   src = lib.fileset.toSource {
     root = ../..;
     fileset = lib.fileset.unions [

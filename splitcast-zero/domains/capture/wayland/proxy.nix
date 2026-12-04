@@ -1,7 +1,7 @@
 { lib, rustPlatform }:
 rustPlatform.buildRustPackage {
   pname = "splitcast-zero-obs-proxy";
-  version = "0.1.3";
+  version = "0.1.4";
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [

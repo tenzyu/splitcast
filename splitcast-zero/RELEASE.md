@@ -1,26 +1,64 @@
-# Splitcast Zero 0.1.3 — separate capture source ownership
+# Splitcast Zero 0.1.4 — independent capture update
 
-This update extracts the structural portion of Draft #31. It moves the C
-lease protocol and broker, Wayland proxy, OBS adapter, osu! launcher,
-verification tools and historical research into separate source directories.
+This update extracts capture behavior from Draft #31 after the separate
+0.1.3 source reorganization. It contains the capture lease protocol/broker,
+Wayland producer boundary and existing OBS adapter. Encoding, flestr,
+media transport and managed recording/session integration remain in Draft.
 
-The v0.1.2 runtime implementation is preserved: capture admission and
-completion, process authorization, source recovery, failure handling,
-two-argument proxy CLI and installed launcher behavior are unchanged.
-Only source paths, includes, build inputs, test entry points and release
-metadata change. The Rust lease client, synchronous completion negotiation,
-consumer quarantine, generic producer CLI and flestr integration are excluded.
+## Changes
 
-Nix consumers keep the same overlay and package names. The launcher,
-plugin and proxy all report package version 0.1.3. No host activation,
-recording or streaming is performed by this update.
+- Consumer completion failures stop capture and quarantine the original
+  allocation instead of immediately terminating the proxy. ARM/SOURCE are
+  revoked, BLOCKED prevents rearm and no release is fabricated.
+- Optional synchronous completion is negotiated explicitly. It admits one
+  exclusive original RGB lease; legacy flag-zero OBS clients retain their
+  fenced completion and two-pin behavior.
+- The independent Rust lease API tracks source epochs and separates offers,
+  begun reads and explicit completion. Its metadata-only probe and tests
+  build without encoding or flestr.
+- The proxy takes an app ID and producer command. The osu! scenario now
+  owns the existing game/Mesa policy in producer.sh. Installed launcher
+  entry points and graphics settings are preserved.
 
-The release workflow runs the relocated native, Rust and Python tests,
-builds the exact proxy/plugin/launcher and verifies the desktop entry before
-publishing. Real GPU/gameplay/resize/teardown acceptance remains separate;
-historical R10 success is not physical acceptance of this release.
+The direct proxy CLI is now:
 
-Source baseline: v0.1.2 (69f60ef0ac3588daca9c98f6bb6c416344315542) plus
-the release pipeline at 0119805795379485a18a7c4e0cbefda7d6ba9faf.
-Structural source: 9491937a920256352e6bb9ad764f09766eb2faa9, with its
-functional changes deliberately deferred to the next capture update.
+~~~text
+zc-obs-proxy private-socket arm-file app-id producer [args...]
+~~~
+
+The existing osu-lazer-capture desktop entry supplies those arguments.
+Nix consumers retain their existing overlay names; zero-capture-lease is
+also available as a standalone flake output. Proxy, plugin, launcher and
+lease package versions are 0.1.4.
+
+## Verification provenance
+
+On 2026-12-04 JST, the operator explicitly reported that the capture
+changes had also been verified on real hardware and authorized promotion.
+This records operator-reported verification. No raw log, source-specific
+measurement table or new numerical result was supplied in that confirmation.
+Historical R10/encoding measurements are not relabeled as this release's
+measurements.
+
+The release workflow runs native broker/protocol and OBS regressions,
+Rust lease and Wayland tests, launcher and evidence-tool tests, and exact
+Nix package builds. These software results are recorded separately from
+the operator's hardware report.
+
+Quarantine preserves safety by retaining an allocation without completion
+proof. It is not a universal guarantee about every GPU failure or pool
+configuration. Capture requires a new game session after quarantine.
+Producer protocol violations and deferred-release notification failure
+retain their existing safety stops.
+
+## Source and rollback
+
+Capture implementation: 200682b4d507be1f3c79989081786ae3608eb5ff, including
+the failure-isolation change at 5456af28b9250c45909213d38dab99a20f41f779.
+Producer separation and pre-managed launcher:
+9491937a920256352e6bb9ad764f09766eb2faa9.
+
+This release performs no host activation, recording or streaming.
+Roll back proxy, plugin and launcher together to the immutable 0.1.3
+release if needed. Managed launch/control-pipe behavior, tracing changes
+and unfinished flestr integration are not included.

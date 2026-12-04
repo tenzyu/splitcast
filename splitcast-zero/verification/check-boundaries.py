@@ -30,6 +30,6 @@ for path in (ROOT / "domains/capture").rglob("*"):
 for name in ("build.sh", "plugin.nix", "tests/run.sh"):
     content = (ROOT / "adapters/obs" / name).read_text()
     assert "lease_broker.c" not in content and "domains/encoding" not in content, name
-for path in [ROOT / "nix/overlay.nix", ROOT / "domains/capture/wayland/proxy.nix", ROOT / "adapters/obs/plugin.nix"]:
+for path in [ROOT / "nix/overlay.nix", ROOT / "nix/capture-lease.nix", ROOT / "domains/capture/wayland/proxy.nix", ROOT / "adapters/obs/plugin.nix"]:
     assert "research/" not in path.read_text(), f"research dependency in {path}"
 print("Stable capture boundary contract PASS")

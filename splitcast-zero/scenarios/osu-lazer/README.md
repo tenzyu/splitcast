@@ -1,10 +1,19 @@
 # osu! capture launcher
 
-The scenario owns the desktop launcher and the existing osu! capture policy.
-The stable osu-lazer-capture, --stop and --diagnostic entry points remain
-unchanged. Version 0.1.3 retains the original two-argument proxy invocation.
+The scenario owns game selection, launch and the existing Mesa policy.
+The installed osu-lazer-capture, --stop and --diagnostic entry points
+remain unchanged.
 
-Run the launcher regression tests from the repository root:
+The Wayland proxy accepts an explicit app ID and producer command.
+The launcher supplies osu! and producer.sh, which validates the isolated
+Mesa reserve or explicit stock-pool opt-in before executing osu-lazer.
+This moves game policy out of the generic proxy without changing the
+installed launcher's selected game or graphics settings.
+
+There is no managed-session mode in this capture release. Native ICE
+session ownership remains in the integration Draft.
+
+Run the scenario regression tests from the repository root:
 
 ~~~sh
 python3 -m unittest discover -s splitcast-zero/scenarios/osu-lazer/tests -p 'test_*.py'

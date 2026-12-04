@@ -30,13 +30,15 @@ jobs:
             bash splitcast-zero/domains/capture/lease/tests/run.sh
             bash splitcast-zero/adapters/obs/tests/run.sh
             bash -n splitcast-zero/scenarios/osu-lazer/launch.sh
+            bash -n splitcast-zero/scenarios/osu-lazer/producer.sh
+            cargo test --locked --offline --manifest-path splitcast-zero/domains/capture/lease/Cargo.toml
             python3 -m unittest discover -s splitcast-zero/scenarios/osu-lazer/tests -p "test_*.py"
             python3 -m unittest discover -s splitcast-zero/verification/tests -p "test_*.py"
             cargo metadata --locked --manifest-path splitcast-zero/domains/capture/wayland/Cargo.toml --format-version 1 > /dev/null
             cargo test --locked --manifest-path splitcast-zero/domains/capture/wayland/Cargo.toml'
       - name: Build proxy and exact-package OBS plugin
         run: |
-          nix build --impure --no-link --print-out-paths --expr 'let p = import (builtins.getFlake "github:NixOS/nixpkgs/f68407657ad294471eb4b2e65d193df26edf729f").outPath { system = "x86_64-linux"; overlays = [ (import ./splitcast-zero/nix/overlay.nix) ]; }; in [ p.splitcast-zero-obs-proxy p.obs-studio-plugins.splitcast-zero p.osu-lazer-capture ]'
+          nix build --impure --no-link --print-out-paths --expr 'let p = import (builtins.getFlake "github:NixOS/nixpkgs/f68407657ad294471eb4b2e65d193df26edf729f").outPath { system = "x86_64-linux"; overlays = [ (import ./splitcast-zero/nix/overlay.nix) ]; }; in [ p.splitcast-zero-obs-proxy p.splitcast-zero-capture-lease p.obs-studio-plugins.splitcast-zero p.osu-lazer-capture ]'
           launcher=$(nix build --impure --no-link --print-out-paths --expr 'let p = import (builtins.getFlake "github:NixOS/nixpkgs/f68407657ad294471eb4b2e65d193df26edf729f").outPath { system = "x86_64-linux"; overlays = [ (import ./splitcast-zero/nix/overlay.nix) ]; }; in p.osu-lazer-capture')
           test -x "$launcher/bin/osu-lazer-capture"
           grep -Fx 'Exec=osu-lazer-capture' "$launcher/share/applications/osu-lazer-capture.desktop"

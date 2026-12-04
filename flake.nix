@@ -23,6 +23,7 @@
       default = splitcast;
       inherit splitcast;
       zero-capture-proxy = zero.splitcast-zero-obs-proxy;
+      zero-capture-lease = zero.splitcast-zero-capture-lease;
       zero-obs-plugin = zero.obs-studio-plugins.splitcast-zero;
       zero-capture-launcher = zero.osu-lazer-capture;
       splitcast-rs-core = splitcast;
@@ -71,6 +72,7 @@
     checks.${system} = {
       zero-capture = pkgs.callPackage ./splitcast-zero/nix/checks.nix {
         captureProxy = zero.splitcast-zero-obs-proxy;
+        captureLease = zero.splitcast-zero-capture-lease;
         obsPlugin = zero.obs-studio-plugins.splitcast-zero;
         captureLauncher = zero.osu-lazer-capture;
       };

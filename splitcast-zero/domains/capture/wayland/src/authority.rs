@@ -17,7 +17,6 @@ unsafe extern "C" {
 }
 
 pub type Key = (u64, u64);
-pub const APP: &str = "osu!";
 
 #[derive(Default)]
 struct Selection {
@@ -30,6 +29,7 @@ struct Selection {
 struct Inner {
     _listener: OwnedFd,
     armed: PathBuf,
+    app: String,
     seq: AtomicU64,
     state: Mutex<Selection>,
 }
@@ -38,14 +38,15 @@ struct Inner {
 pub struct Shared(Arc<Inner>);
 
 impl Shared {
-    pub fn new(listener: OwnedFd, armed: PathBuf) -> Self {
+    pub fn new(listener: OwnedFd, armed: PathBuf, app: String) -> Self {
         let path = CString::new(armed.as_os_str().as_encoded_bytes()).expect("arm path");
         if unsafe { zc_broker_start(listener.as_raw_fd(), path.as_ptr()) } != 0 {
             eprintln!("BLOCKED: lease broker startup");
             exit(2);
         }
-        Self(Arc::new(Inner { _listener: listener, armed, seq: AtomicU64::new(1), state: Mutex::new(Selection::default()) }))
+        Self(Arc::new(Inner { _listener: listener, armed, app, seq: AtomicU64::new(1), state: Mutex::new(Selection::default()) }))
     }
+    pub fn app(&self) -> &str { &self.0.app }
     pub fn next(&self) -> u64 { self.0.seq.fetch_add(1, Ordering::Relaxed) }
     fn stop_locked(&self, state: &mut Selection, protocol: bool) {
         state.stopped = true;
@@ -114,17 +115,17 @@ impl Shared {
                     return None;
                 }
                 s.selected = Some(token);
-                eprintln!("SELECTED_SOURCE token={token} app={APP:?}");
+                eprintln!("SELECTED_SOURCE token={token} app={:?}", self.app());
             }
             _ => {}
         }
         let generation = self.next();
         let commit_ns = unsafe { zc_now_ns() };
-        if unsafe { zc_broker_publish(allocation.slot, generation, commit_ns) } < 0 {
-            eprintln!("FATAL reattach of leased allocation");
-            exit(1);
+        match unsafe { zc_broker_publish(allocation.slot, generation, commit_ns) } {
+            0 => Some(generation),
+            1 => { self.stop_locked(&mut s, false); None }
+            _ => { eprintln!("FATAL reattach of leased allocation"); exit(1); }
         }
-        Some(generation)
     }
     pub fn note_plane(&self, key: Key) -> bool {
         let mut s = self.0.state.lock().unwrap();
@@ -192,7 +193,7 @@ mod tests {
         let fd = unsafe { crate::zc_listen(path.as_ptr()) };
         assert!(fd >= 0);
         crate::deferred::init().unwrap();
-        let shared = Shared::new(unsafe { OwnedFd::from_raw_fd(fd) }, arm.clone());
+        let shared = Shared::new(unsafe { OwnedFd::from_raw_fd(fd) }, arm.clone(), "test.app".into());
         let file = fs::File::create(dir.join("bo")).unwrap();
         let meta = file.metadata().unwrap();
         let key = (meta.dev(), meta.ino());
