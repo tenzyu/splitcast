@@ -11,13 +11,14 @@ let
     export OSU_GRAPHICS_RENDERER=gl
     export OSU_GRAPHICS_SURFACE=OpenGL
     export ZC_ALLOW_STOCK_POOL=1
-    export ZC_TRACE=0
+    export ZC_TRACE="''${ZC_TRACE:-0}"
     export ZC_OBS_PROXY="${final.lib.getExe proxy}"
     case "''${1:-}" in
       "") exec ${final.bash}/bin/bash ${source}/launch.sh auto ;;
       --stop) exec ${final.bash}/bin/bash ${source}/launch.sh stop ;;
+      --managed) exec ${final.bash}/bin/bash ${source}/launch.sh managed ;;
       --diagnostic) exec ${final.bash}/bin/bash ${source}/launch.sh session ;;
-      *) echo "usage: osu-lazer-capture [--stop|--diagnostic]" >&2; exit 2 ;;
+      *) echo "usage: osu-lazer-capture [--stop|--diagnostic|--managed]" >&2; exit 2 ;;
     esac
   '';
   desktop = final.makeDesktopItem {

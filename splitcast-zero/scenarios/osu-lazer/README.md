@@ -20,3 +20,11 @@ python3 -m unittest discover -s splitcast-zero/scenarios/osu-lazer/tests -p 'tes
 ~~~
 
 The [capture contract](../../domains/capture/ARCHITECTURE.md) remains in force.
+
+## Draft managed session
+
+The native ICE scenario invokes `osu-lazer-capture --managed` with an owned
+control pipe and evidence directory. Closing that pipe disarms capture without
+terminating the game. The ownership and release receipts belong to the launcher.
+The ordinary desktop, `--stop` and `--diagnostic` entry points retain the
+capture release behavior. Managed mode is part of the remaining integration draft.

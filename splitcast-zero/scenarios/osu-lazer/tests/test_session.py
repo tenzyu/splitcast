@@ -4,6 +4,7 @@ import pathlib
 import pty
 import select
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -83,5 +84,53 @@ while arm.exists(): time.sleep(.01)
                 (runtime/'ARM').unlink(missing_ok=True)
                 if p.poll() is None: p.kill()
                 p.communicate(timeout=5)
+
+    def test_managed_control_eof_disarms_without_terminating_game(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            bin_dir = base / 'bin'; bin_dir.mkdir()
+            osu = bin_dir / 'osu-lazer'; osu.write_text('#!/bin/sh\nexit 0\n'); osu.chmod(0o755)
+            proxy = bin_dir / 'fake-proxy'
+            proxy.write_text("#!" + sys.executable + "\n" + """import os, pathlib, socket, sys, time
+runtime = pathlib.Path(sys.argv[1]).parent
+s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+s.bind(sys.argv[1]); s.listen(1)
+(runtime/'SOURCE').touch()
+while not pathlib.Path(os.environ['DONE']).exists(): time.sleep(.01)
+""")
+            proxy.chmod(0o755)
+            evidence = base / 'evidence'; evidence.mkdir()
+            env = dict(os.environ, XDG_RUNTIME_DIR=tmp, WAYLAND_DISPLAY='test',
+                       ZC_OBS_PROXY=str(proxy), ZC_LAUNCH_EVIDENCE=str(evidence),
+                       DONE=str(base/'done'), PATH=str(bin_dir)+':'+os.environ['PATH'])
+            for k in ('LD_PRELOAD','OBS_VKCAPTURE','OBS_VKCAPTURE_GL_FPS','OBS_VKCAPTURE_GL_SYNC'): env.pop(k,None)
+            runtime = base/'splitcast-zero-obs'
+            p = subprocess.Popen(['bash','launch.sh','managed'],cwd=ROOT,env=env,
+                                 stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+            def until(pred):
+                limit = time.monotonic()+5
+                while time.monotonic()<limit:
+                    if pred(): return
+                    if p.poll() is not None: raise AssertionError(f'early exit {p.returncode}')
+                    time.sleep(.01)
+                raise AssertionError('timeout')
+            try:
+                until(lambda:(runtime/'SOURCE').is_file())
+                self.assertTrue((runtime/'ARM').is_file())
+                st = runtime.stat()
+                self.assertEqual((evidence/'authorization-owned').read_text().strip(), f'{st.st_dev}:{st.st_ino}')
+                p.stdin.close()
+                until(lambda:(evidence/'authorization-released').is_file())
+                self.assertFalse((runtime/'ARM').exists())
+                self.assertTrue((runtime/'socket').is_socket())
+                self.assertIsNone(p.poll(), 'disarm must not terminate game')
+                (base/'done').touch()
+                self.assertEqual(p.wait(timeout=5),0)
+                self.assertFalse(runtime.exists())
+            finally:
+                (base/'done').touch()
+                if p.poll() is None: p.wait(timeout=5)
+                if not p.stdin.closed: p.stdin.close()
 
 if __name__ == '__main__': unittest.main()

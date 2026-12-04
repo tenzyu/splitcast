@@ -22,6 +22,14 @@
     packages.${system} = {
       default = splitcast;
       inherit splitcast;
+      flestr = pkgs.callPackage ./splitcast-zero/nix/flestr.nix {};
+      splitcast-zero = pkgs.callPackage ./splitcast-zero/nix/encoding-probes.nix {
+        captureLauncher = zero.osu-lazer-capture;
+      };
+      zero-production = pkgs.callPackage ./splitcast-zero/adapters/obs-production/package.nix { obs = splitcast.obs; };
+      zero-encoder-probes = pkgs.callPackage ./splitcast-zero/nix/encoding-probes.nix { probeKind = "encoder"; };
+      zero-transport-probes = pkgs.callPackage ./splitcast-zero/nix/encoding-probes.nix { probeKind = "transport"; };
+      zero-vpp-probe = pkgs.callPackage ./splitcast-zero/nix/local-probes.nix {};
       zero-capture-proxy = zero.splitcast-zero-obs-proxy;
       zero-capture-lease = zero.splitcast-zero-capture-lease;
       zero-obs-plugin = zero.obs-studio-plugins.splitcast-zero;
@@ -36,6 +44,14 @@
     devShells.${system} = {
       default = pkgs.mkShell {
         packages = with pkgs; [cargo rustc rustfmt clippy gcc pkg-config pulseaudio pipewire wireplumber python3 ffmpeg-full openssh coreutils cargo-audit cargo-deny];
+      };
+      # Disposable Zero hardware probe environment; no host/service activation.
+      # Do not opt into the EOL intel-media-sdk package. Check the installed
+      # runtime first; VPP is independent of QSV discovery.
+      zero-encoding = pkgs.mkShell {
+        nativeBuildInputs = with pkgs; [cargo rustc gcc binutils pkg-config git python3 openssh];
+        buildInputs = with pkgs; [libva libdrm libvpl ffmpeg];
+        LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (with pkgs; [libva libdrm libvpl]) + ":/run/opengl-driver/lib";
       };
       media-test = pkgs.mkShell {
         inputsFrom = [self.devShells.${system}.default];
