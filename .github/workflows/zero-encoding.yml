@@ -1,0 +1,99 @@
+name: Zero domain boundaries
+on:
+  pull_request:
+    paths:
+      - 'splitcast-zero/**'
+      - '.github/workflows/zero-encoding.yml'
+      - 'flake.nix'
+      - 'flake.lock'
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 splitcast-zero/verification/check-boundaries.py
+      - run: bash splitcast-zero/domains/capture/lease/tests/run.sh
+      - run: cargo test --locked --offline --manifest-path splitcast-zero/domains/capture/lease/Cargo.toml
+      - run: python3 -m unittest discover -s splitcast-zero/scenarios/osu-lazer/tests -p 'test_*.py'
+      - run: python3 -m unittest discover -s splitcast-zero/verification/tests -p 'test_*.py'
+  recorder:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y ffmpeg
+      - run: ZC_REQUIRE_RECORDER_TCP=1 python3 -m unittest discover -s splitcast-zero/scenarios/native-ice/tests -p 'test_*.py' -v
+  obs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: bash splitcast-zero/adapters/obs/tests/run.sh
+  encoding:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libva-dev libdrm-dev pkg-config libavcodec-dev libavutil-dev
+      - run: cargo test --locked --offline --features ffmpeg-probe --manifest-path splitcast-zero/domains/encoding/Cargo.toml
+      - run: cargo build --locked --offline --features ffmpeg-probe --bin vpp-probe --manifest-path splitcast-zero/domains/encoding/Cargo.toml
+  transport:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: cargo test --release --locked --manifest-path splitcast-zero/domains/transport/Cargo.toml
+      - run: cargo test --release --locked --offline --manifest-path splitcast-zero/domains/transport/Cargo.toml
+      - name: Build pinned upstream receiver CLI
+        run: |
+          rev=$(python3 -c 'import tomllib; print(tomllib.load(open("splitcast-zero/domains/transport/Cargo.toml","rb"))["dependencies"]["flestr-net"]["rev"])')
+          cargo install --git https://git.yuki.rs/yuki/flestr.git --rev "$rev" --locked --no-default-features --bin flestr-receiver --root "$RUNNER_TEMP/flestr" flestr-cli
+      - name: Actual CLI interoperability without GPU
+        run: ZC_TEST_RECEIVER="$RUNNER_TEMP/flestr/bin/flestr-receiver" cargo test --release --locked --offline --manifest-path splitcast-zero/domains/transport/Cargo.toml ice_cli_interop -- --ignored --nocapture
+  nix-packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - owner: capture
+            installables: .#zero-capture-lease .#zero-capture-proxy .#zero-capture-launcher
+          - owner: obs
+            installables: .#zero-obs-plugin
+          - owner: encoding
+            installables: .#zero-vpp-probe .#zero-encoder-probes
+          - owner: transport
+            installables: .#flestr .#zero-transport-probes
+          - owner: integration
+            installables: .#splitcast-zero
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+        with:
+          enable_kvm: false
+          extra_nix_config: |
+            accept-flake-config = false
+            max-jobs = 2
+      - run: nix build --no-link --keep-going -L ${{ matrix.installables }}
