@@ -1,0 +1,20 @@
+[package]
+name = "splitcast-zero-encoding"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Independent experiment; no product or capture workspace membership.
+[workspace]
+
+[dependencies]
+splitcast-zero-capture-lease = { path = "../capture/lease" }
+
+[features]
+vaapi = []
+ffmpeg-probe = ["vaapi"]
+
+[[bin]]
+name = "vpp-probe"
+path = "src/bin/vpp-probe.rs"
+required-features = ["vaapi"]

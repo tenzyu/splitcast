@@ -1,0 +1,16 @@
+[package]
+name = "splitcast-zero-transport"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+hex = "0.4"
+base64 = "0.22"
+getrandom = "0.4"
+serde_json = "1"
+flestr-core = { git = "https://git.yuki.rs/yuki/flestr.git", rev = "750a70f1dc05d91aab5fa3fe7367466112914851" }
+flestr-net = { git = "https://git.yuki.rs/yuki/flestr.git", rev = "750a70f1dc05d91aab5fa3fe7367466112914851" }
