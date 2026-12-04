@@ -1,5 +1,26 @@
-# Splitcast Zero 0.1.2 — process-scoped capture authorization
+# Splitcast Zero 0.1.3 — separate capture source ownership
 
-Based on R10 and v0.1.1. No dependency updates, new capture copies or synthetic release. The capture launcher authorizes osu! until the process exits, independent of focus/fullscreen. Explicit stop and unsafe protocol/ownership faults are exceptions. A unique osu! source and the original supported DMA-BUF layout are still required. Unsupported layout can repeat a valid retained frame, not grant a new unsupported frame. Actual source loss, ambiguity or pinned-buffer destruction revokes the source epoch without disarming the process; the next eligible source is selected automatically. OBS invalidates old epoch pins via real fence completion. Actual absence of a source can yield empty output; no fresh-frame guarantee outside compatible layouts. This is a lifecycle correction, not general resolution support.
+This update extracts the structural portion of Draft #31. It moves the C
+lease protocol and broker, Wayland proxy, OBS adapter, osu! launcher,
+verification tools and historical research into separate source directories.
 
-Use the existing osu! lazer (Capture) desktop entry and OBS source. Nix consumers select `pkgs.obs-studio-plugins.splitcast-zero` and `pkgs.osu-lazer-capture` from the release overlay. Normal osu! remains untouched. v0.1.0 physical R10 evidence is not a physical acceptance result for v0.1.2. Real GPU/gameplay/resize/teardown remain to be tested. Phase4ms stays archived. No automatic fallback, recording, streaming or public endpoint.
+The v0.1.2 runtime implementation is preserved: capture admission and
+completion, process authorization, source recovery, failure handling,
+two-argument proxy CLI and installed launcher behavior are unchanged.
+Only source paths, includes, build inputs, test entry points and release
+metadata change. The Rust lease client, synchronous completion negotiation,
+consumer quarantine, generic producer CLI and flestr integration are excluded.
+
+Nix consumers keep the same overlay and package names. The launcher,
+plugin and proxy all report package version 0.1.3. No host activation,
+recording or streaming is performed by this update.
+
+The release workflow runs the relocated native, Rust and Python tests,
+builds the exact proxy/plugin/launcher and verifies the desktop entry before
+publishing. Real GPU/gameplay/resize/teardown acceptance remains separate;
+historical R10 success is not physical acceptance of this release.
+
+Source baseline: v0.1.2 (69f60ef0ac3588daca9c98f6bb6c416344315542) plus
+the release pipeline at 0119805795379485a18a7c4e0cbefda7d6ba9faf.
+Structural source: 9491937a920256352e6bb9ad764f09766eb2faa9, with its
+functional changes deliberately deferred to the next capture update.

@@ -1,8 +1,8 @@
 final: prev:
 let
-  source = ../domains/capture/obs-native;
-  proxy = final.callPackage (source + "/proxy.nix") {};
-  plugin = final.callPackage (source + "/plugin.nix") {};
+  source = ../scenarios/osu-lazer;
+  proxy = final.callPackage ../domains/capture/wayland/proxy.nix {};
+  plugin = final.callPackage ../adapters/obs/plugin.nix {};
   launcher = final.writeShellScriptBin "osu-lazer-capture" ''
     export PATH="${final.lib.makeBinPath [ final.coreutils final.bash ]}:$PATH"
     export SDL_EGL_LIBRARY="${final.lib.getLib final.libGL}/lib/libEGL.so.1"
@@ -32,7 +32,7 @@ in {
   splitcast-zero-obs-proxy = proxy;
   obs-studio-plugins = prev.obs-studio-plugins // { splitcast-zero = plugin; };
   osu-lazer-capture = final.symlinkJoin {
-    name = "osu-lazer-capture-0.1.2";
+    name = "osu-lazer-capture-0.1.3";
     paths = [ launcher desktop ];
     meta.mainProgram = "osu-lazer-capture";
   };

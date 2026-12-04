@@ -25,8 +25,15 @@ jobs:
             max-jobs = 2
       - name: Verify native and adapter behavior
         run: |
-          cd splitcast-zero/domains/capture/obs-native
-          nix develop --impure --expr 'let p = (builtins.getFlake "github:NixOS/nixpkgs/f68407657ad294471eb4b2e65d193df26edf729f").legacyPackages.x86_64-linux; in p.mkShell { packages = [ p.gcc p.python3 p.ffmpeg p.cargo p.rustc ]; }' -c bash -euc 'bash tests/run.sh; python3 -m unittest discover -s tests -p "test_*.py"; cargo metadata --locked --format-version 1 > /dev/null; cargo test --locked --bin zc-obs-proxy'
+          nix develop --impure --expr 'let p = (builtins.getFlake "github:NixOS/nixpkgs/f68407657ad294471eb4b2e65d193df26edf729f").legacyPackages.x86_64-linux; in p.mkShell { packages = [ p.gcc p.python3 p.ffmpeg p.cargo p.rustc ]; }' -c bash -euc '
+            python3 splitcast-zero/verification/check-boundaries.py
+            bash splitcast-zero/domains/capture/lease/tests/run.sh
+            bash splitcast-zero/adapters/obs/tests/run.sh
+            bash -n splitcast-zero/scenarios/osu-lazer/launch.sh
+            python3 -m unittest discover -s splitcast-zero/scenarios/osu-lazer/tests -p "test_*.py"
+            python3 -m unittest discover -s splitcast-zero/verification/tests -p "test_*.py"
+            cargo metadata --locked --manifest-path splitcast-zero/domains/capture/wayland/Cargo.toml --format-version 1 > /dev/null
+            cargo test --locked --manifest-path splitcast-zero/domains/capture/wayland/Cargo.toml'
       - name: Build proxy and exact-package OBS plugin
         run: |
           nix build --impure --no-link --print-out-paths --expr 'let p = import (builtins.getFlake "github:NixOS/nixpkgs/f68407657ad294471eb4b2e65d193df26edf729f").outPath { system = "x86_64-linux"; overlays = [ (import ./splitcast-zero/nix/overlay.nix) ]; }; in [ p.splitcast-zero-obs-proxy p.obs-studio-plugins.splitcast-zero p.osu-lazer-capture ]'

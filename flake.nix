@@ -6,6 +6,7 @@
     system = "x86_64-linux";
     pkgs = nixpkgs.legacyPackages.${system};
     splitcast = pkgs.callPackage ./packages/splitcast-rs {};
+    zero = (import ./splitcast-zero/nix/overlay.nix) pkgs pkgs;
     studio = pkgs.callPackage ./packages/splitcast-studio {};
     voicevoxPkgs = import nixpkgs {
       inherit system;
@@ -21,6 +22,9 @@
     packages.${system} = {
       default = splitcast;
       inherit splitcast;
+      zero-capture-proxy = zero.splitcast-zero-obs-proxy;
+      zero-obs-plugin = zero.obs-studio-plugins.splitcast-zero;
+      zero-capture-launcher = zero.osu-lazer-capture;
       splitcast-rs-core = splitcast;
       splitcast-web = splitcast;
       splitcast-obs = splitcast.obs;
@@ -65,6 +69,11 @@
       };
     };
     checks.${system} = {
+      zero-capture = pkgs.callPackage ./splitcast-zero/nix/checks.nix {
+        captureProxy = zero.splitcast-zero-obs-proxy;
+        obsPlugin = zero.obs-studio-plugins.splitcast-zero;
+        captureLauncher = zero.osu-lazer-capture;
+      };
       package = splitcast;
       configs = pkgs.runCommand "splitcast-config-check" {} ''
         ${splitcast}/bin/splitcast selfcheck
