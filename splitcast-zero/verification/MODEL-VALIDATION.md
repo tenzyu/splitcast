@@ -72,5 +72,18 @@ non-regression is not established.
 
 The [model specification](../reactive/COMPUTATIONAL-MODEL.md) lists
 remaining semantic gaps and physical release gates. This does not approve
-a release. Nix package build status must be checked for the final source
-revision; previous revision builds are not candidate evidence.
+a release. ## Nix builds
+
+All seven candidate build jobs completed with exit code 0. The code tree
+was unchanged during the builds; this subsequent change is documentation
+only, outside the Nix source filesets.
+
+| Installable | Sandbox job | Output |
+| --- | --- | --- |
+| `.#splitcast-zero` | `64d4d2004b644ea69788654c252dbabf` | `/nix/store/f8sbhwxis2na5f2nxprfb56ppda2wcgq-splitcast-zero-native-ice-probes-0.1.0` |
+| `.#zero-obs-plugin` | `4c1bf3ffef2c4b548c9219493a5a7c5b` | `/nix/store/aixy7r5g36n6ll40m3jd7cvhp8avp402-splitcast-zero-obs-0.1.4` |
+| `.#zero-production` | `4493c21ea2ae44b88e6d782c749ed4ac` | `/nix/store/r6wvzypgs3kfmyx7mhwvj0nl27fcxir1-splitcast-zero-production` |
+| `.#checks.x86_64-linux.zero-capture` | `00a709d1ab1f4d4585b6018a852637da` | `/nix/store/y24s95x53b1sp8ppbwg64gxl2cbdvri5-splitcast-zero-capture-check-0.1.4` |
+| `.#zero-vpp-probe` | `30c1f08d3c6d469cab55e152c9d0b385` | `/nix/store/a5i1pqy27f44b4bq465xjsy7qhqwhrm1-splitcast-zero-encoding-0.1.0` |
+| `.#zero-encoder-probes` | `358ccd7d336e4a6db8ae2eddb0f312a1` | `/nix/store/b948di2q72s05a0xcvnj2x5y2lf1xbxg-splitcast-zero-encoder-probes-0.1.0` |
+| `.#zero-transport-probes` | `e651e8e4f3dc41b0b0202c3a817d383d` | `/nix/store/qglfzg7jn35l981lw1v9izmq4l280i9x-splitcast-zero-transport-probes-0.1.0` |
