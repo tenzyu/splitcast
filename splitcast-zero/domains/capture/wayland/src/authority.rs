@@ -26,6 +26,22 @@ struct Selection {
     stopped: bool,
 }
 
+/// Pure publication intent; creating SOURCE and publishing are native commits.
+#[derive(Debug, PartialEq, Eq)]
+enum Publication { Reject, Existing, Bind }
+impl Selection {
+    fn publication(&self, token: u64) -> Publication {
+        if self.stopped || self.eligible.len() != 1 || !self.eligible.contains(&token) {
+            return Publication::Reject;
+        }
+        match self.selected {
+            Some(selected) if selected == token => Publication::Existing,
+            Some(_) => Publication::Reject,
+            None => Publication::Bind,
+        }
+    }
+}
+
 struct Inner {
     _listener: OwnedFd,
     armed: PathBuf,
@@ -103,10 +119,9 @@ impl Shared {
     // enters this lock; release waits do not hold it.
     pub fn publish(&self, token: u64, allocation: &Allocation) -> Option<u64> {
         let mut s = self.0.state.lock().unwrap();
-        if s.stopped || s.eligible.len() != 1 || !s.eligible.contains(&token) { return None; }
-        match s.selected {
-            Some(selected) if selected != token => return None,
-            None => {
+        match s.publication(token) {
+            Publication::Reject => return None,
+            Publication::Bind => {
                 if !self.0.armed.is_file() { return None; }
                 if std::fs::OpenOptions::new().write(true).create_new(true)
                     .open(self.0.armed.with_file_name("SOURCE")).is_err() {
@@ -117,7 +132,7 @@ impl Shared {
                 s.selected = Some(token);
                 eprintln!("SELECTED_SOURCE token={token} app={:?}", self.app());
             }
-            _ => {}
+            Publication::Existing => {}
         }
         let generation = self.next();
         let commit_ns = unsafe { zc_now_ns() };
@@ -220,4 +235,22 @@ mod tests {
         drop(a);
         fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[test]
+fn publication_requires_one_eligible_source_and_live_authority() {
+    let mut s = Selection::default();
+    assert_eq!(s.publication(1), Publication::Reject);
+    s.eligible.insert(1);
+    assert_eq!(s.publication(1), Publication::Bind);
+    s.selected = Some(1);
+    assert_eq!(s.publication(1), Publication::Existing);
+    s.eligible.insert(2);
+    assert_eq!(s.publication(1), Publication::Reject);
+    s.eligible.remove(&1);
+    assert_eq!(s.publication(2), Publication::Reject);
+    s.selected = None;
+    assert_eq!(s.publication(2), Publication::Bind);
+    s.stopped = true;
+    assert_eq!(s.publication(2), Publication::Reject);
 }

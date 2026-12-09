@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-SCRIPT = Path(__file__).resolve().parents[1] / "src/record-receiver.py"
+SCRIPT = Path(__file__).resolve().parents[3] / "domains/transport/src/components/record-receiver.py"
 spec = importlib.util.spec_from_file_location("record_receiver", SCRIPT)
 recorder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(recorder)

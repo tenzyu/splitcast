@@ -1,10 +1,10 @@
 //! Compile-time substitution for testing the actual desired graph.
-use super::{config::{Profile, Stop}, report::Report, resources::{
-    audio::{AudioTap, AudioDevice}, capture::{Authorization, AuthorizedEpoch, Revocation},
-    evidence::{RunDirectory, JournalWriter, JournalSpec}, recording::{RawRecording, RecorderSpec, ObsProduction, ProductionBackend, ObsSetup},
-    sender::{ManagedSender, SenderSpec}, stream::{Stream, StreamSpec},
-    transport::{RemotePeer, EvidencePeer, Link, LinkSpec}, video::{VaDisplay, VideoSource},
-}};
+use splitcast_zero_evidence::{Profile, Report, RunDirectory};
+use splitcast_zero_capture_control::{Authorization, AuthorizedEpoch, Revocation, Stop};
+use splitcast_zero_audio::{AudioTap, AudioDevice};
+use splitcast_zero_transport::components::{RawRecording, RecorderSpec, RemotePeer, EvidencePeer};
+use splitcast_zero_obs_production::{ObsProduction, ObsSetup, ProductionBackend};
+use splitcast_zero_flestr::components::{JournalWriter, JournalSpec, ManagedSender, SenderSpec, Stream, StreamSpec, Link, LinkSpec, VaDisplay, VideoPool, VideoSource};
 use splitcast_zero_reactive::{Consume, Ref, Resource, Slot, Task};
 
 pub(super) trait Bindings: 'static {
@@ -16,7 +16,8 @@ pub(super) trait Bindings: 'static {
     type Authorization: Resource<Props = (Report, Revocation), Inputs = Ref<Self::Run>>;
     type Epoch: Resource<Props = Stop, Inputs = Ref<Self::Authorization>>;
     type Serial: Resource<Props = Stop, Inputs = Ref<Self::Authorization>>;
-    type Source: Resource<Props = (Profile, Report), Inputs = (Ref<Self::Display>, Ref<Self::Epoch>)>;
+    type Pool: Resource<Props = (), Inputs = Ref<Self::Display>>;
+    type Source: Resource<Props = (Profile, Report), Inputs = (Ref<Self::Display>, Ref<Self::Epoch>, Ref<Self::Pool>)>;
     type Link: Resource<Props = LinkSpec, Inputs = (Option<Ref<Self::Peer>>, Ref<Self::Run>)>;
     type Recorder: Resource<Props = RecorderSpec, Inputs = (Ref<Self::Peer>, Ref<Self::Run>)>;
     type Production: Resource<Props = (u64, Report), Inputs = (Ref<Self::Peer>, Ref<Self::Run>, Ref<Self::ObsSetup>)>;
@@ -35,6 +36,7 @@ pub(super) trait Bindings: 'static {
     const AUTHORIZATION: Slot<Self::Authorization> = Slot::new("authorization");
     const EPOCH: Slot<Self::Epoch> = Slot::new("epoch");
     const SERIAL: Slot<Self::Serial> = Slot::new("audio-device");
+    const POOL: Slot<Self::Pool> = Slot::new("video-pool");
     const SOURCE: Slot<Self::Source> = Slot::new("native-source");
     const LINK: Slot<Self::Link> = Slot::new("connection");
     const RECORDER: Slot<Self::Recorder> = Slot::new("recorder");
@@ -53,11 +55,12 @@ impl Bindings for Native {
     type Authorization = Authorization;
     type Epoch = AuthorizedEpoch;
     type Serial = AudioDevice;
+    type Pool = VideoPool;
     type Source = VideoSource;
     type Link = Link;
     type Recorder = RawRecording;
     type Production = ObsProduction;
     type Sender = ManagedSender;
-    type Audio = AudioTap;
-    type Stream = Stream;
+    type Audio = AudioTap<ManagedSender>;
+    type Stream = Stream<ObsProduction>;
 }

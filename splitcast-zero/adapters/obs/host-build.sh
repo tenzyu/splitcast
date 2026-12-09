@@ -28,6 +28,6 @@ printf 'OBS runtime: %s\n' "$ZC_OBS_RUNTIME"
 exec nix develop --impure --expr '
 let pkgs = (builtins.getFlake "github:NixOS/nixpkgs/9de57ddbd4f8f6001f08020a2db0187e2e499888").legacyPackages.${builtins.currentSystem};
 in pkgs.mkShell {
-  nativeBuildInputs = with pkgs; [ gcc pkg-config ];
+  nativeBuildInputs = with pkgs; [ gcc pkg-config rustc cargo ];
   buildInputs = with pkgs; [ libglvnd simde wayland ];
 }' --command bash ./build.sh

@@ -1,16 +1,16 @@
 mod epoch_fixture;
 use super::*;
 use super::desired::desired;
-use super::resources::{evidence::JournalSpec, recording::RecorderSpec, sender::SenderSpec,
-    stream::StreamSpec, transport::LinkSpec};
+use splitcast_zero_flestr::components::{JournalSpec, SenderSpec, StreamSpec, LinkSpec};
+use splitcast_zero_transport::components::RecorderSpec;
 use splitcast_zero_reactive::{Access, App, Consume, Error, Readiness, Ref, Resource, Retirement, State, Status, Task};
 use splitcast_zero_reactive::Result as HostResult;
 use std::cell::{Cell, RefCell};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Role { Run, Journal, Peer, Setup, Display, Authorization, Epoch, Serial, Source, Link, Recorder, Production, Sender, Audio, Stream }
+enum Role { Run, Journal, Peer, Setup, Display, Authorization, Epoch, Serial, Pool, Source, Link, Recorder, Production, Sender, Audio, Stream }
 use Role::*;
-const ALL: [Role; 15] = [Run, Journal, Peer, Setup, Display, Authorization, Epoch, Serial, Source, Link, Recorder, Production, Sender, Audio, Stream];
+const ALL: [Role; 16] = [Run, Journal, Peer, Setup, Display, Authorization, Epoch, Serial, Pool, Source, Link, Recorder, Production, Sender, Audio, Stream];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event { Mount(Role), Retire(Role), Pending(Role) }
 thread_local! {
@@ -63,7 +63,8 @@ probe!(D, Display, (), ());
 probe!(C, Authorization, (Report, Revocation), Ref<U>);
 probe!(E, Epoch, Stop, Ref<C>);
 probe!(S, Serial, Stop, Ref<C>);
-probe!(V, Source, (Profile, Report), (Ref<D>, Ref<E>));
+probe!(G, Pool, (), Ref<D>);
+probe!(V, Source, (Profile, Report), (Ref<D>, Ref<E>, Ref<G>));
 probe!(L, Link, LinkSpec, (Option<Ref<P>>, Ref<U>));
 probe!(R, Recorder, RecorderSpec, (Ref<P>, Ref<U>));
 probe!(O, Production, (u64, Report), (Ref<P>, Ref<U>, Ref<X>));
@@ -80,7 +81,7 @@ impl Task for W {
 struct Mock;
 impl Bindings for Mock {
     type Run = U; type Journal = J; type Peer = P; type ObsSetup = X; type Display = D; type Authorization = C;
-    type Epoch = E; type Serial = S; type Source = V; type Link = L;
+    type Epoch = E; type Serial = S; type Pool = G; type Source = V; type Link = L;
     type Recorder = R; type Production = O; type Sender = T; type Audio = A; type Stream = W;
 }
 fn facts(mode: Mode, production: bool) -> Request {
@@ -95,7 +96,7 @@ fn before(events: &[Event], a: Event, b: Event) {
 #[test]
 fn same_operator_graph_completes_all_three_modes() -> HostResult<()> {
     for (profile, mode, production, count) in [Profile::Diagnostic, Profile::Product].into_iter().flat_map(|profile|
-        [(Mode::Loopback, false, 11), (Mode::Remote, false, 13), (Mode::Remote, true, 15)]
+        [(Mode::Loopback, false, 12), (Mode::Remote, false, 14), (Mode::Remote, true, 16)]
             .into_iter().map(move |(m,p,c)| (profile,m,p,c))) {
         reset();
         let f = Request::new(Config { budget: Budget::for_profile(profile, 3).unwrap(), mode,
@@ -123,7 +124,8 @@ fn same_operator_graph_completes_all_three_modes() -> HostResult<()> {
         before(&startup, Event::Mount(Display), Event::Mount(Authorization));
         before(&startup, Event::Mount(Authorization), Event::Mount(Epoch));
         before(&startup, Event::Mount(Epoch), Event::Mount(Serial));
-        before(&startup, Event::Mount(Serial), Event::Mount(Source));
+        before(&startup, Event::Mount(Serial), Event::Mount(Pool));
+        before(&startup, Event::Mount(Pool), Event::Mount(Source));
         before(&startup, Event::Mount(Source), Event::Mount(Link));
         before(&startup, Event::Mount(Link), Event::Mount(Sender));
         before(&startup, Event::Mount(Sender), Event::Mount(Audio));
@@ -264,6 +266,32 @@ fn every_retirement_failure_preserves_uncertified_hosts_and_retries_once() -> Ho
             assert_eq!(retired.iter().filter(|e| **e == Event::Retire(role)).count(), 1,
                 "{failed:?}: {role:?} retired more or less than once");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn local_obs_uses_only_the_common_capture_graph() -> HostResult<()> {
+    for failed in [None, Some(Run), Some(Authorization), Some(Epoch)] {
+        reset();
+        FAIL.with(|f| f.set(failed));
+        let f = facts(Mode::Remote, false);
+        let mut app = App::new(|s| s.declare(super::local::desired::<Mock>(&f.report, &f.revocation, 3, Stop(&STOP))));
+        let result = app.settle(32);
+        assert_eq!(result.is_err(), failed.is_some());
+        let startup = trace();
+        if failed.is_none() {
+            assert_eq!(app.runtime().mounted_len(), 4);
+            assert_eq!(startup, [Event::Mount(Run), Event::Mount(Authorization), Event::Mount(Epoch)]);
+        }
+        app.shutdown()?;
+        let retired = trace();
+        assert_eq!(app.runtime().mounted_len(), 0);
+        let expected: Vec<_> = startup.into_iter().rev().map(|event| match event {
+            Event::Mount(role) => Event::Retire(role),
+            _ => unreachable!(),
+        }).collect();
+        assert_eq!(retired, expected);
     }
     Ok(())
 }

@@ -1,8 +1,8 @@
 //! Pure desired state. Tuple order is not execution order.
-use super::{Request, bindings::Bindings, resources::{
-    evidence::JournalSpec, recording::RecorderSpec, sender::SenderSpec,
-    stream::StreamSpec, transport::LinkSpec,
-}};
+use super::{Request, bindings::Bindings};
+use splitcast_zero_flestr::components::{JournalSpec, SenderSpec, StreamSpec, LinkSpec};
+use splitcast_zero_transport::components::RecorderSpec;
+use splitcast_zero_capture_control::capture;
 use splitcast_zero_reactive::Desired;
 
 pub(super) fn desired<B: Bindings>(request: &Request) -> impl Desired {
@@ -14,11 +14,13 @@ pub(super) fn desired<B: Bindings>(request: &Request) -> impl Desired {
     let obs_setup = B::OBS_SETUP.when(config.production_backend.is_some());
     let (display, authorization, epoch, device) =
         (B::DISPLAY, B::AUTHORIZATION, B::EPOCH, B::SERIAL);
+    let pool = B::POOL;
     let (source, link, sender, audio, stream) =
         (B::SOURCE, B::LINK, B::SENDER, B::AUDIO, B::STREAM);
     let recorder = B::RECORDER.when(config.remote());
     let production = B::PRODUCTION.when(config.production_backend.is_some());
 
+    let (capture, source_epoch) = capture(run, authorization, epoch, report, revocation, *stop);
     (
         // Evidence identity and writer have independent lifetimes.
         (
@@ -40,11 +42,11 @@ pub(super) fn desired<B: Bindings>(request: &Request) -> impl Desired {
         (
             display.with(&(), ()).start_after(journal).start_after(peer)
                 .start_after(obs_setup).retire_after(authorization),
-            authorization.with(&(report.clone(), revocation.clone()), run).start_after(display),
-            epoch.with(stop, authorization).retire_after(device),
+            capture.start_after(display),
+            source_epoch.retire_after(device),
             device.with(stop, authorization).start_after(epoch).retire_after(source),
-            source.with(&(budget.profile, report.clone()), (display, epoch))
-                .start_after(device).retire_after(link).retire_after(recorder),
+            pool.with(&(), display).start_after(device).start_after(epoch),
+            source.with(&(budget.profile, report.clone()), (display, epoch, pool)).retire_after(link).retire_after(recorder),
         ),
         // Output resources.
         (
@@ -73,7 +75,9 @@ pub(super) fn desired<B: Bindings>(request: &Request) -> impl Desired {
                 .start_after(recorder).start_after(production),
             audio.with(report, (sender, device)),
             stream.with(&StreamSpec {
-                config: *config,
+                mode: config.mode,
+                profile: budget.profile,
+                seconds: budget.seconds,
                 stop: *stop,
                 report: report.clone(),
             }, (audio, production, recorder, link, sender, source, epoch, journal)),

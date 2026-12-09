@@ -117,3 +117,18 @@ Commands from splitcast-zero:
 Physical capture/remote ICE/OBS acceptance requires separately authorized hardware
 and network testing. Both profiles retain the isolation guard. See
 ../PRODUCT.md for supported bounds, proof separation and release gates.
+
+## Native retained commit and foreign hosts
+
+Retained<T> is the single-slot commit specialization for prepared replacements:
+Keep retains the generation, Absent retires it, and Prepared first retires the
+previous generation before exposing the candidate. Candidate preparation happens
+before commit; the host's consuming retirement callback must quarantine on
+uncertainty. A failed retirement faults the slot and suppresses the candidate.
+The primitive does not allocate or schedule. The local OBS C adapter uses it
+without reconstructing a graph at render cadence.
+
+reactive/ffi exposes the same App/Resource graph to foreign host callbacks.
+It is synchronous, thread-affine and one-shot; dependencies and cycles are
+validated by the Rust runtime. Callback failures are terminal until shutdown.
+The Python binding is a foreign host interface, not another reconciler.

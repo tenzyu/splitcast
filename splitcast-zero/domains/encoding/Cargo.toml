@@ -8,10 +8,11 @@ publish = false
 [workspace]
 
 [dependencies]
+splitcast-zero-reactive = { path = "../../reactive", optional = true }
 splitcast-zero-capture-lease = { path = "../capture/lease" }
 
 [features]
-vaapi = []
+vaapi = ["dep:splitcast-zero-reactive"]
 ffmpeg-probe = ["vaapi"]
 
 [[bin]]

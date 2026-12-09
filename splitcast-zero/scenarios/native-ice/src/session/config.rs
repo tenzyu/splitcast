@@ -1,26 +1,13 @@
 //! Immutable configuration. No native handles or mutable lifecycle state.
 use anyhow::{Result, ensure};
-use super::resources::recording::ProductionBackend;
-use std::sync::atomic::AtomicBool;
+use splitcast_zero_obs_production::ProductionBackend;
+pub use splitcast_zero_capture_control::Stop;
+pub use splitcast_zero_transport::components::Mode;
+pub use splitcast_zero_evidence::{Profile, MAX_SECONDS, MAX_PRODUCT_SECONDS};
+use splitcast_zero_flestr::components::RATE;
 
 /// Finite, explicitly requested isolation horizon. The media scheduler does
 /// not use this value. It sizes evidence and remote child lifetime only.
-pub const MAX_SECONDS: u64 = 600;
-pub const MAX_PRODUCT_SECONDS: u64 = 3600;
-pub(super) const RATE: u64 = 12_000_000;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Profile { Diagnostic, Product }
-impl Profile {
-    pub fn max_seconds(self) -> u64 {
-        match self { Self::Diagnostic => MAX_SECONDS, Self::Product => MAX_PRODUCT_SECONDS }
-    }
-    pub fn detailed(self) -> bool { self == Self::Diagnostic }
-    pub fn name(self) -> &'static str {
-        match self { Self::Diagnostic => "diagnostic", Self::Product => "product-summary" }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Budget {
     pub profile: Profile,
@@ -63,10 +50,6 @@ fn long_session_budget_has_finite_caps() {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode { Remote, Loopback }
-
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Config {
     pub budget: Budget,
     pub mode: Mode,
@@ -75,10 +58,3 @@ pub(super) struct Config {
 impl Config {
     pub fn remote(self) -> bool { self.mode == Mode::Remote }
 }
-
-#[derive(Clone, Copy)]
-pub(super) struct Stop(pub &'static AtomicBool);
-impl PartialEq for Stop {
-    fn eq(&self, other: &Self) -> bool { std::ptr::eq(self.0, other.0) }
-}
-impl Eq for Stop {}

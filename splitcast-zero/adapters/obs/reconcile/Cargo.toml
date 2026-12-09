@@ -1,0 +1,10 @@
+[package]
+name = "splitcast-zero-obs-reconcile"
+version = "0.1.0"
+edition = "2024"
+publish = false
+[workspace]
+[lib]
+crate-type = ["staticlib"]
+[dependencies]
+splitcast-zero-reactive = { path = "../../../reactive" }

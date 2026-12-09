@@ -44,7 +44,7 @@ observations (not hardware timestamps). Startup and capture failure are
 explicit; no PacedSilence fallback. The raw receipt records stereo format,
 decoded audio and signal evidence separately from physical A/V sync.
 
-For live OBS composition, install the receiver-only package once on the production host:
+For live remote OBS composition (receiver contract v3 required for both profiles), install the receiver-only package once on the production host:
 
     mkdir -p ~/.local/share/splitcast-zero
     nix build .#zero-production --out-link ~/.local/share/splitcast-zero/production
@@ -96,3 +96,15 @@ there; only the bounded metadata and logs cross SSH after capture disarm.
 CLI zero exit requires every applicable session obligation. It does not certify
 P1–P6, changed image content, Triple-Zero or physical latency. Inspect the
 actual recording and correlate journal/receiver evidence for those gates.
+
+## Local OBS (isolated authorization)
+
+With the matching local capture plugin installed in an independently managed OBS,
+select its private capture source and run the explicitly authorized local mode:
+
+    ZC_ISOLATED_PROBE=1 splitcast-zero run --product --seconds 3600 --local-obs
+
+This starts the isolated capture-enabled game, observes the common SOURCE epoch,
+and retires capture authorization on stop. It does not launch OBS, modify its
+scene or start an output. Its receipt verifies authorization release, not OBS
+output or physical acceptance. Local and remote modes are mutually exclusive.

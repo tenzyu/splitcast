@@ -16,8 +16,11 @@ Product candidate entry point (on the authorized capture host only):
     ZC_ISOLATED_PROBE=1 LIBVA_DRIVER_NAME=iHD splitcast-zero run --product --seconds 3600
 
 The explicit isolation gate remains until physical release acceptance.
-For OBS and a duration over 600 s, preinstall the matching zero-production
-package (contract v2) on the receiver. Short diagnostics still accept v1.
+For remote OBS, preinstall the matching zero-production package (contract v3)
+on the receiver, for both profiles. Older contracts lack the reconciled graph.
+For an externally owned local OBS, select --local-obs instead. This mode
+owns capture authorization only; it never starts OBS or mutates a scene/output.
+The installed matching plugin uses the retained commit primitive for its texture.
 No other network service or host activation is introduced.
 
 ## One runtime, one ownership model
@@ -38,7 +41,9 @@ Mount order is retained and updated as resources are committed/retired,
 rather than repeatedly sorting the mounted graph. Desired topology is
 validated and cached once per render; unchanged resources are not extracted
 and reinserted. Shared immutable keys eliminate per-clone path allocations.
-No generic runtime work is executed per video tick.
+No dynamic graph reconstruction is executed per video tick. The local OBS
+adapter uses the allocation-free retained commit primitive on replacement or
+revocation; repeated draws borrow the committed texture.
 
 Readiness retains pending native owners. A resolved Flestr CloseReceipt,
 including an error result, certifies join and socket release at the pinned
@@ -77,9 +82,25 @@ replacement is terminal and preserves the acquired graph for compensation.
 The per-tick epoch check, capture lease, Flestr tick budget, VPP and encoder
 data path remain native; reconciliation is not performed per video frame.
 
-The session module groups native resources and their protocol implementations by
-responsibility (capture, video, audio, transport, recording, evidence, sender,
-stream). Config and receipt aggregation are separate. The receipt ledger is
+The scenario contains product configuration, graph composition, the foreground
+entry point and terminal acceptance policy, not domain-native resource owners.
+Capture control, audio, encoding, transport and evidence belong to independent
+domain crates. Flestr-specific sender, receiver and media loop belong to its
+adapter. Audio exposes a clocked PCM sink contract without depending on Flestr.
+The VPP context and two-slot pool are one encoding resource; its reservation
+and read leases retain native ownership without reallocating frames.
+
+Both local and remote session graphs use capture/control's common declaration.
+The local OBS graphics thread holds the retained commit primitive through a
+small C ABI. The receiver-local OBS process uses the same Rust graph via a
+bounded synchronous FFI binding: display, configuration, process, control
+connection, scene and recording are dependency nodes. Python callbacks perform
+native operations, not graph scheduling. Ambiguous StartRecord completion is
+compensated; a receipt requires completed retirement. These are separate runtime
+instances, not a distributed consensus or automatic cross-host restart system.
+The external OBS application and game retain their own authority.
+
+Config and receipt aggregation are separate. The receipt ledger is
 shared observational data, not a second scheduler. Emergency authorization
 revocation and the terminal SSH evidence endpoint are explicitly separate
 capabilities; neither owns a live GPU or media worker.

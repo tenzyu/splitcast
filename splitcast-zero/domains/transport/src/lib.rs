@@ -480,3 +480,5 @@ fn read_key(var:&str, default_name:&str, private:bool)->Result<Vec<u8>> {
     ensure!(key.len()==32,"expected 32-byte Noise key in {var}");
     Ok(key)
 }
+
+pub mod components;

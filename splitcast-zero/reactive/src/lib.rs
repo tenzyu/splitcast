@@ -7,12 +7,15 @@ mod desired;
 mod graph;
 mod reconcile;
 mod resource;
+mod retained;
 
 pub use app::{App, Component, Scope, State};
 pub use desired::{Desired, Slot, Node, ResolveInputs, Consumed, Identified};
 pub use reconcile::{Runtime, Status, Event};
 pub use resource::{Access, AffineResource, Change, Consume, Dependency, Health, Identity,
     Inputs, Key, Readiness, Ref, Resource, Retirement, Task, Transfer};
+
+pub use retained::{CommitError, Replacement, Retained};
 
 use std::fmt;
 

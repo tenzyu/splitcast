@@ -3,15 +3,17 @@
 mod bindings;
 mod config;
 mod desired;
+mod local;
+pub use local::run_local;
 mod report;
-mod resources;
 
 pub use config::{MAX_SECONDS, MAX_PRODUCT_SECONDS, Mode, Profile};
 use config::{Budget, Config, Stop};
 use report::Report;
-use resources::{capture::Revocation, transport::EvidencePeer};
+use splitcast_zero_capture_control::Revocation;
+use splitcast_zero_transport::components::EvidencePeer;
 use bindings::{Bindings, Native};
-pub use resources::recording::ProductionBackend;
+pub use splitcast_zero_obs_production::ProductionBackend;
 use splitcast_zero_reactive::{App, State, Status};
 use std::{sync::atomic::AtomicBool, time::Duration};
 use anyhow::{Result, ensure};
@@ -70,7 +72,7 @@ pub fn run(profile: Profile, mode: Mode, seconds: u64, production_backend: Optio
         request.revocation.emergency(&request.report);
         request.report.fail("runtime", "unretired dependency closure quarantined until process exit");
     }
-    request.report.finish(request.config, request.stop, &request.evidence_peer, retired, result)
+    report::finish(&request.report, request.config, request.stop, &request.evidence_peer, retired, result)
 }
 
 #[cfg(test)]

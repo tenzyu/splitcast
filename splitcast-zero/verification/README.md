@@ -62,3 +62,11 @@ invocation per mounted generation, and preserve the actual dependency graph
 on health drift or panic. The same session declaration is exercised in both
 profiles and all three modes; loopback has 11, remote raw has 13, and remote
 with OBS has 15 resources. All 15 mount/retirement fault points are injected.
+
+The domain architecture also checks the common local/remote capture graph,
+retained commit exhaustive sequences and OBS mock retirement failure, independent
+encoding pool ownership, and the receiver-local OBS graph via the real Rust
+FFI with mocked native effects. Build .#zero-production for the receiver v3
+contract; its check phase exercises these Python fixtures. Local authorization
+receipts deliberately do not assert OBS output success. Physical GPU/OBS and
+real network interoperability remain release gates.

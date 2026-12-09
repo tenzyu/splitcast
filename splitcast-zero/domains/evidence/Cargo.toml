@@ -1,0 +1,13 @@
+[package]
+name = "splitcast-zero-evidence"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+splitcast-zero-reactive = { path = "../../reactive" }
+anyhow = "1"
+getrandom = "0.4"
+serde_json = "1"

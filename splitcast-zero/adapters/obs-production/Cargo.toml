@@ -1,0 +1,13 @@
+[package]
+name = "splitcast-zero-obs-production"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+splitcast-zero-reactive = { path = "../../reactive" }
+splitcast-zero-evidence = { path = "../../domains/evidence" }
+splitcast-zero-transport = { path = "../../domains/transport" }
+anyhow = "1"

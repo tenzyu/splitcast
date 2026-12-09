@@ -1,0 +1,73 @@
+//! Capture-host adapter for the receiver-local OBS process.
+mod remote;
+use remote::{Production, ProductionConfig};
+pub use remote::ProductionBackend;
+use splitcast_zero_evidence::{RunDirectory, Report, host, HostResult, lifecycle::Proof};
+use splitcast_zero_transport::components::RemotePeer;
+use splitcast_zero_reactive::{Access, Health, Ref, Resource, Retirement};
+use std::cell::RefCell;
+
+/// Validates optional OBS requirements before capture authorization. The
+/// transport peer does not know that OBS exists.
+pub struct ObsSetup(ProductionConfig);
+impl Resource for ObsSetup {
+    type Props = (ProductionBackend, u64);
+    type Inputs = Ref<RemotePeer>;
+    fn mount((backend, seconds): &Self::Props, peer: &Self::Inputs, a: &Access<'_>) -> HostResult<Self> {
+        Ok(Self(host(ProductionConfig::resolve(&a.get(peer)?.ssh, *backend, *seconds))?))
+    }
+    fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> HostResult<Retirement> {
+        Ok(Retirement::Ready)
+    }
+}
+
+pub struct ObsProduction {
+    inner: RefCell<Option<Production>>,
+}
+impl Resource for ObsProduction {
+    type Props = (u64, Report);
+    type Inputs = (Ref<RemotePeer>, Ref<RunDirectory>, Ref<ObsSetup>);
+    fn mount((seconds, report): &Self::Props, (peer, run, setup): &Self::Inputs, a: &Access<'_>) -> HostResult<Self> {
+        let config = a.get(setup)?.0.clone();
+        let ssh = &a.get(peer)?.ssh;
+        let id = &a.get(run)?.id;
+        let child = match Production::start(ssh, config, id, *seconds) {
+            Ok(child) => Some(child),
+            Err(e) => {
+                report.session.borrow_mut().completion.production_flush = Proof::Failed;
+                report.fail("production", e);
+                None
+            }
+        };
+        Ok(Self { inner: RefCell::new(child) })
+    }
+    fn observe(&self, (_, report): &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> HostResult<Health> {
+        // Optional production is not authority over the raw media session.
+        if report.session.borrow().completion.production_flush != Proof::Failed {
+            if let Some(child) = self.inner.borrow_mut().as_mut() {
+                if let Err(error) = child.poll() {
+                    report.session.borrow_mut().completion.production_flush = Proof::Failed;
+                    report.fail("production", error);
+                }
+            }
+        }
+        Ok(Health::Current)
+    }
+    fn retire(&mut self, (_, report): &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> HostResult<Retirement> {
+        // Production survives the source and journal, including capture
+        // authorization release; its own decoder/hash has a separate receipt.
+        if report.graceful.get() && report.media_ok() && report.auth_ok()
+            && report.session.borrow().completion.production_flush != Proof::Failed {
+            if let Some(child) = self.inner.get_mut().as_mut() {
+                match child.finish() {
+                    Ok(()) => report.session.borrow_mut().completion.production_flush = Proof::Verified,
+                    Err(e) => {
+                        report.session.borrow_mut().completion.production_flush = Proof::Failed;
+                        report.fail("production", e);
+                    }
+                }
+            }
+        }
+        Ok(Retirement::Ready)
+    }
+}
