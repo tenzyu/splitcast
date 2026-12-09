@@ -24,7 +24,7 @@ let
       target = "splitcast_zero_native_ice";
       binary = "zero-native-ice-probes";
       cargoHash = "sha256-dMMzcPlDfKfCYq1MU/57b9JljJf3/vEvplQEYeysxic=";
-      sources = mediaSources ++ rustSources obsProduction ++ rustSources scenario ++ [ ../reactive/tests ../reactive/examples ];
+      sources = mediaSources ++ rustSources obsProduction ++ rustSources scenario ++ [ ../reactive/tests ];
       gpu = true;
     };
     encoder = {

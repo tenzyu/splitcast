@@ -117,7 +117,6 @@ Commands from splitcast-zero:
 
     cargo test --locked --offline --manifest-path reactive/Cargo.toml
     cargo test --locked --offline --manifest-path scenarios/native-ice/Cargo.toml
-    cargo run --locked --offline --manifest-path reactive/Cargo.toml --example lifecycle
 
 Physical capture/remote ICE/OBS acceptance requires separately authorized hardware
 and network testing. Both profiles retain the isolation guard. See
