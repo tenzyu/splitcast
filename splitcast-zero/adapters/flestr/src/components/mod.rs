@@ -12,3 +12,6 @@ pub use sender::{SenderSpec, ManagedSender, Pcm};
 pub use stream::{Stream, StreamSpec};
 pub use video::{VaDisplay, VideoPool, VideoSource};
 pub const RATE: u64 = 12_000_000;
+
+mod pipeline;
+pub use pipeline::{AuditedPipeline, PipelineHosts, PipelineSpec};

@@ -1,6 +1,7 @@
 //! Retained mounted graph; reconciliation, compensation, and task execution.
 use crate::{Error, Result, Access, Key, Ref, Resource, Health, Readiness, Retirement, Task};
-use crate::graph::{Diff, Graph, retirement_edges, topo};
+use crate::graph::{Graph, retirement_edges, topo};
+use crate::model::{Intent, Phase, Effect, Evidence};
 use crate::resource::{Edge, MountedGraph, host_call, typed};
 use std::{any::TypeId, collections::{BTreeMap, BTreeSet}};
 
@@ -8,6 +9,14 @@ use std::{any::TypeId, collections::{BTreeMap, BTreeSet}};
 pub enum Status { Stable, Pending(Key) }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event { Mount(Key), Update(Key), Retire(Key), Pending(Key), Ready(Key) }
+
+/// A committed generation and revision, distinct from a logical Ref.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stamp { key: Key, generation: u64, revision: u64 }
+impl Stamp {
+    pub fn generation(&self) -> u64 { self.generation }
+    pub fn revision(&self) -> u64 { self.revision }
+}
 
 /// Owns live resources, not merely the last desired graph.
 /// Explicit shutdown is required. An uncertified handle is quarantined on Drop.
@@ -18,8 +27,11 @@ pub struct Runtime {
     mounted_order: Vec<Key>,
     fault: Option<Error>,
     settled: bool,
+    readiness_only: bool,
     pub(super) events: Vec<Event>,
     stale: BTreeSet<Key>,
+    next_generation: u64,
+    quarantine: BTreeSet<Key>,
 }
 impl Runtime {
     pub fn new() -> Self { Self::default() }
@@ -44,130 +56,184 @@ impl Runtime {
     }
     fn retire(&mut self, key: &Key) -> Result<Status> {
         let mut old = self.mounted.remove(key).expect("mounted node");
-        old.retiring = true;
+        old.phase.begin_retire();
         let result = host_call(|| old.host.retire(old.props.as_ref(), old.inputs.as_ref(), &Access { mounted: &self.mounted, allowed: &old.deps, mounting: false }));
         match result {
             Ok(Retirement::Ready) => {
+                old.phase.retired(Evidence::Complete);
                 self.stale.remove(key);
                 self.mounted_order.retain(|k| k != key);
-                if let Err(e) = host_call(|| { drop(old); Ok(()) }) { return self.fail("drop", key, e); }
+                // Move the dependency list out before Drop. A destructor
+                // panic must not lose the closure on subsequent shutdowns.
+                let dependencies = std::mem::take(&mut old.deps);
+                if let Err(e) = host_call(|| { drop(old); Ok(()) }) {
+                    self.quarantine.extend(dependencies.into_iter().map(|d| d.key));
+                    return self.fail("drop", key, e);
+                }
                 self.events.push(Event::Retire(key.clone()));
                 Ok(Status::Stable)
             }
             Ok(Retirement::Pending) => {
+                old.phase.retired(Evidence::Pending);
                 self.mounted.insert(key.clone(), old);
                 self.events.push(Event::Pending(key.clone()));
                 Ok(Status::Pending(key.clone()))
             }
             Err(e) => {
+                old.phase.retired(Evidence::Unknown);
                 self.mounted.insert(key.clone(), old);
                 self.fail("retire", key, e)
             }
         }
     }
-    pub(super) fn reconcile(&mut self, graph: &Graph, desired_order: &[Key]) -> Result<Status> {
+    pub(super) fn reconcile(&mut self, graph: &Graph, desired_order: &[Key], desired_changed: bool) -> Result<Status> {
         if let Some(e) = &self.fault { return Err(e.clone()); }
         self.events.clear();
-        let old_order = self.order();
+        let resume = self.readiness_only && !desired_changed && self.stale.is_empty();
+        self.readiness_only = false;
         let mut changes = BTreeMap::new();
-        for key in &old_order {
-            let old = &self.mounted[key];
-            let change = if self.stale.contains(key) { Diff::Replace } else {
-                match graph.nodes.get(key) {
-                    Some(new) => host_call(|| Ok(new.diff(old)))?,
-                    None => Diff::Replace,
-                }
-            };
-            changes.insert(key.clone(), change);
-        }
-        // Solve monotone invalidation closure. A new consumer of an already
-        // reserved payload needs a fresh producer generation. Merely removing
-        // a consumer does not retire its producer (draining may need it).
-        // Each old node can be upgraded to Replace at most once.
-        loop {
-            let mut changed = false;
-            for key in &old_order {
-                if changes[key] == Diff::Replace { continue; }
-                if self.mounted[key].deps.iter().any(|d| {
-                    match changes.get(&d.key) {
-                        Some(Diff::Keep) => false,
-                        Some(Diff::Update) => d.edge == Edge::Strict,
-                        _ => true,
-                    }
-                }) {
-                    changes.insert(key.clone(), Diff::Replace);
-                }
-            }
-            for (key, spec) in &graph.nodes {
-                if matches!(changes.get(key), Some(Diff::Keep | Diff::Update)) { continue; }
-                for d in spec.deps() {
-                    if d.edge == Edge::Consume
-                        && self.mounted.get(&d.key).is_some_and(|n| n.claimed)
-                        && changes.get(&d.key) != Some(&Diff::Replace) {
-                        changes.insert(d.key.clone(), Diff::Replace);
-                        changed = true;
-                    }
-                }
-            }
-            if !changed { break; }
-        }
-        // No dependent is retired after its dependency, and no new mount occurs during draining.
         self.settled = false;
-        if changes.values().any(|change| *change == Diff::Replace) {
-            for key in self.retirement_order()? {
-                if changes[&key] == Diff::Replace {
-                    if let Status::Pending(k) = self.retire(&key)? { return Ok(Status::Pending(k)); }
+        if !resume {
+            let old_order = &self.mounted_order;
+            for key in old_order {
+                let old = &self.mounted[key];
+                let change = if self.stale.contains(key) { Intent::Replace } else {
+                    match graph.nodes.get(key) {
+                        Some(new) => host_call(|| Ok(new.diff(old)))?,
+                        None => Intent::Absent,
+                    }
+                };
+                if change != Intent::Keep { changes.insert(key.clone(), change); }
+            }
+            // Solve monotone invalidation closure. A new consumer of an already
+            // reserved payload needs a fresh producer generation. Merely removing
+            // a consumer does not retire its producer (draining may need it).
+            // Each old node can be upgraded to Replace at most once.
+            loop {
+                let mut changed = false;
+                for key in old_order {
+                    if changes.get(key).is_some_and(|i| i.removes()) { continue; }
+                    if self.mounted[key].deps.iter().any(|d| {
+                        match changes.get(&d.key) {
+                            None | Some(Intent::Keep) => false,
+                            Some(Intent::Update) => d.edge == Edge::Strict,
+                            _ => true,
+                        }
+                    }) {
+                        changes.insert(key.clone(), Intent::Replace);
+                    }
+                }
+                for (key, spec) in &graph.nodes {
+                    if self.mounted.contains_key(key) && !changes.get(key).is_some_and(|i| i.removes()) { continue; }
+                    for d in spec.deps() {
+                        if d.edge == Edge::Consume
+                            && self.mounted.get(&d.key).is_some_and(|n| n.claimed)
+                            && !changes.get(&d.key).is_some_and(|intent| intent.removes()) {
+                            changes.insert(d.key.clone(), Intent::Replace);
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed { break; }
+            }
+            // No new mount occurs during removal: mixing two independently
+            // validated retirement orders can introduce a cycle. Within the
+            // removal wave only the blocked dependency closure must wait.
+            if changes.values().any(|change| change.removes()) {
+                if let Status::Pending(k) = self.drain(|key| changes.get(key).is_some_and(|i| i.removes()))? {
+                    return Ok(Status::Pending(k));
                 }
             }
+            // Ordering policy is not physical identity. Once the old removal
+            // phase is complete, retained nodes form an induced subgraph of the
+            // validated desired graph. Adopt new ordering without recreating them.
+            for (key, node) in &mut self.mounted {
+                let after = graph.retire_after(key);
+                if node.retire_after.as_slice() != after { node.retire_after = after.to_vec(); }
+            }
         }
-        // Ordering policy is not physical identity. Once the old removal
-        // phase is complete, retained nodes form an induced subgraph of the
-        // validated desired graph. Adopt new ordering without recreating them.
-        for (key, node) in &mut self.mounted {
-            let after = &graph.nodes[key].lifecycle().retire_after;
-            if node.retire_after != *after { node.retire_after = after.clone(); }
-        }
+        let mut pending = None;
+        let mut unavailable = BTreeSet::new();
         for key in desired_order.iter().cloned() {
+            let phase = self.mounted.get(&key).map_or(Phase::Vacant, |n| n.phase);
+            let intent = changes.get(&key).copied().unwrap_or(Intent::Keep);
+            if phase.select(intent, true, true) == Effect::Idle { continue; }
             let spec = &graph.nodes[&key];
-            if self.mounted.contains_key(&key) {
-                let change = changes[&key];
-                debug_assert!(change != Diff::Replace);
-                if change == Diff::Update {
+            // The topological order establishes readiness in the common
+            // case. After a pending predecessor, inspect the actual
+            // readiness conditions, not just whether a handle exists.
+            let ready = pending.is_none() || (
+                spec.deps().iter().all(|d| !unavailable.contains(&d.key) && self.mounted.get(&d.key).is_some_and(|n| n.phase.published()))
+                && graph.start_after(&key).iter().all(|d| !unavailable.contains(&d.key) && self.mounted.get(&d.key).is_some_and(|n| n.phase.published()))
+            );
+            let effect = phase.select(if phase == Phase::Vacant { Intent::Keep } else { intent }, ready, true);
+            match effect {
+                Effect::Blocked => {
+                    // Missing and preparing nodes are already unavailable.
+                    // Only a published generation awaiting an update needs
+                    // an additional revision barrier.
+                    if phase.published() { unavailable.insert(key); }
+                    continue;
+                },
+                Effect::Idle | Effect::AwaitReady => {},
+                Effect::Update => {
                     let mut old = self.mounted.remove(&key).expect("mounted node");
-                    let result = host_call(|| spec.update(&mut old, &self.mounted));
+                    let revision = old.revision.checked_add(1);
+                    let result = match revision {
+                        Some(revision) => host_call(|| spec.update(&mut old, &self.mounted)).map(|()| old.revision = revision),
+                        None => Err(Error::new("generation revision exhausted")),
+                    };
                     self.mounted.insert(key.clone(), old);
                     if let Err(e) = result { return self.fail("update", &key, e); }
                     self.events.push(Event::Update(key.clone()));
                 }
-            } else {
-                for d in spec.deps().iter().filter(|d| d.edge == Edge::Consume) {
-                    let producer = self.mounted.get_mut(&d.key).expect("validated dependency mounted");
-                    if producer.claimed { return self.fail("mount", &key, Error::new("affine generation already reserved")); }
-                    producer.claimed = true;
-                }
-                match host_call(|| spec.mount(&self.mounted)) {
-                    Ok(new) => {
-                        self.mounted.insert(key.clone(), new);
-                        self.mounted_order.push(key.clone());
-                        self.events.push(Event::Mount(key.clone()));
+                Effect::Acquire => {
+                    let Some(generation) = self.next_generation.checked_add(1) else {
+                        return self.fail("mount", &key, Error::new("generation identity exhausted"));
+                    };
+                    for d in spec.deps().iter().filter(|d| d.edge == Edge::Consume) {
+                        let producer = self.mounted.get_mut(&d.key).expect("validated dependency mounted");
+                        if producer.claimed { return self.fail("mount", &key, Error::new("affine generation already reserved")); }
+                        producer.claimed = true;
                     }
-                    Err(e) => return self.fail("mount", &key, e),
+                    self.next_generation = generation;
+                    match host_call(|| spec.mount(&self.mounted, graph.retire_after(&key))) {
+                        Ok(mut new) => {
+                            new.generation = generation;
+                            self.mounted.insert(key.clone(), new);
+                            self.mounted_order.push(key.clone());
+                            self.events.push(Event::Mount(key.clone()));
+                        }
+                        Err(e) => return self.fail("mount", &key, e),
+                    }
                 }
+                Effect::Retire => return self.fail("commit", &key, Error::new("unretired generation in publication wave")),
             }
-            if !self.mounted[&key].ready {
+            if self.mounted[&key].phase.select(Intent::Keep, ready, true) == Effect::AwaitReady {
                 let mut node = self.mounted.remove(&key).expect("mounted node");
-                let ready = host_call(|| node.host.ready(node.props.as_ref(), node.inputs.as_ref(), &Access { mounted: &self.mounted, allowed: &node.deps, mounting: false }));
-                if matches!(ready, Ok(Readiness::Ready)) { node.ready = true; }
+                let result = host_call(|| node.host.ready(node.props.as_ref(), node.inputs.as_ref(), &Access { mounted: &self.mounted, allowed: &node.deps, mounting: false }));
+                node.phase.ready(match &result {
+                    Ok(Readiness::Ready) => Evidence::Complete,
+                    Ok(Readiness::Pending) => Evidence::Pending,
+                    Err(_) => Evidence::Unknown,
+                });
                 self.mounted.insert(key.clone(), node);
-                match ready {
+                match result {
                     Ok(Readiness::Ready) => self.events.push(Event::Ready(key)),
                     Ok(Readiness::Pending) => {
                         self.events.push(Event::Pending(key.clone()));
-                        return Ok(Status::Pending(key));
+                        pending.get_or_insert(key);
                     }
                     Err(e) => return self.fail("readiness", &key, e),
                 }
             }
+        }
+        if let Some(k) = pending {
+            // No removal or update remains if every blocked operation is
+            // acquisition/publication. On an unchanged declaration the next
+            // poll can resume that wave without recomputing invalidation.
+            self.readiness_only = unavailable.is_empty() && self.stale.is_empty();
+            return Ok(Status::Pending(k));
         }
         self.stale.clear();
         self.settled = true;
@@ -194,20 +260,22 @@ impl Runtime {
         }
         Ok(!self.stale.is_empty())
     }
-    /// Shutdown is explicit and retryable, including after host faults.
-    pub fn shutdown(&mut self) -> Result<Status> {
-        self.settled = false;
-        self.events.clear();
-        // Snapshot the actual retirement DAG. Propagate failures along
-        // both native ownership and explicit retirement order, even if a
-        // destructor panics after its host was removed from the map.
-        let edges = self.retirement_edges();
+    fn drain(&mut self, remove: impl Fn(&Key) -> bool) -> Result<Status> {
+        // Capture a valid order before effects. Preserve blockers on partial
+        // shutdown, including failures. Compute the reverse closure lazily
+        // on the exceptional path instead of building an additional graph
+        // for every successful commit.
         let order = self.retirement_order()?;
-        let mut blocked = BTreeSet::new();
+        let mut blocked = self.quarantine.clone();
         let mut pending = None;
         let mut error = None;
         for key in &order {
-            let failed = if blocked.contains(key) { true } else {
+            if !remove(key) { continue; }
+            let phase = self.mounted[key].phase;
+            let failed = if phase.select(Intent::Absent, true, !blocked.contains(key)) == Effect::Blocked {
+                true
+            } else {
+                // retire() preserves dependency targets if Drop panics.
                 match self.retire(key) {
                     Ok(Status::Stable) => false,
                     Ok(Status::Pending(k)) => { pending.get_or_insert(k); true },
@@ -215,22 +283,46 @@ impl Runtime {
                 }
             };
             if failed {
-                blocked.extend(edges.iter().filter(|(_, predecessors)| predecessors.contains(key)).map(|(k,_)| k.clone()));
+                if let Some(node) = self.mounted.get(key) {
+                    blocked.extend(node.deps.iter().map(|d| d.key.clone()));
+                } else {
+                    // The owner is gone, but the dependency proof is not.
+                    // Retain explicit retirement successors too.
+                    self.quarantine.extend(self.mounted.iter().filter(|(_,n)|
+                        n.retire_after.iter().any(|d| &d.key == key)).map(|(k,_)| k.clone()));
+                    blocked.extend(self.quarantine.iter().cloned());
+                }
+                blocked.extend(self.mounted.iter().filter(|(_,n)|
+                    n.retire_after.iter().any(|d| &d.key == key)).map(|(k,_)| k.clone()));
             }
         }
         if let Some(e) = error { return Err(e); }
+        if !self.quarantine.is_empty() {
+            return Err(Error::new("dependency closure quarantined after destructor failure"));
+        }
         if let Some(k) = pending { return Ok(Status::Pending(k)); }
-        self.fault = None;
-        self.stale.clear();
         Ok(Status::Stable)
     }
+
+    /// Explicit compensation, including after a host fault.
+    pub fn shutdown(&mut self) -> Result<Status> {
+        self.settled = false;
+        self.events.clear();
+        let result = self.drain(|_| true)?;
+        if result == Status::Stable {
+            self.fault = None;
+            self.stale.clear();
+        }
+        Ok(result)
+    }
+
     pub(super) fn run_task<R: Task>(&mut self, reference: &Ref<R>) -> Result<R::Output> {
         if !self.settled || self.fault.is_some() {
             return Err(Error::new("task requires a stable runtime"));
         }
         let key = &reference.key;
         let node = self.mounted.get(key).ok_or_else(|| Error::new("task absent"))?;
-        if node.kind != TypeId::of::<R>() || !node.ready || node.retiring || node.invoked {
+        if node.kind != TypeId::of::<R>() || !node.phase.published() || node.invoked {
             return Err(Error::new("task unavailable or already invoked"));
         }
         let mut node = self.mounted.remove(key).expect("validated task");
@@ -245,6 +337,26 @@ impl Runtime {
         // A failed task is terminal for its generation. Keep the native
         // ownership graph available for ordinary compensation/shutdown.
         match result { Ok(output) => Ok(output), Err(error) => self.fail("task", key, error) }
+    }
+    pub fn stamp<R: Resource>(&self, reference: &Ref<R>) -> Result<Stamp> {
+        self.get(reference)?;
+        let node = &self.mounted[&reference.key];
+        Ok(Stamp { key: reference.key.clone(), generation: node.generation, revision: node.revision })
+    }
+    pub fn is_current(&self, stamp: &Stamp) -> bool {
+        self.settled && self.mounted.get(&stamp.key).is_some_and(|n|
+            n.phase.published() && n.generation == stamp.generation && n.revision == stamp.revision)
+    }
+    pub(super) fn observe_at(&mut self, stamp: &Stamp) -> Result<Option<bool>> {
+        if !self.is_current(stamp) { return Ok(None); }
+        let node = &self.mounted[&stamp.key];
+        let result = host_call(|| node.host.observe(node.props.as_ref(), node.inputs.as_ref(),
+            &Access { mounted: &self.mounted, allowed: &node.deps, mounting: false }));
+        match result {
+            Ok(Health::Current) => Ok(Some(false)),
+            Ok(Health::Replace) => { self.stale.insert(stamp.key.clone()); Ok(Some(true)) },
+            Err(e) => self.fail("observe", &stamp.key, e),
+        }
     }
     pub fn get<R: Resource>(&self, reference: &Ref<R>) -> Result<&R> {
         if !self.settled { return Err(Error::new("runtime is not settled")); }

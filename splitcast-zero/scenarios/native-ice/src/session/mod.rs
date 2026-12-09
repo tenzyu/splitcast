@@ -12,7 +12,7 @@ use config::{Budget, Config, Stop};
 use report::Report;
 use splitcast_zero_capture_control::Revocation;
 use splitcast_zero_transport::components::EvidencePeer;
-use bindings::{Bindings, Native};
+use bindings::Native;
 pub use splitcast_zero_obs_production::ProductionBackend;
 use splitcast_zero_reactive::{App, State, Status};
 use std::{sync::atomic::AtomicBool, time::Duration};
@@ -41,14 +41,15 @@ pub fn run(profile: Profile, mode: Mode, seconds: u64, production_backend: Optio
     let streaming = State::new(true);
     let mut app = App::new(|scope| {
         let enabled = scope.read(&streaming);
-        scope.declare(enabled.then(|| desired::desired::<Native>(&request)))
+        if enabled { desired::desired::<Native>(scope, &request).map(Some) } else { Ok(None) }
     });
 
     let result = (|| -> Result<()> {
         while let Status::Pending(_) = app.settle(32)? {
             std::thread::sleep(Duration::from_millis(50));
         }
-        app.run_slot(Native::STREAM)?;
+        let stream = app.output().and_then(Option::as_ref).cloned().ok_or_else(|| anyhow::anyhow!("stream unavailable"))?;
+        app.run_task(&stream)?;
         Ok(())
     })();
     if let Err(e) = &result { request.report.fail("media", format!("{e:#}")); }
@@ -69,9 +70,10 @@ pub fn run(profile: Profile, mode: Mode, seconds: u64, production_backend: Optio
     }
     let retired = app.runtime().mounted_len() == 0;
     if !retired {
-        request.revocation.emergency(&request.report);
+        request.revocation.emergency();
         request.report.fail("runtime", "unretired dependency closure quarantined until process exit");
     }
+    report::capture_receipt(&request.report, &request.revocation);
     report::finish(&request.report, request.config, request.stop, &request.evidence_peer, retired, result)
 }
 

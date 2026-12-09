@@ -8,10 +8,11 @@ mod graph;
 mod reconcile;
 mod resource;
 mod retained;
+mod model;
 
 pub use app::{App, Component, Scope, State};
 pub use desired::{Desired, Slot, Node, ResolveInputs, Consumed, Identified};
-pub use reconcile::{Runtime, Status, Event};
+pub use reconcile::{Runtime, Status, Event, Stamp};
 pub use resource::{Access, AffineResource, Change, Consume, Dependency, Health, Identity,
     Inputs, Key, Readiness, Ref, Resource, Retirement, Task, Transfer};
 

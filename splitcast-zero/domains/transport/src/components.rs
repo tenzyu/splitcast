@@ -3,7 +3,7 @@ pub mod ssh;
 mod raw;
 use raw::Recorder;
 use splitcast_zero_evidence::{Report, RunDirectory, lifecycle::Proof, host, HostResult};
-use splitcast_zero_reactive::{Access, Error, Health, Ref, Resource, Retirement};
+use splitcast_zero_reactive::{Access, Component, Error, Health, Ref, Resource, Retirement, Scope};
 use std::{cell::RefCell, rc::Rc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,5 +80,25 @@ impl Resource for RawRecording {
         }
 
         Ok(Retirement::Ready)
+    }
+}
+
+/// The optional remote endpoint and raw recording capabilities.
+pub struct RemoteOutput<P, R, U>(std::marker::PhantomData<fn() -> (P,R,U)>);
+impl<P, R, U> Component for RemoteOutput<P,R,U>
+where
+    P: Resource<Props = EvidencePeer, Inputs = ()>,
+    U: Resource,
+    R: Resource<Props = RecorderSpec, Inputs = (Ref<P>, Ref<U>)>,
+{
+    type Props = (bool, EvidencePeer, Ref<U>, RecorderSpec);
+    type Output = (Option<Ref<P>>, Option<Ref<R>>);
+    fn render(scope: &mut Scope<'_>, (remote, evidence, run, spec): Self::Props)
+        -> HostResult<Self::Output>
+    {
+        if !remote { return Ok((None, None)); }
+        let peer = scope.resource::<P>("peer", evidence, ())?;
+        let recorder = scope.resource::<R>("recording", spec, (peer.clone(), run))?;
+        Ok((Some(peer), Some(recorder)))
     }
 }

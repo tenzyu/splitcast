@@ -3,6 +3,14 @@ mod bundle;
 pub(super) use splitcast_zero_evidence::Report;
 use splitcast_zero_evidence::lifecycle::Proof;
 use splitcast_zero_transport::components::EvidencePeer;
+/// Product projection of an independently owned capture receipt.
+pub(super) fn capture_receipt(report: &Report, authority: &splitcast_zero_capture_control::Revocation) {
+    let receipt = authority.receipt();
+    report.session.borrow_mut().completion.authorization_released =
+        if receipt.released { Proof::Verified } else { Proof::Unknown };
+    if let Some(failure) = receipt.failure { report.fail("authorization", failure); }
+}
+
 pub(super) fn finish(report: &Report, config: super::config::Config, stop: super::config::Stop,
         endpoint: &EvidencePeer, retired: bool, result: anyhow::Result<()>) -> anyhow::Result<()> {
     use anyhow::{Context, ensure};

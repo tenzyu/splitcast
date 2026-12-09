@@ -2,6 +2,9 @@
 
 One domain-independent retained resource graph, with no third-party dependencies.
 
+See [Computational model](COMPUTATIONAL-MODEL.md) for the state space,
+comparative study, and exact validation boundaries.
+
 ## Desired state as ordinary Rust values
 
 A Slot is a typed identity, not a host handle. A Node is a pure description;
@@ -29,6 +32,8 @@ secondary interpreter or domain-specific scheduler.
 The sample assumes application-provided Device, Output and Config. Tuple order
 does not encode execution order. Native input references define lifetime and
 access; start_after and retire_after are separate ordering constraints.
+Scope::require_ready and Scope::require_retired express the same temporal
+predicates between exported component capabilities, without exposing slots.
 A supplied ordering predecessor must be declared (Option omits absent
 constraints). A startup constraint orders readiness before a new mount,
 not the continued existence of an already mounted consumer. Retirement

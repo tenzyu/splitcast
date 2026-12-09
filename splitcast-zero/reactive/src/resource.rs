@@ -185,8 +185,9 @@ pub(super) struct Mounted {
     pub(super) inputs: Box<dyn Any>,
     pub(super) deps: Vec<Dependency>,
     pub(super) host: Box<dyn Host>,
-    pub(super) retiring: bool,
-    pub(super) ready: bool,
+    pub(super) phase: crate::model::Phase,
+    pub(super) generation: u64,
+    pub(super) revision: u64,
     pub(super) claimed: bool,
     pub(super) invoked: bool,
     pub(super) retire_after: Vec<OrderRef>,
@@ -214,7 +215,7 @@ impl Access<'_> {
     pub fn check_dependencies(&self) -> Result<()> {
         for dep in self.allowed {
             let node = self.mounted.get(&dep.key)
-                .filter(|n| n.kind == dep.kind && n.ready && !n.retiring)
+                .filter(|n| n.kind == dep.kind && n.phase.published())
                 .ok_or_else(|| Error::new(format!("dependency unavailable: {}", dep.key)))?;
             let access = Access { mounted: self.mounted, allowed: &node.deps, mounting: false };
             match host_call(|| node.host.observe(node.props.as_ref(), node.inputs.as_ref(), &access))? {
@@ -231,7 +232,7 @@ impl Access<'_> {
             return Err(Error::new(format!("undeclared dependency {}", reference.key)));
         }
         let node = self.mounted.get(&reference.key)
-            .filter(|n| !n.retiring && n.ready)
+            .filter(|n| n.phase.published())
             .ok_or_else(|| Error::new(format!("dependency unavailable: {}", reference.key)))?;
         node.host.any().downcast_ref::<R>()
             .ok_or_else(|| Error::new(format!("wrong dependency type: {}", reference.key)))

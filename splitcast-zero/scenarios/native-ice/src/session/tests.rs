@@ -1,7 +1,7 @@
 mod epoch_fixture;
 use super::*;
 use super::desired::desired;
-use splitcast_zero_flestr::components::{JournalSpec, SenderSpec, StreamSpec, LinkSpec};
+use splitcast_zero_flestr::components::{JournalSpec, SenderSpec, StreamSpec, LinkSpec, PipelineHosts};
 use splitcast_zero_transport::components::RecorderSpec;
 use splitcast_zero_reactive::{Access, App, Consume, Error, Readiness, Ref, Resource, Retirement, State, Status, Task};
 use splitcast_zero_reactive::Result as HostResult;
@@ -60,7 +60,7 @@ probe!(J, Journal, JournalSpec, Ref<U>);
 probe!(P, Peer, EvidencePeer, ());
 probe!(X, Setup, (ProductionBackend, u64), Ref<P>);
 probe!(D, Display, (), ());
-probe!(C, Authorization, (Report, Revocation), Ref<U>);
+probe!(C, Authorization, Revocation, Ref<U>);
 probe!(E, Epoch, Stop, Ref<C>);
 probe!(S, Serial, Stop, Ref<C>);
 probe!(G, Pool, (), Ref<D>);
@@ -79,7 +79,7 @@ impl Task for W {
     }
 }
 struct Mock;
-impl Bindings for Mock {
+impl PipelineHosts for Mock {
     type Run = U; type Journal = J; type Peer = P; type ObsSetup = X; type Display = D; type Authorization = C;
     type Epoch = E; type Serial = S; type Pool = G; type Source = V; type Link = L;
     type Recorder = R; type Production = O; type Sender = T; type Audio = A; type Stream = W;
@@ -104,11 +104,12 @@ fn same_operator_graph_completes_all_three_modes() -> HostResult<()> {
         let intent = State::new(true);
         let mut app = App::new(|s| {
             let enabled = s.read(&intent);
-            s.declare(enabled.then(|| desired::<Mock>(&f)))
+            if enabled { desired::<Mock>(s, &f).map(Some) } else { Ok(None) }
         });
         assert_eq!(app.settle(32)?, Status::Stable);
-        app.run_slot(Mock::STREAM)?;
-        assert!(app.run_slot(Mock::STREAM).is_err());
+        let stream = app.output().and_then(Option::as_ref).unwrap().clone();
+        app.run_task(&stream)?;
+        assert!(app.run_task(&stream).is_err());
         assert_eq!(app.runtime().mounted_len(), count);
         assert_eq!(app.render_count(), 1, "startup needs only one desired evaluation");
         let startup = trace();
@@ -178,7 +179,7 @@ fn every_mount_failure_compensates_exactly_the_acquired_hosts() -> HostResult<()
         let intent = State::new(true);
         let mut app = App::new(|s| {
             let enabled = s.read(&intent);
-            s.declare(enabled.then(|| desired::<Mock>(&f)))
+            if enabled { desired::<Mock>(s, &f).map(Some) } else { Ok(None) }
         });
         let error = app.settle(32).unwrap_err();
         assert!(error.to_string().contains("injected"), "{failed:?}: {error}");
@@ -206,7 +207,7 @@ fn readiness_and_retirement_pause_the_same_graph() -> HostResult<()> {
     let intent = State::new(true);
         let mut app = App::new(|s| {
             let enabled = s.read(&intent);
-            s.declare(enabled.then(|| desired::<Mock>(&f)))
+            if enabled { desired::<Mock>(s, &f).map(Some) } else { Ok(None) }
         });
     assert!(matches!(app.settle(32)?, Status::Pending(_)));
     let events = trace();
@@ -241,7 +242,7 @@ fn every_retirement_failure_preserves_uncertified_hosts_and_retries_once() -> Ho
         let intent = State::new(true);
         let mut app = App::new(|s| {
             let enabled = s.read(&intent);
-            s.declare(enabled.then(|| desired::<Mock>(&f)))
+            if enabled { desired::<Mock>(s, &f).map(Some) } else { Ok(None) }
         });
         app.settle(32)?;
         assert_eq!(trace().len(), ALL.len());
@@ -276,7 +277,7 @@ fn local_obs_uses_only_the_common_capture_graph() -> HostResult<()> {
         reset();
         FAIL.with(|f| f.set(failed));
         let f = facts(Mode::Remote, false);
-        let mut app = App::new(|s| s.declare(super::local::desired::<Mock>(&f.report, &f.revocation, 3, Stop(&STOP))));
+        let mut app = App::new(|s| super::local::desired::<Mock>(s, &f.report, &f.revocation, 3, Stop(&STOP)));
         let result = app.settle(32);
         assert_eq!(result.is_err(), failed.is_some());
         let startup = trace();

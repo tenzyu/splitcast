@@ -1,6 +1,6 @@
 //! Reactive state, scoped components, and the application event boundary.
-use crate::{Error, Result, Key, Ref, Resource, Runtime, Status, Task, Inputs};
-use crate::graph::{Graph, Lifecycle, Spec};
+use crate::{Error, Result, Key, Ref, Resource, Runtime, Status, Task, Inputs, Stamp};
+use crate::graph::{Graph, GraphChange, Lifecycle, OrderRef, Spec};
 use std::{any::{Any, TypeId}, cell::{Cell, RefCell}, collections::{BTreeMap, BTreeSet},
     marker::PhantomData, rc::Rc};
 
@@ -109,16 +109,37 @@ impl Scope<'_> {
     pub(super) fn resource_ordered<R: Resource>(&mut self, name: &str, props: R::Props, inputs: R::Inputs, lifecycle: Lifecycle) -> Result<Ref<R>> {
         let key = self.occupy(name)?;
         let deps = inputs.dependencies();
-        self.graph.nodes.insert(key.clone(), Rc::new(Spec::<R> { props, inputs, deps, lifecycle }));
+        self.graph.add_order(key.clone(), TypeId::of::<R>(), lifecycle)?;
+        self.graph.nodes.insert(key.clone(), Rc::new(Spec::<R> { props, inputs, deps }));
         Ok(Ref { key, marker: PhantomData })
     }
+    /// Product or component policy: a target must not begin a new physical
+    /// operation until a predecessor's desired generation is published.
+    /// Unlike Inputs this does not borrow or invalidate a native owner.
+    pub fn require_ready<A: Resource, B: Resource>(&mut self, target: &Ref<A>, predecessor: &Ref<B>) -> Result<()> {
+        self.graph.add_order(target.key.clone(), TypeId::of::<A>(), Lifecycle {
+            start_after: vec![OrderRef { key: predecessor.key.clone(), kind: TypeId::of::<B>() }],
+            retire_after: vec![],
+        })
+    }
+
+    /// When both owners are removed, a predecessor must have supplied its
+    /// retirement proof before the target retires. No implicit deletion of
+    /// a retained predecessor, no native handle access.
+    pub fn require_retired<A: Resource, B: Resource>(&mut self, target: &Ref<A>, predecessor: &Ref<B>) -> Result<()> {
+        self.graph.add_order(target.key.clone(), TypeId::of::<A>(), Lifecycle {
+            start_after: vec![],
+            retire_after: vec![OrderRef { key: predecessor.key.clone(), kind: TypeId::of::<B>() }],
+        })
+    }
+
 }
 
 /// Event-loop integration: set/dispatch renders and commits, flush polls pending retirement.
 /// A clean flush with unchanged observed versions does not evaluate components.
 pub struct App<F, O> {
     pub(super) id: u64, render: F, runtime: Runtime, desired: Option<Graph>, desired_order: Vec<Key>, output: Option<O>, watches: Vec<Watch>,
-    states: StateStore, components: ComponentStore, pending: bool, closed: bool, renders: u64,
+    states: StateStore, components: ComponentStore, pending: bool, closed: bool, renders: u64, validations: u64, commits: u64,
 }
 impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
     pub fn new(render: F) -> Self {
@@ -133,7 +154,7 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
             }
         };
         Self { id, render, runtime: Runtime::new(), desired: None, desired_order: vec![], output: None, watches: vec![], states: BTreeMap::new(), components: BTreeMap::new(),
-            pending: false, closed: false, renders: 0 }
+            pending: false, closed: false, renders: 0, validations: 0, commits: 0 }
     }
     pub fn runtime(&self) -> &Runtime { &self.runtime }
     pub fn output(&self) -> Option<&O> { self.output.as_ref() }
@@ -147,6 +168,8 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
         self.runtime.run_task(reference)
     }
     pub fn render_count(&self) -> u64 { self.renders }
+    pub fn validation_count(&self) -> u64 { self.validations }
+    pub fn commit_count(&self) -> u64 { self.commits }
     pub fn set<T: Clone + Eq + 'static>(&mut self, state: &State<T>, value: T) -> Result<Status> {
         state.set(value);
         self.settle(64)
@@ -160,6 +183,7 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
         if self.closed { return Err(Error::new("app closed")); }
         if let Some(e) = self.runtime.fault() { return Err(e.clone()); }
         let dirty = self.desired.is_none() || self.watches.iter().any(|w| w.version.get() != w.observed);
+        let mut changed = false;
         if dirty {
             let mut graph = Graph::default();
             let mut watches = vec![];
@@ -170,23 +194,31 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
             let output = (self.render)(&mut Scope { path: Key { app: self.id, path: Rc::from(""), lineage: Rc::new(vec![]) }, graph: &mut graph,
                 watches: &mut watches, states: &mut states, seen_states: &mut seen,
                 components: &mut components, seen_components: &mut seen_components })?;
-            let order = graph.order()?;
+            graph.normalize();
+            let delta = self.desired.as_ref().map_or(GraphChange::Topology, |old| graph.compare(old));
+            // Only topology changes can invalidate the previously certified
+            // order. Equal derivations do not enter reconciliation at all.
+            if delta == GraphChange::Topology {
+                self.desired_order = graph.order()?;
+                self.validations += 1;
+            }
+            changed = delta != GraphChange::Same;
             states.retain(|k,_| seen.contains(k));
             self.states = states;
             components.retain(|k,_| seen_components.contains(k));
             self.components = components;
             self.output = Some(output);
-            self.desired = Some(graph);
-            self.desired_order = order;
+            if changed { self.desired = Some(graph); }
             self.watches = watches;
             self.renders += 1;
         }
-        if !dirty && !self.pending {
+        if !changed && !self.pending {
             self.runtime.events.clear();
             return Ok(Status::Stable);
         }
         self.pending = true;
-        let status = self.runtime.reconcile(self.desired.as_ref().expect("rendered graph"), &self.desired_order)?;
+        self.commits += 1;
+        let status = self.runtime.reconcile(self.desired.as_ref().expect("rendered graph"), &self.desired_order, changed)?;
         self.pending = matches!(status, Status::Pending(_));
         Ok(status)
     }
@@ -197,6 +229,22 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
         if self.runtime.observe()? { self.pending = true; }
         self.settle(64)
     }
+    /// A queued observation can never act on a replacement generation or
+    /// on a newer committed revision. The host must observe actual state;
+    /// this notification is not a native completion certificate.
+    pub fn observe_at(&mut self, stamp: &Stamp) -> Result<Option<Status>> {
+        if self.closed || self.pending || self.watches.iter().any(|w| w.version.get() != w.observed) {
+            return Ok(None);
+        }
+        match self.runtime.observe_at(stamp)? {
+            None => Ok(None),
+            Some(changed) => {
+                self.pending |= changed;
+                self.settle(64).map(Some)
+            }
+        }
+    }
+
     /// Commit to a fixed point when host observations invalidate the render.
     /// Pending retirement yields to the caller, never spins. The bound detects
     /// an oscillating host/declaration feedback loop.

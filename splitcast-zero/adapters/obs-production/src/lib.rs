@@ -4,7 +4,7 @@ use remote::{Production, ProductionConfig};
 pub use remote::ProductionBackend;
 use splitcast_zero_evidence::{RunDirectory, Report, host, HostResult, lifecycle::Proof};
 use splitcast_zero_transport::components::RemotePeer;
-use splitcast_zero_reactive::{Access, Health, Ref, Resource, Retirement};
+use splitcast_zero_reactive::{Access, Component, Error, Health, Ref, Resource, Retirement, Scope};
 use std::cell::RefCell;
 
 /// Validates optional OBS requirements before capture authorization. The
@@ -69,5 +69,27 @@ impl Resource for ObsProduction {
             }
         }
         Ok(Retirement::Ready)
+    }
+}
+
+/// Optional OBS output; no knowledge of the media sender or its slots.
+pub struct RemoteObs<P, U, S, O>(std::marker::PhantomData<fn() -> (P,U,S,O)>);
+impl<P,U,S,O> Component for RemoteObs<P,U,S,O>
+where
+    P: Resource,
+    U: Resource,
+    S: Resource<Props = (ProductionBackend, u64), Inputs = Ref<P>>,
+    O: Resource<Props = (u64, Report), Inputs = (Ref<P>, Ref<U>, Ref<S>)>,
+{
+    type Props = (Option<ProductionBackend>, Option<Ref<P>>, Ref<U>, u64, Report);
+    type Output = (Option<Ref<S>>, Option<Ref<O>>);
+    fn render(scope: &mut Scope<'_>, (backend, peer, run, seconds, report): Self::Props)
+        -> HostResult<Self::Output>
+    {
+        let Some(backend) = backend else { return Ok((None, None)); };
+        let peer = peer.ok_or_else(|| Error::new("OBS output requires remote peer"))?;
+        let setup = scope.resource::<S>("preflight", (backend, seconds), peer.clone())?;
+        let output = scope.resource::<O>("output", (seconds, report), (peer, run, setup.clone()))?;
+        Ok((Some(setup), Some(output)))
     }
 }
