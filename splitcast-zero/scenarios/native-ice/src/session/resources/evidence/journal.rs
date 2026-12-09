@@ -2,7 +2,7 @@
 //! storage capacity or performs file I/O while offering records.
 use anyhow::{Context, Result, ensure};
 use flestr::LiveVideoAuditEvent;
-use crate::runtime::Profile;
+use crate::session::Profile;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -135,6 +135,37 @@ fn run_id() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Immutable identity of a run, independently owned from its writer.
+pub(in crate::session) struct RunDirectory {
+    pub id: String,
+    pub root: PathBuf,
+    pub sender: PathBuf,
+}
+impl RunDirectory {
+    pub(crate) fn create_default() -> Result<Self> {
+        let root = match std::env::var_os("ZC_EVIDENCE_ROOT") {
+            Some(path) => PathBuf::from(path),
+            None => {
+                let state = match std::env::var_os("XDG_STATE_HOME") {
+                    Some(path) => PathBuf::from(path),
+                    None => PathBuf::from(std::env::var_os("HOME").context("HOME required")?).join(".local/state"),
+                };
+                state.join("splitcast-zero/runs")
+            }
+        };
+        Self::create(&root)
+    }
+    fn create(base: &Path) -> Result<Self> {
+        let id = run_id()?;
+        fs::create_dir_all(base)?;
+        let root = base.join(&id);
+        DirBuilder::new().mode(0o700).create(&root)?;
+        let sender = root.join("sender");
+        DirBuilder::new().mode(0o700).create(&sender)?;
+        Ok(Self { id, root, sender })
+    }
+}
+
 pub(crate) struct Journal {
     profile: Profile,
     summary_terminal: bool,
@@ -146,18 +177,8 @@ pub(crate) struct Journal {
 }
 
 impl Journal {
-    pub(crate) fn open_default(limit:u64, profile: Profile) -> Result<Self> {
-        let root = match std::env::var_os("ZC_EVIDENCE_ROOT") {
-            Some(path) => PathBuf::from(path),
-            None => {
-                let state = match std::env::var_os("XDG_STATE_HOME") {
-                    Some(path) => PathBuf::from(path),
-                    None => PathBuf::from(std::env::var_os("HOME").context("HOME required")?).join(".local/state"),
-                };
-                state.join("splitcast-zero/runs")
-            }
-        };
-        Self::open_profile(&root, CHANNEL_CAPACITY, limit, profile)
+    pub(crate) fn open_run(run: &RunDirectory, limit: u64, profile: Profile) -> Result<Self> {
+        Self::open_in(run, CHANNEL_CAPACITY, limit, profile)
     }
 
     #[cfg(test)]
@@ -165,13 +186,14 @@ impl Journal {
         Self::open_profile(root, capacity, limit, Profile::Diagnostic)
     }
 
+    #[cfg(test)]
     fn open_profile(root: &Path, capacity: usize, limit: u64, profile: Profile) -> Result<Self> {
-        let run_id = run_id()?;
-        fs::create_dir_all(root)?;
-        let run = root.join(&run_id);
-        DirBuilder::new().mode(0o700).create(&run)?;
-        let dir = run.join("sender");
-        DirBuilder::new().mode(0o700).create(&dir)?;
+        Self::open_in(&RunDirectory::create(root)?, capacity, limit, profile)
+    }
+
+    fn open_in(run: &RunDirectory, capacity: usize, limit: u64, profile: Profile) -> Result<Self> {
+        let run_id = run.id.clone();
+        let dir = run.sender.clone();
         let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.join("events.jsonl"))?;
         let (tx, rx) = mpsc::sync_channel(capacity);
         let (report_tx, done) = mpsc::sync_channel(1);
@@ -182,6 +204,7 @@ impl Journal {
         Ok(Self { profile, summary_terminal: false, profile_valid: true, run_id, dir, handoff: Handoff { tx, attempted: 0, accepted: 0, limit }, done })
     }
 
+    #[cfg(test)]
     pub(crate) fn identity(&self) -> (&str, &Path) { (&self.run_id, &self.dir) }
 
     fn accept_profile(&mut self, record: Record) -> bool {

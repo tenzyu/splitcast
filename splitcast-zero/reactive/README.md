@@ -53,6 +53,16 @@ ownership dependencies; independent branches can shut down after a fault.
   Immutable shared keys avoid allocating on clone.
 - Mount dependencies before consumers. Readiness can be Pending; a partial mount is
   retained and no consumer starts before it is Ready.
+- Every lifecycle callback receives the actual committed Props and Inputs.
+  Native hosts need not store copies of declaration references or shared
+  application configuration. An update error preserves the previous committed
+  declaration; compensation must account for any partial native effects.
+- Task extends Resource with a foreground operation. A stable generation can be
+  invoked once with run_slot/run_task, with only its declared, ready dependencies.
+  No automatic retry, background scheduler or reconciliation while the task
+  borrows the graph. A failed or panicking task retains the graph for shutdown.
+  Access::check_dependencies observes that scope without modifying the graph;
+  observed replacement during a task is terminal to that invocation.
 - Retire dependents before their dependencies. Pending/error preserves the resource
   and its dependency closure. Independent branches can still shut down.
 - Host observations can update State. settle() iterates to a bounded fixed point
@@ -67,11 +77,25 @@ ownership dependencies; independent branches can shut down after a fault.
   Physical proofs remain the responsibility of the host. Data-plane loops bypass
   reconciliation and retain their existing scheduling authorities.
 
+## Implementation layout
+
+- resource.rs: typed host contract, identity, ownership, scoped access.
+- graph.rs: immutable declarations and validation of mount/retirement DAGs.
+- reconcile.rs: actual mounted graph, diff/commit, task and compensation.
+- app.rs: reactive state, component scope, application event boundary.
+- desired.rs: ordinary Rust declaration values and their lowering.
+- lib.rs: public exports and error type. No domain code.
+
 ## Splitcast integration
 
-The actual native-ice CLI now renders a graph over Journal, Peer, VA display,
-Capture authorization, Epoch, audio-device discovery, VAAPI Source, ICE or
-loopback Link, Recorder, optional Production, managed Sender and Audio Tap.
+The native-ice application lives in session/. Its desired graph comprises the run
+directory, journal writer, optional remote peer and OBS preflight, VA display,
+capture authorization, epoch, audio-device discovery, video source, media link,
+optional raw recording and OBS production, managed sender, audio tap and stream
+task. Loopback does not instantiate a remote peer. The foreground runner invokes
+only the stream task, and never assembles a second graph of host handles.
+Periodic health checks use Resource::observe through the task's declared inputs;
+the per-tick source revocation check and Flestr budget admission remain native.
 Its one-shot R10 intent changes from live to absent. Independent startup
 and retirement DAG constraints preserve the receiver/recorder/authorization/
 journal/production protocols without caller-maintained progress flags. GPU uncertainty quarantines

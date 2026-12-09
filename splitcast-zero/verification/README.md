@@ -54,3 +54,11 @@ startup and retirement cycle rejection before effects, scope identity,
 pending readiness/retirement, and order-only policy changes without host
 recreation. The native composition tests exercise the exact production
 declaration and require exactly two evaluations for an entire session.
+
+
+The resource contract tests require callbacks to receive committed props and
+inputs, reject invocation before graph settlement, enforce one foreground task
+invocation per mounted generation, and preserve the actual dependency graph
+on health drift or panic. The same session declaration is exercised in both
+profiles and all three modes; loopback has 11, remote raw has 13, and remote
+with OBS has 15 resources. All 15 mount/retirement fault points are injected.

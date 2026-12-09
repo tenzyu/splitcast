@@ -20,9 +20,9 @@ impl Recorder {
     pub(crate) fn start(ssh: &SshPeer, run_id: &str, seconds: u64, max_bytes:u64) -> Result<Self> {
         ensure!(run_id.len()==32 && run_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             "invalid recorder run identity");
-        let script = include_str!("record-receiver.py");
+        let script = include_str!("../../../record-receiver.py");
         let command = format!("python3 -u -c '{}' {run_id} {seconds} {max_bytes}", script.replace('\'', "'\\''"));
-        let child = crate::remote::command(ssh, &command).stdin(Stdio::piped()).stdout(Stdio::piped())
+        let child = super::super::transport::ssh::command(ssh, &command).stdin(Stdio::piped()).stdout(Stdio::piped())
             .stderr(Stdio::inherit()).spawn()?;
         let mut recorder = Self::from_child(child, run_id, max_bytes)?;
         recorder.drain_timeout = Duration::from_secs(12 * seconds.div_ceil(600));

@@ -47,7 +47,7 @@ impl ProductionConfig {
             r#"test "$contract" = splitcast-zero-obs-production-v2"#
         };
         let script = format!("test -x {EXECUTABLE} && contract=$({EXECUTABLE} --contract) && ({contracts}) || {{ echo 'Missing or incompatible receiver package: build .#zero-production into ~/.local/share/splitcast-zero/production' >&2; exit 1; }}");
-        let mut child = crate::remote::command(ssh, &script).stdin(Stdio::null()).spawn()?;
+        let mut child = super::super::transport::ssh::command(ssh, &script).stdin(Stdio::null()).spawn()?;
         if let Err(error) = wait(&mut child, Duration::from_secs(15)) {
             let _ = child.kill(); let _ = child.wait();
             return Err(error).context("OBS package preflight");
@@ -68,7 +68,7 @@ pub(crate) struct Production {
 impl Production {
     pub(crate) fn start(ssh: &SshPeer, config: ProductionConfig, run_id: &str, seconds: u64) -> Result<Self> {
         let script = format!("exec env {} {EXECUTABLE} {run_id} {seconds} {}", config.prefix, config.backend.name());
-        let child = crate::remote::command(ssh, &script).stdin(Stdio::piped()).stdout(Stdio::piped())
+        let child = super::super::transport::ssh::command(ssh, &script).stdin(Stdio::piped()).stdout(Stdio::piped())
             .stderr(Stdio::inherit()).spawn().context("launch isolated OBS consumer")?;
         let mut host = Self::from_child(child, run_id)?;
         let scale = seconds.div_ceil(600);

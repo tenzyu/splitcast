@@ -18,7 +18,7 @@ impl Resource for CaptureEpoch {
     fn mount(p: &Self::Props, _: &(), _: &Access<'_>) -> Result<Self> {
         Ok(Self(Epoch::open(&p.directory)?))
     }
-    fn retire(&mut self, _: &Access<'_>) -> Result<Retirement> {
+    fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> Result<Retirement> {
         // Only our held epoch descriptors retire; launcher authorization is external.
         Ok(Retirement::Ready)
     }

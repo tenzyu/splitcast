@@ -50,7 +50,7 @@ foreground process exits promptly on quarantined closures without attempting
 remote evidence collection while their control pipes remain live.
 
 The session's desired graph is a pure Rust value in
-scenarios/native-ice/src/runtime/composition.rs. Symbolic slots, optional
+scenarios/native-ice/src/session/desired.rs. Symbolic slots, optional
 nodes, and ordering constraints are resolved into the same runtime graph.
 Native ownership, startup readiness ordering and retirement ordering are
 distinct; the old application-level Progress flags and lifetimes function
@@ -59,6 +59,30 @@ evaluation and retires with one additional evaluation, including OBS.
 Both graphs are validated before any host effect. On failed retirement,
 the actual acquired dependency closure and ordered successors remain
 retained until safe cleanup or process exit.
+
+### Resource boundaries
+
+The old global Facts context and runtime/hosts.rs are removed. Immutable config
+is projected to individual resource props, and every native lifecycle callback
+receives the runtime-owned committed inputs. A native owner stores only its
+physical state. RunDirectory is distinct from JournalWriter, so the receiver
+and recording declare the run identity explicitly rather than looking it up
+through mutable session state. RemotePeer is absent in loopback; optional OBS
+preflight is owned by recording, not transport.
+
+The foreground Stream task declares the dependencies it borrows. It runs once
+per committed generation through the same runtime, with periodic scoped host
+observations at the existing 250 ms control cadence. A task failure or observed
+replacement is terminal and preserves the acquired graph for compensation.
+The per-tick epoch check, capture lease, Flestr tick budget, VPP and encoder
+data path remain native; reconciliation is not performed per video frame.
+
+The session module groups native resources and their protocol implementations by
+responsibility (capture, video, audio, transport, recording, evidence, sender,
+stream). Config and receipt aggregation are separate. The receipt ledger is
+shared observational data, not a second scheduler. Emergency authorization
+revocation and the terminal SSH evidence endpoint are explicitly separate
+capabilities; neither owns a live GPU or media worker.
 
 ## Capacity and evidence
 

@@ -1,12 +1,16 @@
+mod epoch_fixture;
 use super::*;
-use splitcast_zero_reactive::{Access, App, Consume, Error, Readiness, Ref, Resource, Retirement, State, Status};
+use super::desired::desired;
+use super::resources::{evidence::JournalSpec, recording::RecorderSpec, sender::SenderSpec,
+    stream::StreamSpec, transport::LinkSpec};
+use splitcast_zero_reactive::{Access, App, Consume, Error, Readiness, Ref, Resource, Retirement, State, Status, Task};
 use splitcast_zero_reactive::Result as HostResult;
 use std::cell::{Cell, RefCell};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Role { Journal, Peer, Display, Authorization, Epoch, Serial, Source, Link, Recorder, Production, Sender, Audio }
+enum Role { Run, Journal, Peer, Setup, Display, Authorization, Epoch, Serial, Source, Link, Recorder, Production, Sender, Audio, Stream }
 use Role::*;
-const ALL: [Role; 12] = [Journal, Peer, Display, Authorization, Epoch, Serial, Source, Link, Recorder, Production, Sender, Audio];
+const ALL: [Role; 15] = [Run, Journal, Peer, Setup, Display, Authorization, Epoch, Serial, Source, Link, Recorder, Production, Sender, Audio, Stream];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event { Mount(Role), Retire(Role), Pending(Role) }
 thread_local! {
@@ -23,22 +27,22 @@ fn reset() {
     trace(); FAIL.with(|x| x.set(None)); RETIRE_FAIL.with(|x| x.set(None)); WAIT_READY.with(|x| x.set(false)); WAIT_RETIRE.with(|x| x.set(false));
 }
 macro_rules! probe {
-    ($name:ident, $role:ident, $inputs:ty) => {
+    ($name:ident, $role:ident, $props:ty, $inputs:ty) => {
         struct $name;
         impl Resource for $name {
-            type Props = Facts;
+            type Props = $props;
             type Inputs = $inputs;
-            fn mount(_: &Facts, _: &Self::Inputs, _: &Access<'_>) -> HostResult<Self> {
+            fn mount(_: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> HostResult<Self> {
                 if FAIL.with(|f| f.get()) == Some($role) { return Err(Error::new(format!("injected {:?}", $role))); }
                 note(Event::Mount($role));
                 Ok(Self)
             }
-            fn ready(&mut self, _: &Access<'_>) -> HostResult<Readiness> {
+            fn ready(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> HostResult<Readiness> {
                 if $role == Epoch && WAIT_READY.with(Cell::get) {
                     note(Event::Pending($role)); Ok(Readiness::Pending)
                 } else { Ok(Readiness::Ready) }
             }
-            fn retire(&mut self, _: &Access<'_>) -> HostResult<Retirement> {
+            fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> HostResult<Retirement> {
                 if RETIRE_FAIL.with(Cell::get) == Some($role) {
                     return Err(Error::new(format!("injected retirement {:?}", $role)));
                 }
@@ -51,27 +55,37 @@ macro_rules! probe {
         }
     }
 }
-probe!(J, Journal, ());
-probe!(P, Peer, ());
-probe!(D, Display, Ref<P>);
-probe!(C, Authorization, (Ref<D>, Ref<J>));
-probe!(E, Epoch, Ref<C>);
-probe!(S, Serial, (Ref<C>, Ref<E>));
-probe!(V, Source, (Ref<D>, Ref<E>, Ref<S>));
-probe!(L, Link, (Ref<V>, Ref<P>, Ref<J>));
-probe!(R, Recorder, Ref<P>);
-probe!(O, Production, Ref<P>);
-probe!(T, Sender, (Ref<V>, Consume<L>, Ref<J>, Ref<E>, Option<Ref<R>>, Option<Ref<O>>));
-probe!(A, Audio, (Ref<T>, Ref<S>));
-#[derive(Clone)]
+probe!(U, Run, Report, ());
+probe!(J, Journal, JournalSpec, Ref<U>);
+probe!(P, Peer, EvidencePeer, ());
+probe!(X, Setup, (ProductionBackend, u64), Ref<P>);
+probe!(D, Display, (), ());
+probe!(C, Authorization, (Report, Revocation), Ref<U>);
+probe!(E, Epoch, Stop, Ref<C>);
+probe!(S, Serial, Stop, Ref<C>);
+probe!(V, Source, (Profile, Report), (Ref<D>, Ref<E>));
+probe!(L, Link, LinkSpec, (Option<Ref<P>>, Ref<U>));
+probe!(R, Recorder, RecorderSpec, (Ref<P>, Ref<U>));
+probe!(O, Production, (u64, Report), (Ref<P>, Ref<U>, Ref<X>));
+probe!(T, Sender, SenderSpec, (Ref<V>, Consume<L>, Ref<J>, Ref<E>));
+probe!(A, Audio, Report, (Ref<T>, Ref<S>));
+probe!(W, Stream, StreamSpec, (Ref<A>, Option<Ref<O>>, Option<Ref<R>>, Ref<L>, Ref<T>, Ref<V>, Ref<E>, Ref<J>));
+impl Task for W {
+    type Output = ();
+    fn run(&mut self, _: &StreamSpec, _: &Self::Inputs, a: &Access<'_>) -> HostResult<()> {
+        a.check_dependencies()
+
+    }
+}
 struct Mock;
 impl Bindings for Mock {
-    type Journal = J; type Peer = P; type Display = D; type Authorization = C;
+    type Run = U; type Journal = J; type Peer = P; type ObsSetup = X; type Display = D; type Authorization = C;
     type Epoch = E; type Serial = S; type Source = V; type Link = L;
-    type Recorder = R; type Production = O; type Sender = T; type Audio = A;
+    type Recorder = R; type Production = O; type Sender = T; type Audio = A; type Stream = W;
 }
-fn facts(mode: Mode, production: bool) -> Facts {
-    Facts::new(Budget::new(3).unwrap(), mode, production.then_some(ProductionBackend::Software), &STOP)
+fn facts(mode: Mode, production: bool) -> Request {
+    Request::new(Config { budget: Budget::new(3).unwrap(), mode,
+        production_backend: production.then_some(ProductionBackend::Software) }, Stop(&STOP))
 }
 fn before(events: &[Event], a: Event, b: Event) {
     let x = events.iter().position(|e| *e == a).unwrap_or_else(|| panic!("missing {a:?}: {events:?}"));
@@ -81,24 +95,31 @@ fn before(events: &[Event], a: Event, b: Event) {
 #[test]
 fn same_operator_graph_completes_all_three_modes() -> HostResult<()> {
     for (profile, mode, production, count) in [Profile::Diagnostic, Profile::Product].into_iter().flat_map(|profile|
-        [(Mode::Loopback, false, 10), (Mode::Remote, false, 11), (Mode::Remote, true, 12)]
+        [(Mode::Loopback, false, 11), (Mode::Remote, false, 13), (Mode::Remote, true, 15)]
             .into_iter().map(move |(m,p,c)| (profile,m,p,c))) {
         reset();
-        let f = Facts::new(Budget::for_profile(profile, 3).unwrap(), mode,
-            production.then_some(ProductionBackend::Software), &STOP);
+        let f = Request::new(Config { budget: Budget::for_profile(profile, 3).unwrap(), mode,
+            production_backend: production.then_some(ProductionBackend::Software) }, Stop(&STOP));
         let intent = State::new(true);
         let mut app = App::new(|s| {
             let enabled = s.read(&intent);
             s.declare(enabled.then(|| desired::<Mock>(&f)))
         });
         assert_eq!(app.settle(32)?, Status::Stable);
-        app.get_slot(Mock::SENDER)?;
+        app.run_slot(Mock::STREAM)?;
+        assert!(app.run_slot(Mock::STREAM).is_err());
         assert_eq!(app.runtime().mounted_len(), count);
         assert_eq!(app.render_count(), 1, "startup needs only one desired evaluation");
         let startup = trace();
         assert_eq!(startup.len(), count);
+        before(&startup, Event::Mount(Run), Event::Mount(Journal));
         before(&startup, Event::Mount(Journal), Event::Mount(Authorization));
-        before(&startup, Event::Mount(Peer), Event::Mount(Display));
+        if mode == Mode::Remote {
+            before(&startup, Event::Mount(Peer), Event::Mount(Display));
+        } else {
+            assert!(!startup.contains(&Event::Mount(Peer)));
+        }
+        if production { before(&startup, Event::Mount(Setup), Event::Mount(Display)); }
         before(&startup, Event::Mount(Display), Event::Mount(Authorization));
         before(&startup, Event::Mount(Authorization), Event::Mount(Epoch));
         before(&startup, Event::Mount(Epoch), Event::Mount(Serial));
@@ -106,6 +127,7 @@ fn same_operator_graph_completes_all_three_modes() -> HostResult<()> {
         before(&startup, Event::Mount(Source), Event::Mount(Link));
         before(&startup, Event::Mount(Link), Event::Mount(Sender));
         before(&startup, Event::Mount(Sender), Event::Mount(Audio));
+        before(&startup, Event::Mount(Audio), Event::Mount(Stream));
         if mode == Mode::Remote {
             before(&startup, Event::Mount(Link), Event::Mount(Recorder));
             before(&startup, Event::Mount(Recorder), Event::Mount(Sender));
@@ -124,11 +146,15 @@ fn same_operator_graph_completes_all_three_modes() -> HostResult<()> {
         assert_eq!(app.runtime().mounted_len(), 0);
         let retirement = trace();
         assert_eq!(retirement.len(), count);
+        before(&retirement, Event::Retire(Stream), Event::Retire(Audio));
         before(&retirement, Event::Retire(Audio), Event::Retire(Sender));
         before(&retirement, Event::Retire(Sender), Event::Retire(Link));
         before(&retirement, Event::Retire(Link), Event::Retire(Source));
         before(&retirement, Event::Retire(Source), Event::Retire(Authorization));
         before(&retirement, Event::Retire(Authorization), Event::Retire(Journal));
+        before(&retirement, Event::Retire(Journal), Event::Retire(Run));
+        if mode == Mode::Remote { before(&retirement, Event::Retire(Peer), Event::Retire(Run)); }
+        if production { before(&retirement, Event::Retire(Production), Event::Retire(Setup)); }
         if mode == Mode::Remote {
             before(&retirement, Event::Retire(Link), Event::Retire(Recorder));
             before(&retirement, Event::Retire(Recorder), Event::Retire(Source));
@@ -208,8 +234,8 @@ fn readiness_and_retirement_pause_the_same_graph() -> HostResult<()> {
 fn every_retirement_failure_preserves_uncertified_hosts_and_retries_once() -> HostResult<()> {
     for failed in ALL {
         reset();
-        let f = Facts::new(Budget::for_profile(Profile::Product, 3600).unwrap(),
-            Mode::Remote, Some(ProductionBackend::Software), &STOP);
+        let f = Request::new(Config { budget: Budget::for_profile(Profile::Product, 3600).unwrap(),
+            mode: Mode::Remote, production_backend: Some(ProductionBackend::Software) }, Stop(&STOP));
         let intent = State::new(true);
         let mut app = App::new(|s| {
             let enabled = s.read(&intent);

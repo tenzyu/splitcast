@@ -26,7 +26,7 @@ impl Resource for Base {
     fn update(&mut self, p: &Settings, _: &(), _: &Access<'_>) -> Result<()> {
         note("base update"); self.rate = p.rate; Ok(())
     }
-    fn retire(&mut self, _: &Access<'_>) -> Result<Retirement> {
+    fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> Result<Retirement> {
         note("base retire"); Ok(Retirement::Ready)
     }
 }
@@ -39,7 +39,7 @@ impl Resource for Leaf {
     fn mount(_: &(), parent: &Ref<Base>, a: &Access<'_>) -> Result<Self> {
         note("leaf mount"); Ok(Self { id: id(), parent_id: a.get(parent)?.id, parent: parent.clone() })
     }
-    fn retire(&mut self, a: &Access<'_>) -> Result<Retirement> {
+    fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, a: &Access<'_>) -> Result<Retirement> {
         assert_eq!(a.get(&self.parent)?.id, self.parent_id);
         if PANIC.with(Cell::get) { panic!("injected retire panic"); }
         if BLOCK.with(Cell::get) {
@@ -190,7 +190,7 @@ impl Resource for Recursive {
     type Props = ();
     type Inputs = Ref<Recursive>;
     fn mount(_: &(), _: &Ref<Self>, _: &Access<'_>) -> Result<Self> { panic!("invalid graph mounted") }
-    fn retire(&mut self, _: &Access<'_>) -> Result<Retirement> { unreachable!() }
+    fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> Result<Retirement> { unreachable!() }
 }
 #[test]
 fn invalid_graphs_have_no_host_effects() -> Result<()> {
@@ -276,7 +276,7 @@ impl Resource for Bad {
     fn mount(_: &bool, _: &(), _: &Access<'_>) -> Result<Self> { note("bad mount"); Ok(Self) }
     fn change(_: &bool, _: &bool) -> Change { Change::Update }
     fn update(&mut self, _: &bool, _: &(), _: &Access<'_>) -> Result<()> { Err(Error::new("partial update")) }
-    fn retire(&mut self, _: &Access<'_>) -> Result<Retirement> { note("bad retire"); Ok(Retirement::Ready) }
+    fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> Result<Retirement> { note("bad retire"); Ok(Retirement::Ready) }
 }
 #[test]
 fn failed_update_faults_and_requires_explicit_shutdown() -> Result<()> {
@@ -302,7 +302,7 @@ impl Resource for Sneaky {
     fn mount(p: &Ref<Base>, _: &(), a: &Access<'_>) -> Result<Self> {
         a.get(p)?; Ok(Self)
     }
-    fn retire(&mut self, _: &Access<'_>) -> Result<Retirement> { unreachable!() }
+    fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> Result<Retirement> { unreachable!() }
 }
 #[test]
 fn undeclared_host_access_is_rejected() -> Result<()> {
@@ -324,7 +324,7 @@ impl Resource for Socket {
     fn mount(p: &SocketAddr, _: &(), _: &Access<'_>) -> Result<Self> {
         Ok(Self(UdpSocket::bind(p)?))
     }
-    fn retire(&mut self, _: &Access<'_>) -> Result<Retirement> { Ok(Retirement::Ready) }
+    fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> Result<Retirement> { Ok(Retirement::Ready) }
 }
 #[test]
 fn real_os_socket_retained_and_released() -> Result<()> {
@@ -412,13 +412,13 @@ impl Resource for AsyncHost {
     type Props = ();
     type Inputs = ();
     fn mount(_: &(), _: &(), _: &Access<'_>) -> Result<Self> { note("async mount"); Ok(Self { id: id() }) }
-    fn ready(&mut self, _: &Access<'_>) -> Result<Readiness> {
+    fn ready(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> Result<Readiness> {
         Ok(if READY_GATE.with(Cell::get) { Readiness::Ready } else { Readiness::Pending })
     }
-    fn observe(&self, _: &Access<'_>) -> Result<Health> {
+    fn observe(&self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> Result<Health> {
         Ok(if STALE.with(|s| s.replace(false)) { Health::Replace } else { Health::Current })
     }
-    fn retire(&mut self, _: &Access<'_>) -> Result<Retirement> { note("async retire"); Ok(Retirement::Ready) }
+    fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> Result<Retirement> { note("async retire"); Ok(Retirement::Ready) }
 }
 struct AsyncChild;
 impl Resource for AsyncChild {
@@ -427,7 +427,7 @@ impl Resource for AsyncChild {
     fn mount(_: &(), dep: &Self::Inputs, a: &Access<'_>) -> Result<Self> {
         a.get(dep)?; note("child mount"); Ok(Self)
     }
-    fn retire(&mut self, _: &Access<'_>) -> Result<Retirement> { note("child retire"); Ok(Retirement::Ready) }
+    fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> Result<Retirement> { note("child retire"); Ok(Retirement::Ready) }
 }
 #[test]
 fn pending_mount_observation_and_dependency_invalidation() -> Result<()> {
@@ -477,7 +477,7 @@ impl Resource for Feedback {
     type Props = (bool, State<bool>);
     type Inputs = ();
     fn mount(p: &Self::Props, _: &(), _: &Access<'_>) -> Result<Self> { p.1.set(!p.0); Ok(Self) }
-    fn retire(&mut self, _: &Access<'_>) -> Result<Retirement> { Ok(Retirement::Ready) }
+    fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> Result<Retirement> { Ok(Retirement::Ready) }
 }
 #[test]
 fn commit_feedback_has_bounded_fixed_point() -> Result<()> {
@@ -510,7 +510,7 @@ impl Resource for StableLeaf {
         a.get(p.reference())?;
         Ok(Self { id: id(), parent: p.reference().clone() })
     }
-    fn retire(&mut self, a: &Access<'_>) -> Result<Retirement> {
+    fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, a: &Access<'_>) -> Result<Retirement> {
         a.get(&self.parent)?; Ok(Retirement::Ready)
     }
 }
@@ -539,7 +539,7 @@ impl Resource for Payload {
     fn mount(_: &(), _: &(), _: &Access<'_>) -> Result<Self> {
         let id = id(); Ok(Self { id, payload: Transfer::new(id) })
     }
-    fn retire(&mut self, _: &Access<'_>) -> Result<Retirement> { Ok(Retirement::Ready) }
+    fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> Result<Retirement> { Ok(Retirement::Ready) }
 }
 impl AffineResource for Payload {
     type Payload = u32;
@@ -552,7 +552,7 @@ impl Resource for Consumer {
     fn mount(_: &u32, p: &Self::Inputs, a: &Access<'_>) -> Result<Self> {
         Ok(Self(a.take(p)?))
     }
-    fn retire(&mut self, _: &Access<'_>) -> Result<Retirement> { Ok(Retirement::Ready) }
+    fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> Result<Retirement> { Ok(Retirement::Ready) }
 }
 #[test]
 fn consumed_generation_refreshes_only_when_needed() -> Result<()> {

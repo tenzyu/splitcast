@@ -8,7 +8,7 @@ impl Resource for Endpoint {
     fn mount(p: &SocketAddr, _: &(), _: &Access<'_>) -> Result<Self> {
         Ok(Self(UdpSocket::bind(p)?))
     }
-    fn retire(&mut self, _: &Access<'_>) -> Result<Retirement> {
+    fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> Result<Retirement> {
         Ok(Retirement::Ready)
     }
 }

@@ -71,7 +71,7 @@ pub(crate) struct Session {
     phase: Phase,
     stop: Option<StopReason>,
     pub completion: Completion,
-    pub audio: Option<crate::audio::AudioSummary>,
+    pub audio: Option<crate::session::resources::audio::AudioSummary>,
 }
 
 impl Session {

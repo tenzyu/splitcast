@@ -1,15 +1,4 @@
-//! Foreground Splitcast Zero session runtime.
-mod lifecycle;
-mod journal;
-mod runtime;
-mod recorder;
-mod capture;
-mod bundle;
-mod remote;
-mod audio;
-mod production;
-pub use production::ProductionBackend;
-pub use runtime::{MAX_SECONDS, MAX_PRODUCT_SECONDS, Mode, Profile, run};
-
-#[cfg(test)]
-mod epoch_fixture;
+//! Splitcast Zero foreground application.
+//! All resource lifecycle management belongs to the independent reactive crate.
+mod session;
+pub use session::{MAX_SECONDS, MAX_PRODUCT_SECONDS, Mode, Profile, ProductionBackend, run};

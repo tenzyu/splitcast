@@ -1,5 +1,8 @@
 //! Pure desired-state values. No renderer, scheduler or native operation here.
-use super::*;
+use crate::{App, Consume, Identity, Inputs, Key, Ref,
+    Resource, Result, Scope, Task};
+use crate::graph::{Lifecycle, OrderRef};
+use std::{any::TypeId, marker::PhantomData, rc::Rc};
 
 /// A typed symbolic identity, local to a component. Copying a slot does not
 /// allocate, acquire a host, or read the mounted graph.
@@ -74,6 +77,8 @@ resolve_tuple!(A:0,B:1,C:2);
 resolve_tuple!(A:0,B:1,C:2,D:3);
 resolve_tuple!(A:0,B:1,C:2,D:3,E:4);
 resolve_tuple!(A:0,B:1,C:2,D:3,E:4,F:5);
+resolve_tuple!(A:0,B:1,C:2,D:3,E:4,F:5,G:6);
+resolve_tuple!(A:0,B:1,C:2,D:3,E:4,F:5,G:6,H:7);
 
 struct OrderSlot { name: &'static str, kind: TypeId }
 impl OrderSlot {
@@ -147,6 +152,8 @@ desired_tuple!(A:0,B:1,C:2,D:3,E:4,F:5,G:6,H:7,I:8);
 desired_tuple!(A:0,B:1,C:2,D:3,E:4,F:5,G:6,H:7,I:8,J:9);
 desired_tuple!(A:0,B:1,C:2,D:3,E:4,F:5,G:6,H:7,I:8,J:9,K:10);
 desired_tuple!(A:0,B:1,C:2,D:3,E:4,F:5,G:6,H:7,I:8,J:9,K:10,L:11);
+desired_tuple!(A:0,B:1,C:2,D:3,E:4,F:5,G:6,H:7,I:8,J:9,K:10,L:11,M:12);
+desired_tuple!(A:0,B:1,C:2,D:3,E:4,F:5,G:6,H:7,I:8,J:9,K:10,L:11,M:12,N:13);
 
 impl Scope<'_> {
     pub fn declare(&mut self, desired: impl Desired) -> Result<()> { desired.describe(self) }
@@ -154,6 +161,11 @@ impl Scope<'_> {
 impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F,O> {
     /// Lookup a committed root slot. Components can return ordinary Ref values
     /// when a caller needs access to a resource in a nested scope.
+    pub fn run_slot<R: Task>(&mut self, slot: Slot<R>) -> Result<R::Output> {
+        let reference: Ref<R> = Ref { key: Key { app:self.id, path: Rc::from(""), lineage: Rc::new(vec![]) }.child(slot.name)?,
+            marker: PhantomData };
+        self.run_task(&reference)
+    }
     pub fn get_slot<R: Resource>(&self, slot: Slot<R>) -> Result<&R> {
         self.get(&Ref { key: Key { app:self.id, path: Rc::from(""), lineage: Rc::new(vec![]) }.child(slot.name)?,
             marker: PhantomData })

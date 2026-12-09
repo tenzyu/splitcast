@@ -1,12 +1,101 @@
 //! The native hot path. It is not a reconciliation scheduler.
 //! Upstream Flestr owns tick admission and transport; no frame-triggered render.
-use super::*;
-use crate::journal::Summary;
+use super::SenderSpec;
+use super::super::{video::VideoSource, transport::LinkInner};
+use super::super::evidence::{AttemptOutcome, Journal, Record, Summary};
+use crate::session::report::lifecycle::Proof;
+use crate::session::{config::{RATE, Config, Stop}, report::Report};
+use anyhow::{Context, Result, ensure};
+use splitcast_zero_capture_lease::{Epoch, now_ns};
+use splitcast_zero_encoding::vaapi::VISIBLE;
+use splitcast_zero_flestr::{Source, Update, av_provider};
+use flestr_media::{BackendChoice, VideoConfig, GopPolicy, VideoCodec};
+use flestr::{AudioConfig, AudioMode, Change, Control, Cut, FrameRate, LiveCaptureParts,
+    LiveVideoAuditEvent, LiveEncodeOutcome, PeerKeys, PlayoutDeadline, SenderHandle,
+    SenderConfig, SenderExtent, SenderMedia, WireEndOutcome,
+    media::{VideoLayout, VideoAdmissionStatus}, net::Driver, parameters::{BitRate, VideoBitRateLimit}};
+use std::{collections::{BTreeSet, VecDeque}, sync::atomic::Ordering, time::{Duration, Instant}};
 use splitcast_zero_reactive::{Readiness, Error};
 use flestr::{CaptureClock, LiveCaptureInput, LiveVideoAudit, StatusWatch,
     media::VideoTickBudget};
 
-pub(super) struct Live {
+// Submission/retirement correspondence is a streaming invariant, not a
+// second per-frame journal. The queue contains only outstanding identities.
+const OUTSTANDING_LIMIT: usize = 1024;
+const MIN_UNIQUE: usize = 10;
+
+struct Audit {
+    submitted: usize,
+    admitted: usize,
+    used: BTreeSet<u64>,
+    failed: usize,
+    encoded: usize,
+    gaps: usize,
+    pending: VecDeque<u64>,
+    consistent: bool,
+}
+impl Default for Audit {
+    fn default() -> Self {
+        Self {
+            submitted: 0, admitted: 0, used: BTreeSet::new(), failed: 0,
+            encoded: 0, gaps: 0, pending: VecDeque::with_capacity(OUTSTANDING_LIMIT),
+            consistent: true,
+        }
+    }
+}
+impl Audit {
+    fn consume(&mut self, event: LiveVideoAuditEvent) {
+        match event {
+            LiveVideoAuditEvent::Submitted { tick, capture_id, .. } => {
+                self.submitted += 1;
+                if self.used.len() < MIN_UNIQUE { self.used.insert(capture_id); }
+                if self.pending.len() < OUTSTANDING_LIMIT { self.pending.push_back(tick); }
+                else { self.consistent = false; }
+            }
+            LiveVideoAuditEvent::Encoded { tick, outcome } => {
+                self.encoded += 1;
+                self.admitted += usize::from(matches!(outcome, LiveEncodeOutcome::Completed(VideoAdmissionStatus::Admitted { .. })));
+                self.failed += usize::from(matches!(outcome, LiveEncodeOutcome::Failed));
+                if self.pending.pop_front() != Some(tick) { self.consistent = false; }
+            }
+            LiveVideoAuditEvent::Gap(_) => self.gaps += 1,
+            _ => {}
+        }
+    }
+    fn trace_complete(&self) -> bool {
+        self.consistent && self.pending.is_empty() && self.submitted == self.encoded
+    }
+}
+
+#[test]
+fn retirement_correspondence_is_streaming_and_fail_closed() {
+    let mut audit = Audit::default();
+    for tick in 0..20_000 {
+        audit.consume(LiveVideoAuditEvent::Submitted { tick, pts_us: tick * 16666, capture_id: tick });
+        audit.consume(LiveVideoAuditEvent::Encoded { tick, outcome: LiveEncodeOutcome::Completed(VideoAdmissionStatus::Admitted { join: true }) });
+    }
+    assert_eq!(audit.submitted, 20_000);
+    assert_eq!(audit.used.len(), MIN_UNIQUE);
+    assert!(audit.trace_complete());
+    audit.consume(LiveVideoAuditEvent::Submitted { tick: 20_000, pts_us: 0, capture_id: 1 });
+    audit.consume(LiveVideoAuditEvent::Encoded { tick: 20_001, outcome: LiveEncodeOutcome::Skipped });
+    assert!(!audit.trace_complete());
+}
+
+#[test]
+fn retirement_backlog_is_bounded_and_overflow_cannot_pass() {
+    let mut audit = Audit::default();
+    for tick in 0..=OUTSTANDING_LIMIT as u64 {
+        audit.consume(LiveVideoAuditEvent::Submitted { tick, pts_us: 0, capture_id: 1 });
+    }
+    assert_eq!(audit.pending.len(), OUTSTANDING_LIMIT);
+    for tick in 0..=OUTSTANDING_LIMIT as u64 {
+        audit.consume(LiveVideoAuditEvent::Encoded { tick, outcome: LiveEncodeOutcome::Skipped });
+    }
+    assert!(!audit.trace_complete());
+}
+
+pub(in crate::session) struct Live {
     pub handle: SenderHandle,
     clock: Option<CaptureClock>,
     start_deadline: Instant,
@@ -26,12 +115,12 @@ pub(super) struct Live {
 }
 
 impl Live {
-    pub fn start(facts: &Facts, source: &SourceHost, (driver, keys): (Driver, PeerKeys)) -> Result<Self> {
-        if facts.stop.load(Ordering::Relaxed) {
-            facts.session.borrow_mut().cancel_startup();
+    pub fn start(spec: &SenderSpec, source: &VideoSource, (driver, keys): (Driver, PeerKeys)) -> Result<Self> {
+        if spec.stop.0.load(Ordering::Relaxed) {
+            spec.report.session.borrow_mut().cancel_startup();
             anyhow::bail!("operator stopped before sender startup");
         }
-        let remote = facts.remote();
+        let remote = spec.remote();
         let config = VideoConfig { codec: VideoCodec::H264,
             backend: BackendChoice::Require(av_provider::BACKEND),
             bitrate_limit_bps: RATE, gop: GopPolicy::default() };
@@ -46,7 +135,7 @@ impl Live {
         let (parts, events) = SenderHandle::spawn_live_audited(driver, keys, transport,
             SenderMedia { layout, video: video_mode,
                 audio: AudioMode::ClockedPcm { wire: AudioConfig::pcm().channels(2),
-                    device_hz: std::num::NonZeroU32::new(crate::audio::HZ).unwrap() },
+                    device_hz: std::num::NonZeroU32::new(super::super::audio::HZ).unwrap() },
                 extent: SenderExtent::Live })?;
         let LiveCaptureParts { handle, video, .. } = parts;
         let budget = handle.video_tick_budget();
@@ -62,9 +151,9 @@ impl Live {
     pub fn clock(&self) -> splitcast_zero_reactive::Result<&CaptureClock> {
         self.clock.as_ref().ok_or_else(|| Error::new("sender is not ready"))
     }
-    pub fn ready(&mut self, facts: &Facts) -> Result<Readiness> {
+    pub fn ready(&mut self, stop: Stop) -> Result<Readiness> {
         if self.clock.is_some() { return Ok(Readiness::Ready); }
-        ensure!(!facts.stop.load(Ordering::Relaxed), "sender startup cancelled");
+        ensure!(!stop.0.load(Ordering::Relaxed), "sender startup cancelled");
         match self.handle.started().try_get() {
             Some(Ok(clock)) => { self.clock = Some(clock); Ok(Readiness::Ready) }
             Some(Err(e)) => Err(e.into()),
@@ -80,7 +169,7 @@ impl Live {
         }
     }
 
-    fn native_events(&self, source: &SourceHost, journal: &mut Journal, clock: &CaptureClock, tail: bool) -> Result<()> {
+    fn native_events(&self, source: &VideoSource, journal: &mut Journal, clock: &CaptureClock, tail: bool) -> Result<()> {
         let Some(timing) = &source.timing else { return Ok(()); };
         let deadline = tail.then(|| Instant::now() + Duration::from_secs(3));
         timing.drain(|r| {
@@ -106,39 +195,24 @@ impl Live {
         })
     }
 
-    pub fn drive(&mut self, facts: &Facts, source_host: &SourceHost, link: &mut LinkInner,
-        journal: &mut Journal, epoch: &Epoch, audio: &mut crate::audio::AudioCapture,
-        mut recorder: Option<&mut Recorder>, mut production: Option<&mut Production>) -> Result<()> {
+    pub fn drive(&mut self, config: Config, stop: Stop, report: &Report,
+        source_host: &VideoSource, journal: &mut Journal, epoch: &Epoch,
+        mut observe: impl FnMut() -> Result<()>) -> Result<()> {
         let clock = self.clock()?.clone();
         let mut source = source_host.source.borrow_mut();
         let source = source.as_mut().context("source retired")?;
         println!("MANAGED_OPENED loopback={} rate_cap={RATE} adaptive_recreation={} seconds={} debug_assertions={} layout={:?}",
-            !facts.remote(), facts.remote(), facts.budget.seconds, cfg!(debug_assertions), self.layout);
-        facts.session.borrow_mut().ready(Instant::now(), Duration::from_secs(facts.budget.seconds));
-        let detailed = facts.budget.profile.detailed();
+            !config.remote(), config.remote(), config.budget.seconds, cfg!(debug_assertions), self.layout);
+        report.session.borrow_mut().ready(Instant::now(), Duration::from_secs(config.budget.seconds));
+        let detailed = config.budget.profile.detailed();
         let mut next_control_poll = Instant::now();
         let mut next_summary = next_control_poll;
         loop {
             let now = Instant::now();
-            if facts.session.borrow_mut().poll(now, facts.stop.load(Ordering::Relaxed)).is_some() { break; }
+            if report.session.borrow_mut().poll(now, stop.0.load(Ordering::Relaxed)).is_some() { break; }
             if now >= next_control_poll {
                 next_control_poll = now + Duration::from_millis(250);
-                audio.check()?;
-                if facts.session.borrow().completion.production_flush != Proof::Failed {
-                    if let Some(p) = production.as_mut() {
-                        if let Err(error) = p.poll() {
-                            facts.session.borrow_mut().completion.production_flush = Proof::Failed;
-                            facts.fail("production", error);
-                        }
-                    }
-                }
-                if let Some(recorder) = recorder.as_mut() {
-                    if let Some(status) = recorder.poll_exit()? {
-                        facts.session.borrow_mut().completion.recorder_flush = Proof::Failed;
-                        anyhow::bail!("recorder exited before source seal: {status}");
-                    }
-                }
-                link.poll(facts)?;
+                observe()?;
             }
             ensure!(epoch.is_current(), "source epoch revoked");
             self.audit_events(journal, &clock, detailed);
@@ -185,14 +259,14 @@ impl Live {
         Ok(())
     }
 
-    fn abort(&mut self, facts: &Facts, link: &mut LinkInner, source: &SourceHost, journal: &mut Journal) -> Result<()> {
+    fn abort(&mut self, report: &Report, link: &mut LinkInner, source: &VideoSource, journal: &mut Journal) -> Result<()> {
         link.request_abort();
         let _ = self.video.try_unavailable();
         // Upstream CloseReceipt resolves only after worker join/socket release,
         // including the error result. Timeout is not a completion proof.
         match self.handle.abort().wait_timeout(Duration::from_secs(6)) {
             Some(Ok(_)) => {},
-            Some(Err(e)) => facts.fail("media", e),
+            Some(Err(e)) => report.fail("media", e),
             None => anyhow::bail!("sender worker join unconfirmed"),
         }
         if let Some(clock) = &self.clock {
@@ -203,34 +277,34 @@ impl Live {
 
     /// Domain-specific close protocol. Runtime decides *when* to invoke it,
     /// but only Flestr can certify sender completion.
-    pub fn retire(&mut self, facts: &Facts, source: &SourceHost, link: &mut LinkInner,
+    pub fn retire(&mut self, spec: &SenderSpec, source: &VideoSource, link: &mut LinkInner,
         journal: &mut Journal, epoch: &Epoch) -> Result<()> {
-        if !facts.graceful.get() {
-            return self.abort(facts, link, source, journal);
+        if !spec.report.graceful.get() {
+            return self.abort(&spec.report, link, source, journal);
         }
         let clock = self.clock()?.clone();
-        facts.session.borrow_mut().drain();
+        spec.report.session.borrow_mut().drain();
         let close = self.handle.close(Cut::Captured).wait_timeout(Duration::from_secs(8))
             .context("sender close timeout").and_then(|report| Ok(report?));
         let report = match close {
             Ok(report) => report,
             Err(e) => {
-                facts.session.borrow_mut().completion.sender_end = Proof::Failed;
-                facts.fail("media", e);
-                facts.graceful.set(false);
-                return self.abort(facts, link, source, journal);
+                spec.report.session.borrow_mut().completion.sender_end = Proof::Failed;
+                spec.report.fail("media", e);
+                spec.report.graceful.set(false);
+                return self.abort(&spec.report, link, source, journal);
             }
         };
         let pool_released = source.source.borrow().as_ref().is_some_and(Source::pool_released);
         {
-            let mut s = facts.session.borrow_mut();
+            let mut s = spec.report.session.borrow_mut();
             s.completion.sender_end = if report.wire_end == WireEndOutcome::Acknowledged { Proof::Verified } else { Proof::Failed };
             s.completion.gpu_pool = if pool_released { Proof::Verified } else { Proof::Failed };
         }
         // Native worker retired; capture admission stays sealed. The receiver
         // and recorder retire independently afterwards.
         let result = (|| -> Result<()> {
-            self.audit_events(journal, &clock, facts.budget.profile.detailed());
+            self.audit_events(journal, &clock, spec.profile.detailed());
             let stats = report.live_video.as_ref().context("missing live stats")?;
             println!("MANAGED_SUMMARY attempts={} published={} no_offer={} pool_busy={} input_full={} sampled_unique_at_least={} submitted={} admitted={} failed={} audit_dropped={} stats={stats:?}",
                 self.attempts,self.published,self.misses,self.busy,self.full,self.audit.used.len(),
@@ -241,7 +315,7 @@ impl Live {
             println!("MANAGED_TIMING budget_already_due={} published_after_due={}",self.budget_late,self.publish_late);
             self.native_events(source, journal, &clock, true)?;
             let native_dropped = source.timing.as_ref().map_or(0, |t| t.dropped());
-            if !facts.budget.profile.detailed() {
+            if !spec.profile.detailed() {
                 let owned = source.source.borrow();
                 journal.offer_after_drain(self.summary(&clock, owned.as_ref().context("source retired")?, true),
                     Instant::now() + Duration::from_secs(3));
@@ -259,7 +333,7 @@ impl Live {
                 "insufficient managed sender coverage; not a sustained FPS gate");
             Ok(())
         })();
-        if let Err(e) = result { facts.fail("media", e); }
+        if let Err(e) = result { spec.report.fail("media", e); }
         Ok(())
     }
 }

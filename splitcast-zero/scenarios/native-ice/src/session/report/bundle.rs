@@ -11,7 +11,7 @@ use std::{
 };
 
 const MAX_ARCHIVE: libc::rlim_t = 100 * 1024 * 1024;
-const SCRIPT: &str = include_str!("bundle.py");
+const SCRIPT: &str = include_str!("../../bundle.py");
 
 fn wait(child: &mut Child, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
@@ -30,7 +30,7 @@ fn wait(child: &mut Child, timeout: Duration) -> Result<()> {
 }
 
 pub(crate) fn collect(ssh: &SshPeer, run_id: &str, dir: &Path, decode: bool, production: bool, seconds: u64) -> Result<Value> {
-    ensure!((3..=crate::runtime::MAX_PRODUCT_SECONDS).contains(&seconds), "evidence duration outside bound");
+    ensure!((3..=crate::session::MAX_PRODUCT_SECONDS).contains(&seconds), "evidence duration outside bound");
     let scale = seconds.div_ceil(600);
     let archive_limit = MAX_ARCHIVE * scale;
     let mode = if decode { "decode" } else { "partial" };
@@ -38,7 +38,7 @@ pub(crate) fn collect(ssh: &SshPeer, run_id: &str, dir: &Path, decode: bool, pro
     let command = format!("python3 -u -c '{}' archive {run_id} {mode} {scope} {seconds}", SCRIPT.replace('\'', "'\\''"));
     let pending = dir.join("remote-evidence.tar.partial");
     let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&pending)?;
-    let mut cmd = crate::remote::command(ssh, &command);
+    let mut cmd = crate::session::resources::transport::ssh::command(ssh, &command);
     cmd.stdin(Stdio::null()).stdout(Stdio::from(file)).stderr(Stdio::inherit());
     // SAFETY: only an async-signal-safe libc call in the child before exec.
     unsafe {

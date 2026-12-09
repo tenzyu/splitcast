@@ -16,10 +16,10 @@ impl Resource for Device {
     fn mount(name: &Self::Props, _: &(), _: &Access<'_>) -> Result<Self> {
         note('+',name); Ok(Self(name))
     }
-    fn ready(&mut self, _: &Access<'_>) -> Result<Readiness> {
+    fn ready(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> Result<Readiness> {
         Ok(if WAIT.with(Cell::get)==Some(self.0) { Readiness::Pending } else { Readiness::Ready })
     }
-    fn retire(&mut self, _: &Access<'_>) -> Result<Retirement> {
+    fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> Result<Retirement> {
         if FAIL.with(Cell::get)==Some(self.0) { return Err(Error::new("injected retire")); }
         if WAIT.with(Cell::get)==Some(self.0) { return Ok(Retirement::Pending); }
         note('-',self.0); Ok(Retirement::Ready)
@@ -165,7 +165,7 @@ impl Resource for Consumer {
     fn mount(_: &(), input: &Self::Inputs, a: &Access<'_>) -> Result<Self> {
         a.get(input)?; note('+',"consumer"); Ok(Self)
     }
-    fn retire(&mut self, _: &Access<'_>) -> Result<Retirement> {
+    fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> Result<Retirement> {
         note('-',"consumer"); Ok(Retirement::Ready)
     }
 }
