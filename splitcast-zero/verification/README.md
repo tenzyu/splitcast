@@ -47,3 +47,10 @@ The runtime tests exhaust 4096 six-step affine command sequences. These
 are executable finite tests, not a proof of all possible interleavings.
 The managed worker handshake test is opt-in and needs UDP loopback.
 See PRODUCT.md for the physical gates.
+
+
+The desired-state interface tests also check declaration-order independence,
+startup and retirement cycle rejection before effects, scope identity,
+pending readiness/retirement, and order-only policy changes without host
+recreation. The native composition tests exercise the exact production
+declaration and require exactly two evaluations for an entire session.

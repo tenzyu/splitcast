@@ -2,7 +2,7 @@
 //! Resource retirement certifies safe host destruction, not media success.
 //! All domain completion proofs and errors are separately recorded.
 use super::*;
-use splitcast_zero_reactive::{Access, AffineResource, Consume, Error, Health, Readiness, Ref, Resource, Retirement, State, Transfer};
+use splitcast_zero_reactive::{Access, AffineResource, Consume, Error, Health, Readiness, Ref, Resource, Retirement, Transfer};
 use splitcast_zero_reactive::Result as HostResult;
 use std::{cell::{Cell, RefCell}, path::PathBuf, rc::{Rc, Weak}};
 use flestr_platform::IntelVaDisplay;
@@ -14,18 +14,6 @@ pub(super) fn host_error(e: impl std::fmt::Display) -> Error {
 }
 pub(super) fn host<T>(r: anyhow::Result<T>) -> HostResult<T> { r.map_err(host_error) }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Progress {
-    pub journal_open: bool,
-    pub link_open: bool,
-    pub recorder_open: bool,
-    pub sender_retired: bool,
-    pub link_retired: bool,
-    pub recorder_retired: bool,
-    pub capture_retired: bool,
-    pub journal_retired: bool,
-}
-
 /// Session evidence is not resource ownership. It is shared observation
 /// authority, survives failed render/commit, and contains no native handles
 /// except the independently owned SSH endpoint used to collect evidence.
@@ -34,7 +22,7 @@ pub(super) struct RunFacts {
     pub mode: Mode,
     pub production_backend: Option<ProductionBackend>,
     pub stop: &'static AtomicBool,
-    pub progress: State<Progress>,
+    pub journal_retired: Cell<bool>,
     pub session: RefCell<Session>,
     pub graceful: Cell<bool>,
     pub failures: RefCell<BTreeMap<&'static str, String>>,
@@ -56,14 +44,11 @@ impl Facts {
         let remote = mode == Mode::Remote;
         Self(Rc::new(RunFacts {
             budget, mode, production_backend, stop,
-            progress: State::new(Progress { recorder_retired: !remote, ..Progress::default() }),
+            journal_retired: Cell::new(false),
             session: RefCell::new(Session::new(remote, production_backend.is_some())),
             graceful: Cell::new(false), failures: RefCell::new(BTreeMap::new()),
             identity: RefCell::new(None), ssh: RefCell::new(None), authorization: RefCell::new(Weak::new()),
         }))
-    }
-    pub fn mark(&self, f: impl FnOnce(&mut Progress)) {
-        let mut p = self.progress.get(); f(&mut p); self.progress.set(p);
     }
     pub fn fail(&self, scope: &'static str, e: impl std::fmt::Display) {
         let message = e.to_string();
@@ -95,7 +80,7 @@ impl Resource for JournalHost {
         let (id, dir) = journal.identity();
         println!("ZC_RUN_ID {id} sender_evidence={}", dir.display());
         *p.identity.borrow_mut() = Some((id.to_owned(), dir.to_owned()));
-        p.mark(|x| x.journal_open = true);
+
         Ok(Self { journal: RefCell::new(Some(journal)), facts: p.clone() })
     }
     fn retire(&mut self, _: &Access<'_>) -> HostResult<Retirement> {
@@ -103,7 +88,7 @@ impl Resource for JournalHost {
             let result = journal.finish(self.facts.media_ok() && self.facts.graceful.get(), Duration::from_secs(5));
             if let Err(e) = result { self.facts.fail("journal", e); }
         }
-        self.facts.mark(|x| x.journal_retired = true);
+        self.facts.journal_retired.set(true);
         Ok(Retirement::Ready)
     }
 }
@@ -164,7 +149,7 @@ impl Resource for CaptureHost {
             if result.is_ok() { Proof::Verified } else { Proof::Unknown };
         if let Err(e) = result { self.facts.fail("authorization", e); }
         // Drop closes the local authorization pipe even on unconfirmed release.
-        self.facts.mark(|x| x.capture_retired = true);
+
         Ok(Retirement::Ready)
     }
 }
@@ -302,7 +287,7 @@ impl Resource for Link {
             let (sender, sender_keys, rx) = LinkInner::loopback(sink.clone())?;
             (sender,sender_keys,Some(rx),None)
         };
-        p.mark(|x| x.link_open = true);
+
         Ok(Self { inner: RefCell::new(LinkInner {
             remote_receiver, rx, sink
         }), sender: Transfer::new((driver,keys)), facts: p.clone() })
@@ -355,7 +340,7 @@ impl Resource for Link {
                 host(r.abort_and_wait())?;
             }
         }
-        self.facts.mark(|x| x.link_retired = true);
+
         Ok(Retirement::Ready)
     }
 }
@@ -371,7 +356,7 @@ impl Resource for RecorderHost {
         let ssh = a.get(peer)?.ssh.as_ref().ok_or_else(|| Error::new("recorder requires remote peer"))?;
         let (id, _) = p.identity()?;
         let recorder = host(Recorder::start(ssh, &id, p.budget.seconds, p.budget.recording_bytes))?;
-        p.mark(|x| x.recorder_open = true);
+
         Ok(Self { inner: RefCell::new(Some(recorder)), facts: p.clone() })
     }
     fn retire(&mut self, _: &Access<'_>) -> HostResult<Retirement> {
@@ -383,7 +368,7 @@ impl Resource for RecorderHost {
                 if let Err(e) = result { self.facts.fail("media", e); }
             }
         }
-        self.facts.mark(|x| x.recorder_retired = true);
+
         Ok(Retirement::Ready)
     }
 }
@@ -461,7 +446,7 @@ impl Resource for SenderHost {
         let mut journal = journal.journal.borrow_mut();
         let journal = journal.as_mut().ok_or_else(|| Error::new("journal retired before sender"))?;
         host(self.live.get_mut().retire(&self.facts, source, &mut link.inner.borrow_mut(), journal, epoch.epoch()?))?;
-        self.facts.mark(|x| x.sender_retired = true);
+
         Ok(Retirement::Ready)
     }
 }

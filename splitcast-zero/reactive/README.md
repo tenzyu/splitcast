@@ -2,6 +2,41 @@
 
 One domain-independent retained resource graph, with no third-party dependencies.
 
+## Desired state as ordinary Rust values
+
+A Slot is a typed identity, not a host handle. A Node is a pure description;
+tuples and Option compose descriptions without a JSX dialect, proc macro,
+secondary interpreter or domain-specific scheduler.
+
+    const DEVICE: Slot<Device> = Slot::new("device");
+    const OUTPUT: Slot<Output> = Slot::new("output");
+
+    fn desired(config: &Config) -> impl Desired {
+        (
+            DEVICE.with(&config.device, ()),
+            OUTPUT.with(&config.output, DEVICE),
+        )
+    }
+
+    let mut app = App::new(|scope| {
+        let enabled = scope.read(&streaming);
+        scope.declare(enabled.then(|| desired(&config)))
+    });
+
+    app.settle(32)?;
+    app.set(&streaming, false)?;
+
+The sample assumes application-provided Device, Output and Config. Tuple order
+does not encode execution order. Native input references define lifetime and
+access; start_after and retire_after are separate ordering constraints.
+A supplied ordering predecessor must be declared (Option omits absent
+constraints). A startup constraint orders readiness before a new mount,
+not the continued existence of an already mounted consumer. Retirement
+constraints order nodes that actually retire together. Changing an ordering
+policy alone does not recreate a retained host. A pending or failed
+retirement blocks all successors in the actual retirement DAG, including
+ownership dependencies; independent branches can shut down after a fault.
+
 ## Semantics
 
 - Components render immutable typed declarations. Each has scoped type/key identity,
@@ -37,9 +72,9 @@ One domain-independent retained resource graph, with no third-party dependencies
 The actual native-ice CLI now renders a graph over Journal, Peer, VA display,
 Capture authorization, Epoch, audio-device discovery, VAAPI Source, ICE or
 loopback Link, Recorder, optional Production, managed Sender and Audio Tap.
-Its one-shot R10 intent changes from live to draining; independent completion
-observations retain the receiver/recorder/authorization/journal/production
-resources until their respective protocols finish. GPU uncertainty quarantines
+Its one-shot R10 intent changes from live to absent. Independent startup
+and retirement DAG constraints preserve the receiver/recorder/authorization/
+journal/production protocols without caller-maintained progress flags. GPU uncertainty quarantines
 the Source's ownership closure, while capture authorization is independently
 revoked. Native lease protocol, encoder ABI and media hot path are not replaced.
 An epoch loss is terminal for this isolated session, not permission to restart.

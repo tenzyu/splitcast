@@ -49,6 +49,17 @@ authorization revocation remains independent of native destruction. The
 foreground process exits promptly on quarantined closures without attempting
 remote evidence collection while their control pipes remain live.
 
+The session's desired graph is a pure Rust value in
+scenarios/native-ice/src/runtime/composition.rs. Symbolic slots, optional
+nodes, and ordering constraints are resolved into the same runtime graph.
+Native ownership, startup readiness ordering and retirement ordering are
+distinct; the old application-level Progress flags and lifetimes function
+are removed. With synchronous mock hosts, every profile starts with one
+evaluation and retires with one additional evaluation, including OBS.
+Both graphs are validated before any host effect. On failed retirement,
+the actual acquired dependency closure and ordered successors remain
+retained until safe cleanup or process exit.
+
 ## Capacity and evidence
 
 | Scope | Diagnostic maximum | Product maximum |

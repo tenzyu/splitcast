@@ -21,6 +21,15 @@ impl From<std::io::Error> for Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
+mod desired;
+pub use desired::{Desired, Slot, Node, ResolveInputs, Consumed, Identified};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OrderRef { key: Key, kind: TypeId }
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Lifecycle { start_after: Vec<OrderRef>, retire_after: Vec<OrderRef> }
+
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Key { app: u64, path: Rc<str>, lineage: Rc<Vec<TypeId>> }
 impl Key {
@@ -186,6 +195,7 @@ struct Mounted {
     retiring: bool,
     ready: bool,
     claimed: bool,
+    retire_after: Vec<OrderRef>,
 }
 type MountedGraph = BTreeMap<Key, Mounted>;
 
@@ -222,14 +232,16 @@ enum Diff { Keep, Update, Replace }
 trait Declaration {
     fn kind(&self) -> TypeId;
     fn deps(&self) -> &[Dependency];
+    fn lifecycle(&self) -> &Lifecycle;
     fn diff(&self, old: &Mounted) -> Diff;
     fn mount(&self, graph: &MountedGraph) -> Result<Mounted>;
     fn update(&self, old: &mut Mounted, graph: &MountedGraph) -> Result<()>;
 }
-struct Spec<R: Resource> { props: R::Props, inputs: R::Inputs, deps: Vec<Dependency> }
+struct Spec<R: Resource> { props: R::Props, inputs: R::Inputs, deps: Vec<Dependency>, lifecycle: Lifecycle }
 impl<R: Resource> Declaration for Spec<R> {
     fn kind(&self) -> TypeId { TypeId::of::<R>() }
     fn deps(&self) -> &[Dependency] { &self.deps }
+    fn lifecycle(&self) -> &Lifecycle { &self.lifecycle }
     fn diff(&self, old: &Mounted) -> Diff {
         if old.retiring || old.kind != self.kind() { return Diff::Replace; }
         if old.inputs.downcast_ref::<R::Inputs>() != Some(&self.inputs) || old.deps != self.deps {
@@ -247,9 +259,10 @@ impl<R: Resource> Declaration for Spec<R> {
         let props = Box::new(self.props.clone());
         let inputs = Box::new(self.inputs.clone());
         let deps = self.deps.clone();
+        let retire_after = self.lifecycle.retire_after.clone();
         let host = R::mount(&self.props, &self.inputs, &Access { mounted: graph, allowed: &self.deps, mounting: true })?;
         Ok(Mounted { kind: self.kind(), props, inputs, deps,
-            host: Box::new(host), retiring: false, ready: false, claimed: false })
+            host: Box::new(host), retiring: false, ready: false, claimed: false, retire_after })
     }
     fn update(&self, old: &mut Mounted, graph: &MountedGraph) -> Result<()> {
         let props = Box::new(self.props.clone());
@@ -284,16 +297,48 @@ impl Graph {
                     return Err(Error::new(format!("{key}: wrong dependency type {}", d.key)));
                 }
             }
+            for d in node.lifecycle().start_after.iter().chain(&node.lifecycle().retire_after) {
+                let target = self.nodes.get(&d.key)
+                    .ok_or_else(|| Error::new(format!("{key}: missing lifecycle predecessor {}", d.key)))?;
+                if target.kind() != d.kind {
+                    return Err(Error::new(format!("{key}: wrong lifecycle predecessor type {}", d.key)));
+                }
+            }
         }
-        topo(self.nodes.iter().map(|(k,n)| (k.clone(), n.deps().to_vec())).collect())
+        let order = topo(self.nodes.iter().map(|(k,n)| (k.clone(),
+            n.deps().iter().map(|d| d.key.clone())
+                .chain(n.lifecycle().start_after.iter().map(|d| d.key.clone())).collect())).collect())?;
+        if self.nodes.values().any(|n| !n.lifecycle().retire_after.is_empty()) {
+            topo(retirement_edges(self.nodes.iter().map(|(k,n)|
+                (k, n.deps(), n.lifecycle().retire_after.as_slice()))))
+                .map_err(|e| Error::new(format!("retirement graph: {e}")))?;
+        }
+        Ok(order)
     }
 }
 
-fn topo(edges: BTreeMap<Key, Vec<Dependency>>) -> Result<Vec<Key>> {
+/// Invert only real native dependencies. Explicit retirement constraints are
+/// already in retirement direction. Missing hosts are normal after partial
+/// startup; the induced subgraph contains only the actual owners.
+fn retirement_edges<'a>(nodes: impl Iterator<Item=(&'a Key, &'a [Dependency], &'a [OrderRef])>)
+    -> BTreeMap<Key, Vec<Key>> {
+    let nodes: Vec<_> = nodes.collect();
+    let mut edges: BTreeMap<Key, Vec<Key>> = nodes.iter().map(|(k,_,_)| ((*k).clone(), vec![])).collect();
+    for (key, deps, after) in nodes {
+        for dep in deps {
+            if let Some(predecessors) = edges.get_mut(&dep.key) { predecessors.push(key.clone()); }
+        }
+        let present: Vec<_> = after.iter().filter(|d| edges.contains_key(&d.key)).map(|d| d.key.clone()).collect();
+        edges.get_mut(key).expect("retirement node").extend(present);
+    }
+    edges
+}
+
+fn topo(edges: BTreeMap<Key, Vec<Key>>) -> Result<Vec<Key>> {
     let mut indegree = BTreeMap::new();
     let mut outgoing: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
     for (k, deps) in &edges {
-        let unique: BTreeSet<_> = deps.iter().map(|d| d.key.clone()).collect();
+        let unique: BTreeSet<_> = deps.iter().cloned().collect();
         indegree.insert(k.clone(), unique.len());
         for dep in unique {
             if !edges.contains_key(&dep) { return Err(Error::new(format!("missing edge {dep}"))); }
@@ -416,9 +461,12 @@ impl Scope<'_> {
         Ok(Ref { key: self.path.child(name)?, marker: PhantomData })
     }
     pub fn resource<R: Resource>(&mut self, name: &str, props: R::Props, inputs: R::Inputs) -> Result<Ref<R>> {
+        self.resource_ordered::<R>(name, props, inputs, Lifecycle::default())
+    }
+    fn resource_ordered<R: Resource>(&mut self, name: &str, props: R::Props, inputs: R::Inputs, lifecycle: Lifecycle) -> Result<Ref<R>> {
         let key = self.occupy(name)?;
         let deps = inputs.dependencies();
-        self.graph.nodes.insert(key.clone(), Rc::new(Spec::<R> { props, inputs, deps }));
+        self.graph.nodes.insert(key.clone(), Rc::new(Spec::<R> { props, inputs, deps, lifecycle }));
         Ok(Ref { key, marker: PhantomData })
     }
 }
@@ -446,6 +494,15 @@ impl Runtime {
     pub fn mounted_len(&self) -> usize { self.mounted.len() }
     pub fn fault(&self) -> Option<&Error> { self.fault.as_ref() }
     fn order(&self) -> Vec<Key> { self.mounted_order.clone() }
+    fn retirement_edges(&self) -> BTreeMap<Key, Vec<Key>> {
+        retirement_edges(self.mounted.iter().map(|(k,n)| (k, n.deps.as_slice(), n.retire_after.as_slice())))
+    }
+    fn retirement_order(&self) -> Result<Vec<Key>> {
+        if self.mounted.values().all(|n| n.retire_after.is_empty()) {
+            return Ok(self.mounted_order.iter().rev().cloned().collect());
+        }
+        topo(self.retirement_edges())
+    }
     fn fail<T>(&mut self, operation: &str, key: &Key, error: Error) -> Result<T> {
         let error = Error::new(format!("{operation} {key}: {error}"));
         self.fault = Some(error.clone());
@@ -523,10 +580,19 @@ impl Runtime {
         }
         // No dependent is retired after its dependency, and no new mount occurs during draining.
         self.settled = false;
-        for key in old_order.iter().rev() {
-            if changes[key] == Diff::Replace {
-                if let Status::Pending(k) = self.retire(key)? { return Ok(Status::Pending(k)); }
+        if changes.values().any(|change| *change == Diff::Replace) {
+            for key in self.retirement_order()? {
+                if changes[&key] == Diff::Replace {
+                    if let Status::Pending(k) = self.retire(&key)? { return Ok(Status::Pending(k)); }
+                }
             }
+        }
+        // Ordering policy is not physical identity. Once the old removal
+        // phase is complete, retained nodes form an induced subgraph of the
+        // validated desired graph. Adopt new ordering without recreating them.
+        for (key, node) in &mut self.mounted {
+            let after = &graph.nodes[key].lifecycle().retire_after;
+            if node.retire_after != *after { node.retire_after = after.clone(); }
         }
         for key in desired_order.iter().cloned() {
             let spec = &graph.nodes[&key];
@@ -599,26 +665,24 @@ impl Runtime {
     pub fn shutdown(&mut self) -> Result<Status> {
         self.settled = false;
         self.events.clear();
+        // Snapshot the actual retirement DAG. Propagate failures along
+        // both native ownership and explicit retirement order, even if a
+        // destructor panics after its host was removed from the map.
+        let edges = self.retirement_edges();
+        let order = self.retirement_order()?;
         let mut blocked = BTreeSet::new();
         let mut pending = None;
         let mut error = None;
-        for key in self.order().iter().rev() {
-            if blocked.contains(key) {
-                blocked.extend(self.mounted[key].deps.iter().map(|d| d.key.clone()));
-                continue;
-            }
-            match self.retire(key) {
-                Ok(Status::Stable) => {},
-                Ok(Status::Pending(k)) => {
-                    blocked.extend(self.mounted[key].deps.iter().map(|d| d.key.clone()));
-                    pending.get_or_insert(k);
+        for key in &order {
+            let failed = if blocked.contains(key) { true } else {
+                match self.retire(key) {
+                    Ok(Status::Stable) => false,
+                    Ok(Status::Pending(k)) => { pending.get_or_insert(k); true },
+                    Err(e) => { error.get_or_insert(e); true },
                 }
-                Err(e) => {
-                    if let Some(node) = self.mounted.get(key) {
-                        blocked.extend(node.deps.iter().map(|d| d.key.clone()));
-                    }
-                    error.get_or_insert(e);
-                }
+            };
+            if failed {
+                blocked.extend(edges.iter().filter(|(_, predecessors)| predecessors.contains(key)).map(|(k,_)| k.clone()));
             }
         }
         if let Some(e) = error { return Err(e); }
