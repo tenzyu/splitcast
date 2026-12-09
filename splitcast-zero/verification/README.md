@@ -31,3 +31,19 @@ receiver CLI interoperability, recorder tests and Nix package builds.
 Those checks establish software behavior only. Capture acceptance reported by
 the operator on 2026-12-04 applies to the v0.1.4 capture release; it does not
 establish combined Flestr, Native ICE, game audio or production OBS acceptance.
+
+
+## Product candidate
+
+Run from the repository root:
+
+    cargo test --release --locked --offline --manifest-path splitcast-zero/reactive/Cargo.toml
+    cargo test --release --locked --offline --manifest-path splitcast-zero/scenarios/native-ice/Cargo.toml
+    python3 -m unittest discover -s splitcast-zero/scenarios/native-ice/tests -p 'test_*.py'
+
+The same declarative graph is exercised by both profiles, three modes,
+all startup and retirement fault points, and pending readiness/retirement.
+The runtime tests exhaust 4096 six-step affine command sequences. These
+are executable finite tests, not a proof of all possible interleavings.
+The managed worker handshake test is opt-in and needs UDP loopback.
+See PRODUCT.md for the physical gates.

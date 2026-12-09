@@ -65,12 +65,12 @@ def stop_child(child):
             child.wait(timeout=5)
 
 
-def child_limit(parent):
+def child_limit(parent, max_bytes=MAX_BYTES):
     # A crashed supervisor cannot leave an owned OBS/Xvfb alive.
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0 or os.getppid() != parent:
         os._exit(125)
-    resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_BYTES, MAX_BYTES))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (max_bytes, max_bytes))
 
 
 def display(directory, env, backend, log):
@@ -223,18 +223,18 @@ def attach(obs, port, backend):
     obs.call("SetCurrentProgramScene", sceneName="SplitcastZero")
 
 
-def seal(path, run_id, directory, backend, encoder, stats, active_seconds):
+def seal(path, run_id, directory, backend, encoder, stats, active_seconds, scale=1):
     if path.parent.resolve() != directory.resolve() or path.is_symlink() or not path.is_file():
         raise RuntimeError("unexpected OBS recording path")
     size = path.stat().st_size
-    if not 0 < size <= MAX_BYTES:
+    if not 0 < size <= MAX_BYTES * scale:
         raise RuntimeError("OBS recording byte limit")
     info = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_streams",
                                                "-show_format", "-of", "json", str(path)], timeout=20))
     v = next(s for s in info["streams"] if s["codec_type"] == "video")
     a = next(s for s in info["streams"] if s["codec_type"] == "audio")
     p = subprocess.run(["ffmpeg", "-v", "info", "-xerror", "-nostdin", "-nostats", "-progress", "pipe:1",
-                        "-i", str(path), "-af", "volumedetect", "-f", "null", "-"], capture_output=True, timeout=180, check=True)
+                        "-i", str(path), "-af", "volumedetect", "-f", "null", "-"], capture_output=True, timeout=180 * scale, check=True)
     volumes = re.findall(rb"max_volume: (-?[0-9.]+) dB", p.stderr)
     max_volume = float(volumes[-1]) if volumes else None
     frames = [int(x) for x in re.findall(rb"^frame=\s*(\d+)$", p.stdout, re.M)]
@@ -276,8 +276,9 @@ def seal(path, run_id, directory, backend, encoder, stats, active_seconds):
 
 
 def run(run_id, seconds, backend):
-    if not ID.fullmatch(run_id) or not 3 <= seconds <= 600 or backend not in ("software", "gpu"):
+    if not ID.fullmatch(run_id) or not 3 <= seconds <= 3600 or backend not in ("software", "gpu"):
         raise ValueError("invalid production session")
+    scale = (seconds + 599) // 600
     base = Path.home() / ".local/share/splitcast-zero/runs"
     session = base / run_id
     port = wait("receiver local bridge", lambda: listener(session), 60)
@@ -302,7 +303,7 @@ def run(run_id, seconds, backend):
             parent = os.getpid()
             child = subprocess.Popen(["obs", "--multi", "--disable-shutdown-check", "--profile", "SplitcastZero",
                                       "--collection", "SplitcastZero"], env=env, stdin=subprocess.DEVNULL,
-                                     stdout=log, stderr=log, preexec_fn=lambda: child_limit(parent))
+                                     stdout=log, stderr=log, preexec_fn=lambda: child_limit(parent, MAX_BYTES * scale))
             wait("owned OBS loopback listener", lambda: owned_listener(child.pid, control_port), 30, (child,))
             obs = Obs(control_port, password)
             wait("owned OBS scene", lambda: "SplitcastZero" in
@@ -355,7 +356,7 @@ def run(run_id, seconds, backend):
                 raise RuntimeError("OBS recording remains active")
             counts = {name: after[name] - before[name] for name in
                       ("renderTotalFrames", "renderSkippedFrames", "outputTotalFrames", "outputSkippedFrames")}
-            receipt = seal(path, run_id, directory, backend, encoder, counts, elapsed)
+            receipt = seal(path, run_id, directory, backend, encoder, counts, elapsed, scale)
             print(f"ZC_PRODUCTION_FLUSHED {run_id} {receipt['bytes']} {receipt['sha256']}", flush=True)
         finally:
             if obs is not None:
@@ -378,6 +379,6 @@ if __name__ == "__main__":
     for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, interrupted)
     if sys.argv[1:] == ["--contract"]:
-        print("splitcast-zero-obs-production-v1")
+        print("splitcast-zero-obs-production-v2")
     else:
         run(sys.argv[1], int(sys.argv[2]), sys.argv[3])

@@ -7,6 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
+splitcast-zero-reactive = { path = "../../reactive" }
 anyhow = "1"
 getrandom = "0.4"
 libc = "0.2"
@@ -18,3 +19,4 @@ splitcast-zero-flestr = { path = "../../adapters/flestr" }
 splitcast-zero-transport = { path = "../../domains/transport" }
 flestr = { git = "https://git.yuki.rs/yuki/flestr.git", rev = "750a70f1dc05d91aab5fa3fe7367466112914851", default-features = false, features = ["qsv", "live-capture"] }
 flestr-media = { git = "https://git.yuki.rs/yuki/flestr.git", rev = "750a70f1dc05d91aab5fa3fe7367466112914851", default-features = false }
+flestr-platform = { git = "https://git.yuki.rs/yuki/flestr.git", rev = "750a70f1dc05d91aab5fa3fe7367466112914851", default-features = false }

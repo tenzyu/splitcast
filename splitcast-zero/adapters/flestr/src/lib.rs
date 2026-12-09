@@ -99,7 +99,7 @@ impl Source {
     }
     pub fn synchronized_completions(&self) -> u64 { self.vpp.synchronized_completions() }
     pub fn pool_released(&self) -> bool {
-        self.slots.iter().all(|slot| Arc::strong_count(slot) == 1 && !slot.uncertain.load(Ordering::Acquire))
+        !self.vpp.poisoned() && self.slots.iter().all(|slot| Arc::strong_count(slot) == 1 && !slot.uncertain.load(Ordering::Acquire))
     }
     pub fn new_vaapi(display: Arc<IntelVaDisplay>, epoch: Arc<Epoch>) -> Result<Self> {
         Self::new_for(display, epoch, av_provider::BACKEND)

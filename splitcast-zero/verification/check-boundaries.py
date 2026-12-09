@@ -5,20 +5,22 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = {
+    "reactive": set(),
     "domains/capture/lease": set(),
     "domains/capture/wayland": set(),
     "domains/encoding": {"domains/capture/lease"},
     "domains/transport": set(),
     "adapters/flestr": {"domains/capture/lease", "domains/encoding"},
-    "scenarios/native-ice": {"domains/capture/lease", "domains/encoding", "domains/transport", "adapters/flestr"},
+    "scenarios/native-ice": {"domains/capture/lease", "domains/encoding", "domains/transport", "adapters/flestr", "reactive"},
 }
 EXTERNAL = {
+    "reactive": set(),
     "domains/capture/lease": set(),
     "domains/capture/wayland": {"wl-proxy", "libc", "cc"},
     "domains/encoding": set(),
     "domains/transport": {"anyhow", "hex", "base64", "getrandom", "serde_json", "flestr-core", "flestr-net"},
     "adapters/flestr": {"anyhow", "flestr", "flestr-core", "flestr-media", "flestr-platform"},
-    "scenarios/native-ice": {"anyhow", "flestr", "flestr-media", "getrandom", "libc", "serde_json", "sha2"},
+    "scenarios/native-ice": {"anyhow", "flestr", "flestr-media", "flestr-platform", "getrandom", "libc", "serde_json", "sha2"},
 }
 pins = set()
 for owner, allowed in LOCAL.items():

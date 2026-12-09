@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 
-MAX_BYTES = 3 * 1024 * 1024 * 1024
+MAX_BYTES = 13 * 1024 * 1024 * 1024
 READY_SECONDS = 8
 RUN_ID = re.compile(r"[0-9a-f]{32}\Z")
 LISTENER = re.compile(rb"^Local media stream listening on tcp://127\.0\.0\.1:(\d+)\r?$", re.M)
@@ -111,8 +111,12 @@ def seal(run_id, directory, max_bytes):
 
 
 def run(run_id, seconds, root, ffmpeg, max_bytes):
-    if not RUN_ID.fullmatch(run_id) or not 3 <= seconds <= 600 or not 1 <= max_bytes <= MAX_BYTES:
-        raise ValueError("invalid recorder identity or diagnostic duration")
+    # Defense in depth: the sender supplies its stricter bitrate-derived cap.
+    if not RUN_ID.fullmatch(run_id) or not 3 <= seconds <= 3600:
+        raise ValueError("invalid recorder identity or duration")
+    cap = min(MAX_BYTES, 3 * 1024 * 1024 * 1024 * ((seconds + 599) // 600))
+    if not 1 <= max_bytes <= cap:
+        raise ValueError("invalid recorder identity, duration or byte bound")
     session = root / run_id
     port = listener_port(session / "receiver/receiver.stderr.log")
     directory = session / "recorder"

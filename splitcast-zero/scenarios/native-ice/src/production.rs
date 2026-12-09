@@ -32,15 +32,21 @@ fn display_prefix(backend: ProductionBackend) -> Result<String> {
         if authority.is_empty() { String::new() } else { format!("XAUTHORITY={}", quote(&authority)) }))
 }
 
+#[derive(Clone)]
 pub(crate) struct ProductionConfig {
     prefix: String,
     backend: ProductionBackend,
 }
 
 impl ProductionConfig {
-    pub(crate) fn resolve(ssh: &SshPeer, backend: ProductionBackend) -> Result<Self> {
+    pub(crate) fn resolve(ssh: &SshPeer, backend: ProductionBackend, seconds: u64) -> Result<Self> {
         let prefix = display_prefix(backend)?;
-        let script = format!("test -x {EXECUTABLE} && test \"$({EXECUTABLE} --contract)\" = splitcast-zero-obs-production-v1 || {{ echo 'Missing or incompatible receiver package: build .#zero-production into ~/.local/share/splitcast-zero/production' >&2; exit 1; }}");
+        let contracts = if seconds <= 600 {
+            r#"test "$contract" = splitcast-zero-obs-production-v1 || test "$contract" = splitcast-zero-obs-production-v2"#
+        } else {
+            r#"test "$contract" = splitcast-zero-obs-production-v2"#
+        };
+        let script = format!("test -x {EXECUTABLE} && contract=$({EXECUTABLE} --contract) && ({contracts}) || {{ echo 'Missing or incompatible receiver package: build .#zero-production into ~/.local/share/splitcast-zero/production' >&2; exit 1; }}");
         let mut child = crate::remote::command(ssh, &script).stdin(Stdio::null()).spawn()?;
         if let Err(error) = wait(&mut child, Duration::from_secs(15)) {
             let _ = child.kill(); let _ = child.wait();
@@ -55,6 +61,8 @@ pub(crate) struct Production {
     lines: Receiver<String>,
     run_id: String,
     ready: bool,
+    max_bytes: u64,
+    finish_timeout: Duration,
 }
 
 impl Production {
@@ -62,7 +70,11 @@ impl Production {
         let script = format!("exec env {} {EXECUTABLE} {run_id} {seconds} {}", config.prefix, config.backend.name());
         let child = crate::remote::command(ssh, &script).stdin(Stdio::piped()).stdout(Stdio::piped())
             .stderr(Stdio::inherit()).spawn().context("launch isolated OBS consumer")?;
-        Self::from_child(child, run_id)
+        let mut host = Self::from_child(child, run_id)?;
+        let scale = seconds.div_ceil(600);
+        host.max_bytes = 1536 * 1024 * 1024 * scale;
+        host.finish_timeout = Duration::from_secs(220 * scale);
+        Ok(host)
     }
 
     fn from_child(mut child: Child, run_id: &str) -> Result<Self> {
@@ -80,7 +92,7 @@ impl Production {
                 }
             }
         });
-        Ok(Self { child, lines, run_id: run_id.to_owned(), ready: false })
+        Ok(Self { child, lines, run_id: run_id.to_owned(), ready: false, max_bytes: 1536 * 1024 * 1024, finish_timeout: Duration::from_secs(220) })
     }
 
     fn observe_ready(&mut self) -> Result<()> {
@@ -110,13 +122,13 @@ impl Production {
         self.child.stdin.as_mut().context("missing OBS control")?.write_all(b"STOP\n")?;
         // Keep the control pipe open until the receipt. The remote decoder and
         // hash run on the production host, not on the capture host.
-        wait(&mut self.child, Duration::from_secs(220))?;
+        wait(&mut self.child, self.finish_timeout)?;
         let line = self.lines.recv_timeout(Duration::from_secs(1)).context("missing OBS recording receipt")?;
         let fields: Vec<_> = line.split_whitespace().collect();
         ensure!(fields.len() == 4 && fields[0] == "ZC_PRODUCTION_FLUSHED" && fields[1] == self.run_id,
             "invalid OBS receipt identity");
         let bytes: u64 = fields[2].parse()?;
-        ensure!((1..=1536*1024*1024).contains(&bytes) && fields[3].len() == 64
+        ensure!((1..=self.max_bytes).contains(&bytes) && fields[3].len() == 64
             && fields[3].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             "invalid OBS receipt metadata");
         println!("{line}");

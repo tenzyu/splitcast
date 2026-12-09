@@ -19,6 +19,14 @@ impl ReceiverProcess {
         drop(self.0.stdin.take());
     }
 
+    /// Close the local control pipe and prove local SSH child exit.
+    /// This is not a remote playout or recording receipt.
+    pub fn abort_and_wait(&mut self) -> Result<()> {
+        self.request_abort();
+        wait_for_exit(&mut self.0, Duration::from_secs(5)).context("receiver abort exit unconfirmed")?;
+        Ok(())
+    }
+
     pub fn finish(&mut self) -> Result<()> {
         let status = wait_for_exit(&mut self.0, Duration::from_secs(12))
             .context("remote receiver drain timeout")?;
@@ -169,6 +177,7 @@ fn quote(value: &str) -> String {
 }
 
 /// Resolved once before the game is launched. No discovery on the media path.
+#[derive(Clone)]
 pub struct IceConfig {
     local: Ipv4Addr,
     peer: Ipv4Addr,
@@ -243,6 +252,7 @@ fn route_source_rejects_nonprivate_and_missing_sources() {
 pub fn connect(ssh: &SshPeer, config: IceConfig, run_id: &str, stream_port: u16,
     lifetime_seconds: u64) -> Result<(Driver, PeerKeys, ReceiverProcess)> {
     ensure!(valid_run_id(run_id), "invalid run identity");
+    ensure!((90..=3780).contains(&lifetime_seconds), "receiver lifetime outside supported bound");
     let IceConfig { local, peer, stun, keys, receiver: binary } = config;
     let room = run_id;
     let topic = SignalingSession::derive_topic("open.flestr-", &keys.local_public()?,

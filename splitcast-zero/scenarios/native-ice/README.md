@@ -1,5 +1,7 @@
 # Splitcast Zero foreground session
 
+See [product candidate](../../PRODUCT.md) for the additional bounded product profile and release gates. The commands below are detailed diagnostic runs.
+
 Run on the capture host with OBS and any previous capture-enabled osu! closed.
 Use matching pinned flestr receiver on the production host and the existing authenticated
 Tailnet SSH / Noise configuration. No service activation or public listener.

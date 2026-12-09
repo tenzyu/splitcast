@@ -2,6 +2,7 @@
 //! storage capacity or performs file I/O while offering records.
 use anyhow::{Context, Result, ensure};
 use flestr::LiveVideoAuditEvent;
+use crate::runtime::Profile;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -25,8 +26,27 @@ pub(crate) enum AttemptOutcome {
     InputFull,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Summary {
+    pub observed_us: u64,
+    pub terminal: bool,
+    pub attempts: u64,
+    pub published: u64,
+    pub no_offer: u64,
+    pub pool_busy: u64,
+    pub input_full: u64,
+    pub submitted: u64,
+    pub encoded: u64,
+    pub admitted: u64,
+    pub failed: u64,
+    pub gaps: u64,
+    pub audit_dropped: u64,
+    pub synchronized: u64,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Record {
+    Summary(Summary),
     Audit { event: LiveVideoAuditEvent, observed_us: u64 },
     Attempt { tick: u64, start_us: u64, finish_us: u64, due_us: Option<u64>, outcome: AttemptOutcome },
     Native { tick: u64, generation: u64, start_us: u64, finish_us: u64,
@@ -36,6 +56,12 @@ pub(crate) enum Record {
 impl Record {
     fn value(self) -> Value {
         match self {
+            Self::Summary(c) =>
+                json!({"kind":"summary","observed_us":c.observed_us,"terminal":c.terminal,
+                    "attempts":c.attempts,"published":c.published,"no_offer":c.no_offer,
+                    "pool_busy":c.pool_busy,"input_full":c.input_full,"submitted":c.submitted,
+                    "encoded":c.encoded,"admitted":c.admitted,"failed":c.failed,"gaps":c.gaps,
+                    "audit_dropped":c.audit_dropped,"synchronized":c.synchronized}),
             Self::Audit { event, observed_us } => match event {
                 LiveVideoAuditEvent::Submitted { tick, pts_us, capture_id } =>
                     json!({"kind":"submitted","tick":tick,"pts_us":pts_us,"capture_id":capture_id,"observed_us":observed_us}),
@@ -110,6 +136,9 @@ fn run_id() -> Result<String> {
 }
 
 pub(crate) struct Journal {
+    profile: Profile,
+    summary_terminal: bool,
+    profile_valid: bool,
     run_id: String,
     dir: PathBuf,
     handoff: Handoff,
@@ -117,7 +146,7 @@ pub(crate) struct Journal {
 }
 
 impl Journal {
-    pub(crate) fn open_default(limit:u64) -> Result<Self> {
+    pub(crate) fn open_default(limit:u64, profile: Profile) -> Result<Self> {
         let root = match std::env::var_os("ZC_EVIDENCE_ROOT") {
             Some(path) => PathBuf::from(path),
             None => {
@@ -128,10 +157,15 @@ impl Journal {
                 state.join("splitcast-zero/runs")
             }
         };
-        Self::open(&root, CHANNEL_CAPACITY, limit)
+        Self::open_profile(&root, CHANNEL_CAPACITY, limit, profile)
     }
 
+    #[cfg(test)]
     fn open(root: &Path, capacity: usize, limit: u64) -> Result<Self> {
+        Self::open_profile(root, capacity, limit, Profile::Diagnostic)
+    }
+
+    fn open_profile(root: &Path, capacity: usize, limit: u64, profile: Profile) -> Result<Self> {
         let run_id = run_id()?;
         fs::create_dir_all(root)?;
         let run = root.join(&run_id);
@@ -145,16 +179,32 @@ impl Journal {
         thread::Builder::new().name("zero-evidence".into()).spawn(move || {
             let _ = report_tx.send(write_records(file, rx, writer_id));
         })?;
-        Ok(Self { run_id, dir, handoff: Handoff { tx, attempted: 0, accepted: 0, limit }, done })
+        Ok(Self { profile, summary_terminal: false, profile_valid: true, run_id, dir, handoff: Handoff { tx, attempted: 0, accepted: 0, limit }, done })
     }
 
     pub(crate) fn identity(&self) -> (&str, &Path) { (&self.run_id, &self.dir) }
 
-    pub(crate) fn offer(&mut self, record: Record) { self.handoff.offer(record); }
+    fn accept_profile(&mut self, record: Record) -> bool {
+        let valid = match (self.profile, record) {
+            (Profile::Product, Record::Summary(s)) if !self.summary_terminal => {
+                self.summary_terminal = s.terminal;
+                true
+            }
+            (Profile::Diagnostic, Record::Summary(_)) | (Profile::Product, _) => false,
+            (Profile::Diagnostic, _) => true,
+        };
+        self.profile_valid &= valid;
+        valid
+    }
+
+    pub(crate) fn offer(&mut self, record: Record) {
+        if self.accept_profile(record) { self.handoff.offer(record); }
+    }
 
     /// Only for already-drained media. A bulk tail must not fill the queue
     /// solely because it is replayed faster than the writer can persist it.
     pub(crate) fn offer_after_drain(&mut self, record: Record, deadline: Instant) {
+        if !self.accept_profile(record) { return; }
         let h = &mut self.handoff;
         let seq = h.attempted;
         h.attempted += 1;
@@ -173,8 +223,8 @@ impl Journal {
     /// recorder completion, physical acceptance or whole-session success.
     /// No receipt is issued after loss, writer failure, timeout or a failed
     /// diagnostic. A missing receipt leaves the journal prefix recoverable.
-    pub(crate) fn finish(self, diagnostic_ok: bool, timeout: Duration) -> Result<()> {
-        let Self { run_id, dir, handoff, done } = self;
+    pub(crate) fn finish(self, session_ok: bool, timeout: Duration) -> Result<()> {
+        let Self { profile, summary_terminal, profile_valid, run_id, dir, handoff, done } = self;
         let Handoff { tx, attempted, accepted, .. } = handoff;
         drop(tx);
         println!("ZC_JOURNAL_ACCOUNTING run_id={run_id} attempted={attempted} accepted={accepted} dropped={}", attempted-accepted);
@@ -182,11 +232,12 @@ impl Journal {
         ensure!(report.count == accepted, "writer count mismatch");
         println!("ZC_JOURNAL run_id={run_id} attempted={attempted} persisted={} dropped={}",
             report.count, attempted - accepted);
-        ensure!(diagnostic_ok, "diagnostic incomplete; no sender observer receipt");
+        ensure!(session_ok, "session incomplete; no sender observer receipt");
+        ensure!(profile_valid && (profile.detailed() || summary_terminal), "invalid or incomplete journal profile");
         ensure!(attempted == accepted, "journal overflow; no sender observer receipt");
         let receipt = json!({"schema":1,"scope":"sender-observer","run_id":run_id,
             "attempted":attempted,"persisted":report.count,"dropped":0,"sha256":report.sha256,
-            "diagnostic_complete":true});
+            "profile":profile.name(),"observer_complete":true,"diagnostic_complete":profile.detailed()});
         let pending = dir.join("journal-receipt.tmp");
         let final_path = dir.join("journal-receipt.json");
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&pending)?;
@@ -270,4 +321,36 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn product_summary_is_bounded_and_never_claims_diagnostic_evidence() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("zero-product-journal-{}", run_id()?));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+        let _cleanup = Cleanup(root.clone());
+        for (terminal, wrong_profile, expected) in [(true, false, true), (false, false, false), (true, true, false)] {
+            let mut j = Journal::open_profile(&root, 4096, 3616, Profile::Product)?;
+            let dir = j.identity().1.to_owned();
+            for second in 0..3600 {
+                j.offer(Record::Summary(Summary { observed_us: second * 1_000_000, attempts: second * 60,
+                    ..Summary::default() }));
+            }
+            if terminal {
+                j.offer(Record::Summary(Summary { observed_us: 3_600_000_000, terminal: true, ..Summary::default() }));
+            }
+            if wrong_profile { j.offer(record(0)); }
+            assert_eq!(j.finish(true, Duration::from_secs(5)).is_ok(), expected);
+            assert!(fs::metadata(dir.join("events.jsonl"))?.len() <= 3616 * MAX_LINE_BYTES as u64);
+            let receipt = dir.join("journal-receipt.json");
+            assert_eq!(receipt.exists(), expected);
+            if expected {
+                let value: Value = serde_json::from_slice(&fs::read(receipt)?)?;
+                assert_eq!(value["persisted"], 3601);
+                assert_eq!(value["profile"], "product-summary");
+                assert_eq!(value["observer_complete"], true);
+                assert_eq!(value["diagnostic_complete"], false);
+            }
+        }
+        Ok(())
+    }
+
 }

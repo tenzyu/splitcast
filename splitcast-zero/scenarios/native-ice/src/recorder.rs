@@ -13,6 +13,7 @@ pub(crate) struct Recorder {
     lines: Receiver<String>,
     run_id: String,
     max_bytes: u64,
+    drain_timeout: Duration,
 }
 
 impl Recorder {
@@ -24,6 +25,7 @@ impl Recorder {
         let child = crate::remote::command(ssh, &command).stdin(Stdio::piped()).stdout(Stdio::piped())
             .stderr(Stdio::inherit()).spawn()?;
         let mut recorder = Self::from_child(child, run_id, max_bytes)?;
+        recorder.drain_timeout = Duration::from_secs(12 * seconds.div_ceil(600));
         recorder.ready(Duration::from_secs(15))?;
         Ok(recorder)
     }
@@ -43,7 +45,7 @@ impl Recorder {
                 }
             }
         });
-        Ok(Self { child, lines, run_id: run_id.to_owned(), max_bytes })
+        Ok(Self { child, lines, run_id: run_id.to_owned(), max_bytes, drain_timeout: Duration::from_secs(12) })
     }
 
     fn ready(&mut self, timeout: Duration) -> Result<()> {
@@ -56,7 +58,7 @@ impl Recorder {
     pub(crate) fn poll_exit(&mut self) -> Result<Option<ExitStatus>> { Ok(self.child.try_wait()?) }
 
     pub(crate) fn finish(&mut self) -> Result<()> {
-        let status = self.wait(Duration::from_secs(12))?;
+        let status = self.wait(self.drain_timeout)?;
         ensure!(status.success(), "recorder control exited: {status}");
         let line = self.lines.recv_timeout(Duration::from_secs(1)).context("missing recorder receipt")?;
         let parts: Vec<_> = line.split_whitespace().collect();

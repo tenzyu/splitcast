@@ -35,32 +35,28 @@ impl Capture {
         Ok(Self { launcher, dir, runtime })
     }
 
-    pub(crate) fn ready(&mut self, stop: &AtomicBool) -> Result<Arc<Epoch>> {
-        let deadline = Instant::now() + Duration::from_secs(90);
-        println!("Start the isolated fullscreen replay/menu in osu!; waiting for an eligible source.");
-        loop {
-            ensure!(!stop.load(Ordering::Relaxed), "operator cancelled capture startup");
-            ensure!(self.launcher.try_wait()?.is_none(), "capture launcher exited before readiness");
-            ensure!(!self.runtime.join("BLOCKED").exists(), "capture authority blocked");
-            if let Ok(epoch) = Epoch::open(&self.runtime) {
-                if let (Ok(owner), Ok(metadata)) = (
-                    std::fs::read_to_string(self.dir.join("authorization-owned")),
-                    std::fs::metadata(&self.runtime),
-                ) {
-                    if owner.trim() == format!("{}:{}", metadata.dev(), metadata.ino()) && epoch.is_current() {
-                        return Ok(epoch);
-                    }
+    pub(crate) fn observe_ready(&mut self, stop: &AtomicBool) -> Result<Option<Arc<Epoch>>> {
+        ensure!(!stop.load(Ordering::Relaxed), "operator cancelled capture startup");
+        ensure!(self.launcher.try_wait()?.is_none(), "capture launcher exited before readiness");
+        ensure!(!self.runtime.join("BLOCKED").exists(), "capture authority blocked");
+        if let Ok(epoch) = Epoch::open(&self.runtime) {
+            if let (Ok(owner), Ok(metadata)) = (
+                std::fs::read_to_string(self.dir.join("authorization-owned")),
+                std::fs::metadata(&self.runtime),
+            ) {
+                if owner.trim() == format!("{}:{}", metadata.dev(), metadata.ino()) && epoch.is_current() {
+                    return Ok(Some(epoch));
                 }
             }
-            ensure!(Instant::now() < deadline, "capture source readiness deadline");
-            thread::sleep(Duration::from_millis(50));
         }
+        Ok(None)
     }
 
     pub(crate) fn process_group(&self) -> u32 { self.launcher.id() }
 
+    pub(crate) fn revoke(&mut self) { drop(self.launcher.stdin.take()); }
     pub(crate) fn release(&mut self) -> Result<()> {
-        drop(self.launcher.stdin.take());
+        self.revoke();
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             if self.dir.join("authorization-released").is_file() &&

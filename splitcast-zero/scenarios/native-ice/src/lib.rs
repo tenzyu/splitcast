@@ -9,4 +9,7 @@ mod remote;
 mod audio;
 mod production;
 pub use production::ProductionBackend;
-pub use runtime::{MAX_SECONDS, Mode, run};
+pub use runtime::{MAX_SECONDS, MAX_PRODUCT_SECONDS, Mode, Profile, run};
+
+#[cfg(test)]
+mod epoch_fixture;

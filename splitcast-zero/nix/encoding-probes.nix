@@ -16,8 +16,8 @@ let
       cargoRoot = "scenarios/native-ice";
       target = "splitcast_zero_native_ice";
       binary = "zero-native-ice-probes";
-      cargoHash = "sha256-w7cXel4wM4LgWhAaDroYKqgNE5qtVNlzinNTeg1GcmA=";
-      sources = leaseSources ++ encodingSources ++ rustSources adapter ++ rustSources transport ++ rustSources scenario;
+      cargoHash = "sha256-uW6qOhczxo7w0yzUevvnzdC1jc2QLOBPxiOBjhzsXxE=";
+      sources = leaseSources ++ encodingSources ++ rustSources adapter ++ rustSources transport ++ rustSources scenario ++ rustSources ../reactive ++ [ ../reactive/tests ../reactive/examples ];
       gpu = true;
     };
     encoder = {
@@ -67,12 +67,15 @@ in rustPlatform.buildRustPackage {
     runHook preCheck
     "$(cat probe-executables)"
     ${lib.optionalString (probeKind == "native-ice") ''
+      cargo test --manifest-path reactive/Cargo.toml --release --locked --offline
       cargo test --manifest-path "$cargoRoot/Cargo.toml" --release --locked --offline --bin splitcast-zero
       "$(cat cli-executables)" --help
-      if env -u ZC_ISOLATED_PROBE "$(cat cli-executables)" run --diagnostic --seconds 30; then
-        echo "unguarded physical entry point" >&2
-        exit 1
-      fi
+      for profile in --diagnostic --product; do
+        if env -u ZC_ISOLATED_PROBE "$(cat cli-executables)" run "$profile" --seconds 30; then
+          echo "unguarded physical entry point" >&2
+          exit 1
+        fi
+      done
     ''}
     runHook postCheck
   '';

@@ -789,6 +789,7 @@ dependencies = [
  "anyhow",
  "flestr",
  "flestr-media",
+ "flestr-platform",
  "getrandom 0.4.3",
  "libc",
  "serde_json",
@@ -796,8 +797,13 @@ dependencies = [
  "splitcast-zero-capture-lease",
  "splitcast-zero-encoding",
  "splitcast-zero-flestr",
+ "splitcast-zero-reactive",
  "splitcast-zero-transport",
 ]
+
+[[package]]
+name = "splitcast-zero-reactive"
+version = "0.1.0"
 
 [[package]]
 name = "splitcast-zero-transport"
