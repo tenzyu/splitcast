@@ -1,10 +1,10 @@
-{ lib, runCommand, gcc, python3, ffmpeg, bash, coreutils
+{ lib, runCommand, gcc, cargo, rustc, python3, ffmpeg, bash, coreutils
 , captureProxy, captureLease, obsPlugin, captureLauncher }:
 assert captureProxy.version == obsPlugin.version;
 assert captureProxy.version == captureLease.version;
 assert lib.getVersion captureLauncher == captureProxy.version;
 runCommand "splitcast-zero-capture-check-${captureProxy.version}" {
-  nativeBuildInputs = [ gcc python3 ffmpeg bash coreutils ];
+  nativeBuildInputs = [ gcc cargo rustc python3 ffmpeg bash coreutils ];
   src = lib.cleanSource ../.;
 } ''
   cp -R "$src" source

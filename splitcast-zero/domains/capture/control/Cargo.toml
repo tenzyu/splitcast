@@ -1,0 +1,13 @@
+[package]
+name = "splitcast-zero-capture-control"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+splitcast-zero-reactive = { path = "../../../reactive" }
+splitcast-zero-evidence = { path = "../../evidence" }
+splitcast-zero-capture-lease = { path = "../lease" }
+anyhow = "1"

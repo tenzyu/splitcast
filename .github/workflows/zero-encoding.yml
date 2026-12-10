@@ -17,6 +17,7 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 splitcast-zero/verification/check-boundaries.py
+      - run: cargo test --release --locked --offline --manifest-path splitcast-zero/reactive/Cargo.toml
       - run: bash splitcast-zero/domains/capture/lease/tests/run.sh
       - run: cargo test --locked --offline --manifest-path splitcast-zero/domains/capture/lease/Cargo.toml
       - run: python3 -m unittest discover -s splitcast-zero/scenarios/osu-lazer/tests -p 'test_*.py'
@@ -85,7 +86,7 @@ jobs:
           - owner: transport
             installables: .#flestr .#zero-transport-probes
           - owner: integration
-            installables: .#splitcast-zero
+            installables: .#splitcast-zero .#zero-production
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

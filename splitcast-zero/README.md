@@ -1,5 +1,7 @@
 # Splitcast Zero
 
+The integration candidate uses one [declarative resource runtime](reactive/README.md). See [product candidate](PRODUCT.md) for the product profile and outstanding release gates. Capture-only stable remains independent.
+
 Capture v0.1.4 is the base of this branch. Structure and capture changes are
 released separately; this Draft contains the remaining Flestr integration.
 The operator confirmed real-device capture verification and authorized capture

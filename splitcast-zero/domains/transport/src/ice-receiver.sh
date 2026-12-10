@@ -13,9 +13,11 @@ printf 'ZC_REMOTE_RUN_ID %s\n' "$room" >&2
 receiver_bin=${4:-"$HOME/.local/share/cargo/bin/flestr-receiver"}
 port=${5:-4570}
 lifetime=${6:-180}
-[[ "$lifetime" =~ ^[0-9]{1,3}$ ]] && (( lifetime >= 90 && lifetime <= 690 )) || exit 2
-# Bound each diagnostic log even if the receiver runs unexpectedly long.
-ulimit -f 65536
+[[ "$lifetime" =~ ^[1-9][0-9]{1,3}$ ]] && (( lifetime >= 90 && lifetime <= 3780 )) || exit 2
+# The 600 s diagnostic retains its original cap. Longer sessions have an
+# explicit finite proportional cap; overflow still terminates the child.
+scale=$(( (lifetime + 689) / 690 ))
+ulimit -f $((65536 * scale))
 stun_args=()
 if [[ -n "$stun" ]]; then stun_args=(--stun "$stun"); fi
 work=$(mktemp -d)

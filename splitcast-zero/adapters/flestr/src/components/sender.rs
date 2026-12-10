@@ -1,0 +1,82 @@
+use splitcast_zero_evidence::{Profile, Report, host, HostResult};
+use splitcast_zero_capture_control::{AuthorizedEpoch, Stop};
+use splitcast_zero_transport::components::Mode;
+use super::{evidence::JournalWriter, link::Link, video::VideoSource};
+use splitcast_zero_reactive::{Access, AffineResource, Consume, Error, Readiness, Ref, Resource, Retirement, Transfer};
+use std::cell::RefCell;
+mod live;
+use live::Live;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct SenderSpec {
+    pub mode: Mode,
+    pub profile: Profile,
+    pub stop: Stop,
+    pub report: Report,
+}
+impl SenderSpec {
+    fn remote(&self) -> bool { self.mode == Mode::Remote }
+}
+
+pub struct ManagedSender {
+    pub(super) live: RefCell<Live>,
+    pcm: Option<Transfer<Pcm>>,
+
+}
+impl Resource for ManagedSender {
+    type Props = SenderSpec;
+    type Inputs = (Ref<VideoSource>, Consume<Link>, Ref<JournalWriter>, Ref<AuthorizedEpoch>);
+    fn mount(p: &SenderSpec, (source, link, _, _): &Self::Inputs, a: &Access<'_>) -> HostResult<Self> {
+        let live = host(Live::start(p, a.get(source)?, a.take(link)?))?;
+        Ok(Self { live: RefCell::new(live), pcm: None })
+    }
+    fn ready(&mut self, p: &SenderSpec, _: &Self::Inputs, _: &Access<'_>) -> HostResult<Readiness> {
+        let live = self.live.get_mut();
+        let readiness = host(live.ready(p.stop))?;
+        if readiness == Readiness::Ready && self.pcm.is_none() {
+            let clock = live.clock()?.clone();
+            let input = live.handle.take_clocked_pcm_input().ok_or_else(|| Error::new("missing clocked PCM producer"))?;
+            self.pcm = Some(Transfer::new(Pcm { clock, input }));
+        }
+        Ok(readiness)
+    }
+    fn retire(&mut self, p: &SenderSpec, (source, link, journal, epoch): &Self::Inputs, a: &Access<'_>) -> HostResult<Retirement> {
+        drop(self.pcm.take()); // release an unconsumed input before worker join
+        let source = a.get(source)?;
+        let link = a.get(link.reference())?;
+        let journal = a.get(journal)?;
+        let epoch = a.get(epoch)?;
+        let mut journal = journal.journal.borrow_mut();
+        let journal = journal.as_mut().ok_or_else(|| Error::new("journal retired before sender"))?;
+        host(self.live.get_mut().retire(p, source, &mut link.inner.borrow_mut(), journal, epoch.epoch()?))?;
+
+        Ok(Retirement::Ready)
+    }
+}
+
+
+/// The Flestr-specific binding of the independent audio domain.
+pub struct Pcm {
+    clock: flestr::CaptureClock,
+    input: flestr::ClockedPcmInput,
+}
+impl AffineResource for ManagedSender {
+    type Payload = Pcm;
+    fn transfer(&self) -> &Transfer<Pcm> {
+        self.pcm.as_ref().expect("PCM capability is published only after readiness")
+    }
+}
+impl splitcast_zero_audio::PcmSource for ManagedSender { type Sink = Pcm; }
+impl splitcast_zero_audio::PcmSink for Pcm {
+    fn origin(&self) -> std::time::Instant { self.clock.origin }
+    fn sender_time_us(&self, now: std::time::Instant) -> u64 { self.clock.sender_time_us(now) }
+    fn initial_silence(&mut self, elapsed_us: u64) -> anyhow::Result<()> {
+        self.input.insert_initial_silence(elapsed_us).map_err(|_| anyhow::anyhow!("initial PCM alignment rejected"))
+    }
+    fn submit(&mut self, position: u64, samples: Vec<i16>, end: u64, sender_us: u64) -> anyhow::Result<()> {
+        self.input.try_submit(position, samples, flestr::media::DeviceClockObservation {
+            device_epoch: 0, sample_position: end, sender_us,
+            source: flestr::media::ClockObservationSource::CallbackArrival,
+        }).map_err(|_| anyhow::anyhow!("clocked PCM ingress refused; no silent drop"))
+    }
+}

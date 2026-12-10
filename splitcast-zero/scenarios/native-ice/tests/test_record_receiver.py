@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-SCRIPT = Path(__file__).resolve().parents[1] / "src/record-receiver.py"
+SCRIPT = Path(__file__).resolve().parents[3] / "domains/transport/src/components/record-receiver.py"
 spec = importlib.util.spec_from_file_location("record_receiver", SCRIPT)
 recorder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(recorder)
@@ -166,7 +166,7 @@ class RecorderTests(unittest.TestCase):
                 "stream": "Ended", "issues": {"start_rejection": None, "end_rejection": None}
             }})+"\n")
             (self.session / "receiver/receiver-playout.jsonl").write_text('{"stream":"Video","kind":"frame"}\n')
-            bundle = SCRIPT.with_name("bundle.py")
+            bundle = Path(__file__).resolve().parents[1] / "src" / "bundle.py"
             archive = self.home / "remote.tar"
             with archive.open("wb") as f:
                 subprocess.run([sys.executable, str(bundle), "archive", self.run_id, "decode", "raw"],

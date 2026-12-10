@@ -5,20 +5,34 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = {
+    "reactive": set(),
+    "reactive/ffi": {"reactive"},
     "domains/capture/lease": set(),
     "domains/capture/wayland": set(),
-    "domains/encoding": {"domains/capture/lease"},
-    "domains/transport": set(),
-    "adapters/flestr": {"domains/capture/lease", "domains/encoding"},
-    "scenarios/native-ice": {"domains/capture/lease", "domains/encoding", "domains/transport", "adapters/flestr"},
+    "domains/evidence": {"reactive"},
+    "domains/capture/control": {"reactive", "domains/evidence", "domains/capture/lease"},
+    "domains/audio": {"reactive", "domains/evidence", "domains/capture/control"},
+    "domains/encoding": {"domains/capture/lease", "reactive"},
+    "domains/transport": {"reactive", "domains/evidence"},
+    "adapters/flestr": {"domains/capture/lease", "domains/encoding", "reactive", "domains/evidence", "domains/capture/control", "domains/audio", "domains/transport"},
+    "adapters/obs/reconcile": {"reactive"},
+    "adapters/obs-production": {"reactive", "domains/evidence", "domains/transport"},
+    "scenarios/native-ice": {"domains/capture/lease", "domains/transport", "adapters/flestr", "reactive", "domains/evidence", "domains/capture/control", "domains/audio", "adapters/obs-production"},
 }
 EXTERNAL = {
+    "reactive": set(),
+    "reactive/ffi": set(),
     "domains/capture/lease": set(),
     "domains/capture/wayland": {"wl-proxy", "libc", "cc"},
+    "domains/evidence": {"anyhow", "getrandom", "serde_json"},
+    "domains/capture/control": {"anyhow"},
+    "domains/audio": {"anyhow", "libc", "serde_json"},
     "domains/encoding": set(),
     "domains/transport": {"anyhow", "hex", "base64", "getrandom", "serde_json", "flestr-core", "flestr-net"},
-    "adapters/flestr": {"anyhow", "flestr", "flestr-core", "flestr-media", "flestr-platform"},
-    "scenarios/native-ice": {"anyhow", "flestr", "flestr-media", "getrandom", "libc", "serde_json", "sha2"},
+    "adapters/flestr": {"anyhow", "flestr", "flestr-core", "flestr-media", "flestr-platform", "serde_json", "sha2"},
+    "adapters/obs/reconcile": set(),
+    "adapters/obs-production": {"anyhow"},
+    "scenarios/native-ice": {"anyhow", "flestr", "libc", "serde_json"},
 }
 pins = set()
 for owner, allowed in LOCAL.items():
@@ -59,6 +73,7 @@ for name in ("build.sh", "plugin.nix", "tests/run.sh"):
     content = (ROOT / "adapters/obs" / name).read_text()
     assert "lease_broker.c" not in content and "domains/encoding" not in content and "domains/transport" not in content, name
 assert "domains/encoding" not in (ROOT / "domains/transport/Cargo.toml").read_text()
+assert not (ROOT / "scenarios/native-ice/src/session/resources").exists(), "scenario owns domain resource implementations"
 print(f"Boundary contract PASS; upstream pin {next(iter(pins))[1]}")
 
 for path in (

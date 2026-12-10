@@ -9,7 +9,7 @@ static unsigned draws, last_draw, requests, completes, imports, begin_reads;
 static bool offer_available = true, peer_alive = true, loop;
 static int storage[3];
 static char source_marker[512];
-static bool rotate_offer;
+static bool rotate_offer, fail_completion;
 static void rotate_source(void) {
     assert(!unlink(source_marker));
     int f = open(source_marker, O_CREAT | O_EXCL | O_WRONLY, 0600);
@@ -50,7 +50,7 @@ int zc_receive(int s, struct zc_frame *f, int *fd, uint64_t deadline) {
 }
 int zc_begin_read(int s) { assert(s>=0); begin_reads++; return 0; }
 int zc_no_read(int s) { (void)s; return 0; }
-int zc_done(int s,int f) { assert(s>=0&&f>=0); completes++; return 0; }
+int zc_done(int s,int f) { assert(s>=0&&f>=0); completes++; return fail_completion ? -1 : 0; }
 int zc_pin_alive(int s) { return peer_alive && fcntl(s,F_GETFD)>=0; }
 int main(void) {
     char dir[]="/tmp/zc-source.XXXXXX", root[256], arm[512]; assert(mkdtemp(dir));
@@ -69,18 +69,24 @@ int main(void) {
     tick_id++; offer_available=true;offered=2;render(s,NULL);
     assert(draws==5&&last_draw==2&&requests==3&&begin_reads==2&&completes==1);
     render(s,NULL);assert(draws==6&&requests==3&&completes==1);
-    assert(!unlink(arm));tick_id++;render(s,NULL);assert(draws==6&&completes==2&&s->pin<0);
+    assert(!unlink(arm));tick_id++;render(s,NULL);assert(draws==6&&completes==2&&!has_pin(s));
     f=open(arm,O_CREAT|O_WRONLY,0600);assert(f>=0);close(f);offered=3;tick_id++;render(s,NULL);
-    assert(draws==7&&s->pin>=0);peer_alive=false;tick_id++;render(s,NULL);assert(draws==7&&s->pin<0);
-    peer_alive=true; offered=4; tick_id++; render(s,NULL); assert(draws==8&&s->pin>=0);
+    assert(draws==7&&has_pin(s));peer_alive=false;tick_id++;render(s,NULL);assert(draws==7&&!has_pin(s));
+    peer_alive=true; offered=4; tick_id++; render(s,NULL); assert(draws==8&&has_pin(s));
     /* Source epoch can change without removing process authorization. */
-    rotate_source(); tick_id++; render(s,NULL); assert(draws==8&&s->pin<0&&!access(arm,F_OK));
-    offered=5; tick_id++; render(s,NULL); assert(draws==9&&s->pin>=0);
+    rotate_source(); tick_id++; render(s,NULL); assert(draws==8&&!has_pin(s)&&!access(arm,F_OK));
+    offered=5; tick_id++; render(s,NULL); assert(draws==9&&has_pin(s));
     /* Revocation racing an offer must not begin reading that offer. */
     unsigned before_reads=begin_reads;
     rotate_offer=true; offered=6; tick_id++; render(s,NULL);
-    assert(draws==9&&s->pin<0&&begin_reads==before_reads&&!access(arm,F_OK));
-    offered=7; tick_id++; render(s,NULL); assert(draws==10&&s->pin>=0);
+    assert(draws==9&&!has_pin(s)&&begin_reads==before_reads&&!access(arm,F_OK));
+    offered=7; tick_id++; render(s,NULL); assert(draws==10&&has_pin(s));
+    offered=8; tick_id++; fail_completion=true;
+    unsigned before_completes=completes;
+    render(s,NULL);
+    assert(draws==10 && !has_pin(s) && s->failed && completes==before_completes+2);
+    fail_completion=false; tick_id++; render(s,NULL);
+    assert(draws==10 && !has_pin(s));
     destroy(s);for(int i=0;i<3;i++)close(storage[i]);unlink(source_marker);unlink(arm);rmdir(root);rmdir(dir);
     puts("PASS: actual adapter retains image across miss, once-per-tick request, atomic pin switch, disarm/peer-loss suppression (mock graphics)");
 }

@@ -1,6 +1,7 @@
 //! Native VAAPI physical integration candidate. The existing flestr worker
 //! owns scheduling and completion. No additional queue or worker is created.
-use super::Slot;
+use super::DisplayOwner;
+use splitcast_zero_encoding::pool::ReadSlot;
 use anyhow::{Context, Result, ensure, bail};
 use flestr::media::VideoLayout;
 use flestr_media::{
@@ -23,7 +24,7 @@ pub const BACKEND: VideoBackend = VideoBackend("splitcast-zero.vaapi");
 const KIND: NativeSurfaceKind = NativeSurfaceKind("splitcast-zero.vaapi.nv12/v1");
 
 pub(super) struct NativeSurface {
-    pub(super) slot: Arc<Slot>,
+    pub(super) slot: ReadSlot<DisplayOwner>,
     pub(super) epoch: Arc<Epoch>,
     pub(super) desc: FrameDesc,
 }
@@ -31,12 +32,12 @@ impl PlatformSurface for NativeSurface {
     fn as_any(&self) -> &dyn Any { self }
     fn kind(&self) -> NativeSurfaceKind { KIND }
     fn desc(&self) -> &FrameDesc { &self.desc }
-    fn adapter(&self) -> Option<AdapterId> { Some(self.slot.display.adapter()) }
+    fn adapter(&self) -> Option<AdapterId> { Some(self.slot.display().display().adapter()) }
     fn retained_bytes(&self) -> NonZeroUsize {
         NonZeroUsize::new(self.slot.surface().allocation_bytes()).expect("validated VA allocation")
     }
     fn poll_acquire(&self) -> Result<FenceState> {
-        ensure!(self.epoch.is_current() && !self.slot.uncertain.load(Ordering::Acquire),
+        ensure!(self.epoch.is_current() && !self.slot.uncertain(),
             "revoked or uncertain NV12 surface");
         Ok(FenceState::Ready)
     }
@@ -216,7 +217,7 @@ impl Encoder {
         let surface=job.frame.platform_surface()
             .and_then(|s| s.as_any().downcast_ref::<NativeSurface>())
             .context("foreign native surface")?;
-        ensure!(Arc::ptr_eq(&surface.slot.display,&self.display),"foreign VA display");
+        ensure!(Arc::ptr_eq(surface.slot.display().display(),&self.display),"foreign VA display");
         surface.poll_acquire()?;
         if job.target_video_bps!=self.rate {
             // The prior picture returned only after input reference release
@@ -247,7 +248,7 @@ impl Encoder {
         let sync=unsafe { vaSyncSurface(self.display.handle(),id) };
         if sync!=0 {
             self.close();
-            surface.slot.uncertain.store(true,Ordering::Release);
+            surface.slot.mark_uncertain();
             bail!("uncertain VAAPI input completion: {sync}; terminate isolated session");
         }
         ensure!(r==0,"persistent VAAPI submission/one-AU/refcount contract failed: {r}");

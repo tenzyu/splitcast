@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::sync::atomic::{AtomicBool, Ordering};
-use splitcast_zero_native_ice::ProductionBackend;
+use splitcast_zero_native_ice::{ProductionBackend, Profile};
 
-const HELP: &str = "Usage: splitcast-zero run --diagnostic --seconds 3..600 [--loopback | --production software|gpu]\n\
-Requires an authorized isolated R10 capture session (ZC_ISOLATED_PROBE=1).\n\
+const HELP: &str = "Usage: splitcast-zero run (--diagnostic --seconds 3..600 | --product --seconds 3..3600) [--local-obs | --loopback | --production software|gpu]\n\
+Both profiles require an authorized isolated R10 capture session (ZC_ISOLATED_PROBE=1).\n\
 Ctrl+C requests a cooperative sender stop; it does not stop the game.\n\
 Starts an isolated game, owns capture authorization and the remote recorder, then collects evidence.";
 
@@ -33,7 +33,8 @@ fn install_stop_handler() -> Result<()> {
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Help,
-    Run { seconds: u64, remote: bool, production: Option<ProductionBackend> },
+    LocalObs { profile: Profile, seconds: u64 },
+    Run { profile: Profile, seconds: u64, remote: bool, production: Option<ProductionBackend> },
 }
 
 fn parse(args: &[String]) -> Result<Command> {
@@ -41,15 +42,18 @@ fn parse(args: &[String]) -> Result<Command> {
         return Ok(Command::Help);
     }
     ensure!(args.first().is_some_and(|a| a == "run"), "unknown command");
-    let mut diagnostic = false;
+    let mut profile = None;
     let mut seconds = None;
     let mut remote = true;
+    let mut local_obs = false;
     let mut production = None;
     let mut rest = args[1..].iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
-            "--diagnostic" if !diagnostic => diagnostic = true,
-            "--loopback" if remote => remote = false,
+            "--diagnostic" if profile.is_none() => profile = Some(Profile::Diagnostic),
+            "--product" if profile.is_none() => profile = Some(Profile::Product),
+            "--loopback" if remote && !local_obs => remote = false,
+            "--local-obs" if remote && !local_obs => local_obs = true,
             "--production" if production.is_none() => {
                 production = Some(match rest.next().map(String::as_str) {
                     Some("software") => ProductionBackend::Software,
@@ -59,26 +63,34 @@ fn parse(args: &[String]) -> Result<Command> {
             }
             "--seconds" if seconds.is_none() => {
                 let value = rest.next().context("missing --seconds value")?.parse::<u64>()?;
-                ensure!((3..=splitcast_zero_native_ice::MAX_SECONDS).contains(&value), "diagnostic duration must be 3..600 seconds");
                 seconds = Some(value);
             }
             _ => bail!("unknown or duplicate argument: {arg}"),
         }
     }
-    ensure!(diagnostic, "only explicit isolated --diagnostic is available");
+    let profile = profile.context("explicit --diagnostic or --product required")?;
+    let seconds = seconds.context("--seconds is required")?;
+    ensure!((3..=profile.max_seconds()).contains(&seconds), "duration outside profile bound");
+    ensure!(!local_obs || production.is_none(), "local OBS cannot use remote production");
+    if local_obs { return Ok(Command::LocalObs { profile, seconds }); }
     ensure!(remote || production.is_none(), "production requires the remote receiver");
-    Ok(Command::Run { seconds: seconds.context("--seconds is required")?, remote, production })
+    Ok(Command::Run { profile, seconds, remote, production })
 }
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match parse(&args)? {
         Command::Help => { println!("{HELP}"); Ok(()) }
-        Command::Run { seconds, remote, production } => {
+        Command::LocalObs { profile, seconds } => {
+            ensure!(std::env::var("ZC_ISOLATED_PROBE").as_deref() == Ok("1"), "isolated test only");
+            install_stop_handler()?;
+            splitcast_zero_native_ice::run_local(profile, seconds, &STOP)
+        }
+        Command::Run { profile, seconds, remote, production } => {
             ensure!(std::env::var("ZC_ISOLATED_PROBE").as_deref() == Ok("1"), "isolated test only");
             install_stop_handler()?;
             use splitcast_zero_native_ice::{Mode, run};
-            run(if remote { Mode::Remote } else { Mode::Loopback }, seconds, production, &STOP)
+            run(profile, if remote { Mode::Remote } else { Mode::Loopback }, seconds, production, &STOP)
         }
     }
 }
@@ -95,12 +107,21 @@ mod tests {
     fn explicit_scope_and_duration_are_required() {
         assert_eq!(parse(&args(&["--help"])).unwrap(), Command::Help);
         assert_eq!(parse(&args(&["run", "--diagnostic", "--seconds", "30", "--loopback"])).unwrap(),
-            Command::Run { seconds: 30, remote: false, production: None });
+            Command::Run { profile: Profile::Diagnostic, seconds: 30, remote: false, production: None });
         assert_eq!(parse(&args(&["run", "--diagnostic", "--seconds", "600"])).unwrap(),
-            Command::Run { seconds: 600, remote: true, production: None });
+            Command::Run { profile: Profile::Diagnostic, seconds: 600, remote: true, production: None });
         assert_eq!(parse(&args(&["run", "--diagnostic", "--seconds", "600", "--production", "software"])).unwrap(),
-            Command::Run { seconds: 600, remote: true, production: Some(ProductionBackend::Software) });
+            Command::Run { profile: Profile::Diagnostic, seconds: 600, remote: true, production: Some(ProductionBackend::Software) });
+        assert_eq!(parse(&args(&["run", "--product", "--seconds", "3600"])).unwrap(),
+            Command::Run { profile: Profile::Product, seconds: 3600, remote: true, production: None });
+        assert_eq!(parse(&args(&["run", "--product", "--seconds", "30", "--local-obs"])).unwrap(),
+            Command::LocalObs { profile: Profile::Product, seconds: 30 });
         for bad in [
+            &["run", "--product", "--seconds", "30", "--local-obs", "--production", "gpu"][..],
+            &["run", "--product", "--seconds", "30", "--local-obs", "--loopback"][..],
+            &["run", "--product", "--seconds", "30", "--loopback", "--local-obs"][..],
+            &["run", "--product", "--seconds", "3601"][..],
+            &["run", "--product", "--diagnostic", "--seconds", "3"][..],
             &["run", "--diagnostic", "--seconds", "600", "--loopback", "--production", "software"][..],
             &["run", "--diagnostic", "--seconds", "600", "--production", "invalid"][..],
             &["run", "--seconds", "30"][..], &["run", "--diagnostic"][..],

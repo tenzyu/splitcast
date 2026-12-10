@@ -6,34 +6,41 @@ let
   adapter = ../adapters/flestr;
   transport = ../domains/transport;
   scenario = ../scenarios/native-ice;
+  evidence = ../domains/evidence;
+  captureControl = ../domains/capture/control;
+  audio = ../domains/audio;
+  obsProduction = ../adapters/obs-production;
   upstream = (builtins.fromTOML (builtins.readFile (adapter + "/Cargo.toml"))).dependencies.flestr;
   receiverRelative = ".local/share/splitcast-zero/flestr-${builtins.substring 0 7 upstream.rev}/bin/flestr-receiver";
   rustSources = dir: [ (dir + "/Cargo.toml") (dir + "/Cargo.lock") (dir + "/src") ];
   leaseSources = rustSources lease ++ [ (lease + "/build.rs") (lease + "/lease_protocol.c") (lease + "/lease_protocol.h") ];
   encodingSources = rustSources encoding ++ [ (encoding + "/build.rs") (encoding + "/av_abi.c") (encoding + "/va_abi.c") ];
+  coreSources = rustSources ../reactive ++ rustSources evidence;
+  mediaSources = coreSources ++ leaseSources ++ rustSources captureControl ++
+    rustSources audio ++ encodingSources ++ rustSources adapter ++ rustSources transport;
   specs = {
     native-ice = {
       cargoRoot = "scenarios/native-ice";
       target = "splitcast_zero_native_ice";
       binary = "zero-native-ice-probes";
-      cargoHash = "sha256-w7cXel4wM4LgWhAaDroYKqgNE5qtVNlzinNTeg1GcmA=";
-      sources = leaseSources ++ encodingSources ++ rustSources adapter ++ rustSources transport ++ rustSources scenario;
+      cargoHash = "sha256-dMMzcPlDfKfCYq1MU/57b9JljJf3/vEvplQEYeysxic=";
+      sources = mediaSources ++ rustSources obsProduction ++ rustSources scenario ++ [ ../reactive/tests ];
       gpu = true;
     };
     encoder = {
       cargoRoot = "adapters/flestr";
       target = "splitcast_zero_flestr";
       binary = "zero-encoder-probes";
-      cargoHash = "sha256-rx1jZ+5cQcHcN5+c/8txDWYSJw0emX4/IYhFzjZiWck=";
-      sources = leaseSources ++ encodingSources ++ rustSources adapter;
+      cargoHash = "sha256-ycfSrewfwh8J3l4N59EdXhQLRziITgxSTd1O8CK/EAs=";
+      sources = mediaSources;
       gpu = true;
     };
     transport = {
       cargoRoot = "domains/transport";
       target = "splitcast_zero_transport";
       binary = "zero-transport-probes";
-      cargoHash = "sha256-sIvhWDmUWwxYS9uk4jqP+w1pxASBDYe0ygOZH6qfp9A=";
-      sources = rustSources transport;
+      cargoHash = "sha256-BjSd+IvkX9VJPeNTwTRfSKFFlI9uU7NN0W0qkq0fvxE=";
+      sources = coreSources ++ rustSources transport;
       gpu = false;
     };
   };
@@ -67,12 +74,22 @@ in rustPlatform.buildRustPackage {
     runHook preCheck
     "$(cat probe-executables)"
     ${lib.optionalString (probeKind == "native-ice") ''
+      cargo test --manifest-path reactive/Cargo.toml --release --locked --offline
+      cargo test --manifest-path domains/capture/control/Cargo.toml --release --locked --offline
+      cargo test --manifest-path domains/audio/Cargo.toml --release --locked --offline
+      cargo test --manifest-path domains/evidence/Cargo.toml --release --locked --offline
+      cargo test --manifest-path adapters/flestr/Cargo.toml --release --locked --offline --lib
+      cargo test --manifest-path adapters/obs-production/Cargo.toml --release --locked --offline --lib
       cargo test --manifest-path "$cargoRoot/Cargo.toml" --release --locked --offline --bin splitcast-zero
       "$(cat cli-executables)" --help
-      if env -u ZC_ISOLATED_PROBE "$(cat cli-executables)" run --diagnostic --seconds 30; then
-        echo "unguarded physical entry point" >&2
-        exit 1
-      fi
+      for profile in --diagnostic --product; do
+        for mode in "" --local-obs; do
+        if env -u ZC_ISOLATED_PROBE "$(cat cli-executables)" run "$profile" --seconds 30 $mode; then
+          echo "unguarded physical entry point" >&2
+          exit 1
+        fi
+        done
+      done
     ''}
     runHook postCheck
   '';

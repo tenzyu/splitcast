@@ -20,9 +20,11 @@ import struct
 import subprocess
 import sys
 import tempfile
+import shutil
 import time
 
 from websockets.sync.client import connect
+from reactive_ffi import Graph, Host
 
 ID = re.compile(r"[0-9a-f]{32}\Z")
 LISTENER = re.compile(rb"^Local media stream listening on tcp://127\.0\.0\.1:(\d+)\r?$", re.M)
@@ -65,12 +67,12 @@ def stop_child(child):
             child.wait(timeout=5)
 
 
-def child_limit(parent):
+def child_limit(parent, max_bytes=MAX_BYTES):
     # A crashed supervisor cannot leave an owned OBS/Xvfb alive.
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0 or os.getppid() != parent:
         os._exit(125)
-    resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_BYTES, MAX_BYTES))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (max_bytes, max_bytes))
 
 
 def display(directory, env, backend, log):
@@ -223,18 +225,18 @@ def attach(obs, port, backend):
     obs.call("SetCurrentProgramScene", sceneName="SplitcastZero")
 
 
-def seal(path, run_id, directory, backend, encoder, stats, active_seconds):
+def seal(path, run_id, directory, backend, encoder, stats, active_seconds, scale=1):
     if path.parent.resolve() != directory.resolve() or path.is_symlink() or not path.is_file():
         raise RuntimeError("unexpected OBS recording path")
     size = path.stat().st_size
-    if not 0 < size <= MAX_BYTES:
+    if not 0 < size <= MAX_BYTES * scale:
         raise RuntimeError("OBS recording byte limit")
     info = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_streams",
                                                "-show_format", "-of", "json", str(path)], timeout=20))
     v = next(s for s in info["streams"] if s["codec_type"] == "video")
     a = next(s for s in info["streams"] if s["codec_type"] == "audio")
     p = subprocess.run(["ffmpeg", "-v", "info", "-xerror", "-nostdin", "-nostats", "-progress", "pipe:1",
-                        "-i", str(path), "-af", "volumedetect", "-f", "null", "-"], capture_output=True, timeout=180, check=True)
+                        "-i", str(path), "-af", "volumedetect", "-f", "null", "-"], capture_output=True, timeout=180 * scale, check=True)
     volumes = re.findall(rb"max_volume: (-?[0-9.]+) dB", p.stderr)
     max_volume = float(volumes[-1]) if volumes else None
     frames = [int(x) for x in re.findall(rb"^frame=\s*(\d+)$", p.stdout, re.M)]
@@ -275,98 +277,261 @@ def seal(path, run_id, directory, backend, encoder, stats, active_seconds):
     return receipt
 
 
-def run(run_id, seconds, backend):
-    if not ID.fullmatch(run_id) or not 3 <= seconds <= 600 or backend not in ("software", "gpu"):
-        raise ValueError("invalid production session")
-    base = Path.home() / ".local/share/splitcast-zero/runs"
-    session = base / run_id
-    port = wait("receiver local bridge", lambda: listener(session), 60)
-    directory = session / "production"
-    directory.mkdir(mode=0o700)
-    with tempfile.TemporaryDirectory(prefix="obs-", dir=directory) as tmp, (directory / "obs.log").open("xb") as log:
-        private = Path(tmp)
-        env = os.environ.copy()
-        env["XDG_CONFIG_HOME"] = str(private / "config")
-        env["QT_QPA_PLATFORM"] = "xcb"
-        # Do not auto-connect ambient desktop/microphone devices.
-        env["PULSE_SERVER"] = "unix:" + str(private / "no-pulse")
-        env.pop("WAYLAND_DISPLAY", None)
-        x = child = obs = None
+class Bridge(Host):
+    def __init__(self, session):
+        self.session = session
+
+    def mount(self):
+        self.port = wait("receiver local bridge", lambda: listener(self.session), 60)
+
+
+class Directory(Host):
+    def __init__(self, session):
+        self.path = session / "production"
+        self.private = None
+        self.log = None
+
+    def mount(self, _bridge):
+        self.path.mkdir(mode=0o700)
+        self.private = Path(tempfile.mkdtemp(prefix="obs-", dir=self.path))
         try:
-            x = display(private, env, backend, log)
-            with socket.socket() as s:
-                s.bind((LOOPBACK, 0))
-                control_port = s.getsockname()[1]
-            password = secrets.token_hex(32)
-            encoder = profile(private, directory, control_port, password, backend)
-            parent = os.getpid()
-            child = subprocess.Popen(["obs", "--multi", "--disable-shutdown-check", "--profile", "SplitcastZero",
-                                      "--collection", "SplitcastZero"], env=env, stdin=subprocess.DEVNULL,
-                                     stdout=log, stderr=log, preexec_fn=lambda: child_limit(parent))
-            wait("owned OBS loopback listener", lambda: owned_listener(child.pid, control_port), 30, (child,))
-            obs = Obs(control_port, password)
-            wait("owned OBS scene", lambda: "SplitcastZero" in
-                 [s["sceneName"] for s in obs.call("GetSceneList")["scenes"]], 15, (child,))
-            obs.call("GetVersion")
-            if any(obs.call("GetSpecialInputs").values()) or obs.call("GetInputList")["inputs"]:
-                raise RuntimeError("unexpected ambient desktop or microphone source")
-            if obs.call("GetStreamStatus")["outputActive"]:
-                raise RuntimeError("unexpected streaming output")
-            video = obs.call("GetVideoSettings")
-            if (video["outputWidth"], video["outputHeight"], video["fpsNumerator"], video["fpsDenominator"]) != (W,H,FPS,1):
-                raise RuntimeError("OBS video settings mismatch")
-            attach(obs, port, backend)
-            # Do not block the sender: this worker starts in parallel and
-            # only records after the real source has video geometry.
-            def geometry():
-                item = obs.call("GetSceneItemId", sceneName="SplitcastZero", sourceName="GameFeed")["sceneItemId"]
-                t = obs.call("GetSceneItemTransform", sceneName="SplitcastZero", sceneItemId=item)["sceneItemTransform"]
-                return t if t.get("sourceWidth", 0) > 0 and t.get("sourceHeight", 0) > 0 else None
-            wait("live game source geometry", geometry, 30, (child,))
-            obs.call("StartRecord")
-            if not obs.call("GetRecordStatus")["outputActive"]:
-                raise RuntimeError("OBS recording not active")
-            before = obs.call("GetStats")
-            started = time.monotonic()
-            print(f"ZC_PRODUCTION_READY {run_id}", flush=True)
-            while True:
-                command = control()
-                if command is not None:
-                    if command != b"STOP\n":
-                        raise RuntimeError("production control lost")
-                    break
-                if child.poll() is not None or not obs.call("GetRecordStatus")["outputActive"]:
-                    raise RuntimeError("OBS exited or recording stopped before sender seal")
-                if time.monotonic() - started >= seconds + 90:
-                    raise TimeoutError("production lifetime")
-                time.sleep(.25)
-            # The raw receiver has drained. Allow the local decoder its
-            # bounded tail; retain the final media state, not a claim of A/V sync.
-            drain_deadline = time.monotonic() + 2
-            while time.monotonic() < drain_deadline:
-                state = obs.call("GetMediaInputStatus", inputName="GameFeed")["mediaState"]
-                if state in ("OBS_MEDIA_STATE_ENDED", "OBS_MEDIA_STATE_STOPPED"):
-                    break
-                time.sleep(.05)
-            after = obs.call("GetStats")
-            elapsed = time.monotonic() - started
-            path = Path(obs.call("StopRecord")["outputPath"])
-            if obs.call("GetRecordStatus")["outputActive"]:
-                raise RuntimeError("OBS recording remains active")
-            counts = {name: after[name] - before[name] for name in
-                      ("renderTotalFrames", "renderSkippedFrames", "outputTotalFrames", "outputSkippedFrames")}
-            receipt = seal(path, run_id, directory, backend, encoder, counts, elapsed)
-            print(f"ZC_PRODUCTION_FLUSHED {run_id} {receipt['bytes']} {receipt['sha256']}", flush=True)
+            self.log = (self.path / "obs.log").open("xb")
+        except BaseException:
+            shutil.rmtree(self.private)
+            self.private = None
+            raise
+
+    def retire(self, _bridge):
+        if self.log is not None:
+            self.log.close()
+            self.log = None
+        if self.private is not None:
+            shutil.rmtree(self.private)
+            self.private = None
+        return True
+
+
+class Display(Host):
+    def __init__(self, backend):
+        self.backend = backend
+        self.child = None
+
+    def mount(self, directory):
+        self.env = os.environ.copy()
+        self.env["XDG_CONFIG_HOME"] = str(directory.private / "config")
+        self.env["QT_QPA_PLATFORM"] = "xcb"
+        self.env["PULSE_SERVER"] = "unix:" + str(directory.private / "no-pulse")
+        self.env.pop("WAYLAND_DISPLAY", None)
+        self.child = display(directory.private, self.env, self.backend, directory.log)
+
+    def observe(self, _directory):
+        if self.child is not None and self.child.poll() is not None:
+            raise RuntimeError("owned display exited")
+
+    def retire(self, _directory):
+        stop_child(self.child)
+        return True
+
+
+class Profile(Host):
+    def __init__(self, backend):
+        self.backend = backend
+
+    def mount(self, directory, _display):
+        with socket.socket() as s:
+            s.bind((LOOPBACK, 0))
+            self.port = s.getsockname()[1]
+        self.password = secrets.token_hex(32)
+        self.encoder = profile(directory.private, directory.path, self.port, self.password, self.backend)
+
+
+class Process(Host):
+    def __init__(self, scale):
+        self.scale = scale
+        self.child = None
+
+    def mount(self, directory, display_owner, _profile):
+        parent = os.getpid()
+        self.child = subprocess.Popen(["obs", "--multi", "--disable-shutdown-check", "--profile", "SplitcastZero",
+                                      "--collection", "SplitcastZero"], env=display_owner.env, stdin=subprocess.DEVNULL,
+                                     stdout=directory.log, stderr=directory.log,
+                                     preexec_fn=lambda: child_limit(parent, MAX_BYTES * self.scale))
+
+    def observe(self, *_):
+        if self.child.poll() is not None:
+            raise RuntimeError("owned OBS exited")
+
+    def retire(self, *_):
+        stop_child(self.child)
+        return True
+
+
+class Connection(Host):
+    def __init__(self):
+        self.failure = None
+        self.obs = None
+
+    def mount(self, process, profile_owner):
+        wait("owned OBS loopback listener", lambda: owned_listener(process.child.pid, profile_owner.port), 30, (process.child,))
+        self.obs = Obs(profile_owner.port, profile_owner.password)
+
+    def ready(self, process, _profile):
+        obs = self.obs
+        wait("owned OBS scene", lambda: "SplitcastZero" in
+             [s["sceneName"] for s in obs.call("GetSceneList")["scenes"]], 15, (process.child,))
+        obs.call("GetVersion")
+        if any(obs.call("GetSpecialInputs").values()) or obs.call("GetInputList")["inputs"]:
+            raise RuntimeError("unexpected ambient desktop or microphone source")
+        if obs.call("GetStreamStatus")["outputActive"]:
+            raise RuntimeError("unexpected streaming output")
+        video = obs.call("GetVideoSettings")
+        if (video["outputWidth"], video["outputHeight"], video["fpsNumerator"], video["fpsDenominator"]) != (W,H,FPS,1):
+            raise RuntimeError("OBS video settings mismatch")
+        return True
+
+    def retire(self, *_):
+        try:
+            if self.obs is not None:
+                self.obs.close()
+        except Exception as error:
+            # The owned OBS process is the containment boundary. A failed
+            # control connection cannot keep it alive; no success receipt.
+            self.failure = error
+        return True
+
+
+class Scene(Host):
+    def __init__(self, backend):
+        self.backend = backend
+
+    def mount(self, bridge, connection, _process):
+        attach(connection.obs, bridge.port, self.backend)
+
+    def ready(self, _bridge, connection, process):
+        obs = connection.obs
+        def geometry():
+            item = obs.call("GetSceneItemId", sceneName="SplitcastZero", sourceName="GameFeed")["sceneItemId"]
+            t = obs.call("GetSceneItemTransform", sceneName="SplitcastZero", sceneItemId=item)["sceneItemTransform"]
+            return t if t.get("sourceWidth", 0) > 0 and t.get("sourceHeight", 0) else None
+        wait("live game source geometry", geometry, 30, (process.child,))
+        return True
+
+
+class Recording(Host):
+    def __init__(self, run_id, backend, scale):
+        self.run_id, self.backend, self.scale = run_id, backend, scale
+        self.graceful = False
+        self.receipt = None
+        self.failure = None
+        self.started = None
+
+    def ready(self, _scene, connection, _directory, _profile):
+        # Mount publishes an owner before an RPC that may have committed
+        # despite a lost acknowledgment. Retirement can always attempt stop.
+        obs = connection.obs
+        obs.call("StartRecord")
+        if not obs.call("GetRecordStatus")["outputActive"]:
+            raise RuntimeError("OBS recording not active")
+        self.before = obs.call("GetStats")
+        self.started = time.monotonic()
+        return True
+
+    def observe(self, _scene, connection, _directory, _profile):
+        if not connection.obs.call("GetRecordStatus")["outputActive"]:
+            raise RuntimeError("OBS recording stopped before sender seal")
+
+    def retire(self, _scene, connection, directory, profile_owner):
+        obs = connection.obs
+        try:
+            if self.graceful and self.started is not None:
+                drain_deadline = time.monotonic() + 2
+                while time.monotonic() < drain_deadline:
+                    state = obs.call("GetMediaInputStatus", inputName="GameFeed")["mediaState"]
+                    if state in ("OBS_MEDIA_STATE_ENDED", "OBS_MEDIA_STATE_STOPPED"):
+                        break
+                    time.sleep(.05)
+                after = obs.call("GetStats")
+                elapsed = time.monotonic() - self.started
+                path = Path(obs.call("StopRecord")["outputPath"])
+                if obs.call("GetRecordStatus")["outputActive"]:
+                    raise RuntimeError("OBS recording remains active")
+                counts = {name: after[name] - self.before[name] for name in
+                          ("renderTotalFrames", "renderSkippedFrames", "outputTotalFrames", "outputSkippedFrames")}
+                self.receipt = seal(path, self.run_id, directory.path, self.backend,
+                                    profile_owner.encoder, counts, elapsed, self.scale)
+        except Exception as error:
+            self.failure = error
         finally:
-            if obs is not None:
-                try:
-                    if obs.call("GetRecordStatus")["outputActive"]:
-                        obs.call("StopRecord")
-                except Exception:
-                    pass
-                obs.close()
-            stop_child(child)
-            stop_child(x)
+            try:
+                if obs.call("GetRecordStatus")["outputActive"]:
+                    obs.call("StopRecord")
+            except Exception as error:
+                self.failure = self.failure or error
+        # The recording command has no independent native lifetime after
+        # this wrapper retires. Process retirement is the containment proof.
+        # A missing flush receipt is never treated as success.
+        return True
+
+
+def desired(session, run_id, seconds, backend):
+    """Pure host declarations; the Rust graph derives mount/retire order."""
+    scale = (seconds + 599) // 600
+    bridge = Bridge(session)
+    directory = Directory(session)
+    display_owner = Display(backend)
+    profile_owner = Profile(backend)
+    process = Process(scale)
+    connection = Connection()
+    scene = Scene(backend)
+    recording = Recording(run_id, backend, scale)
+    return (
+        (bridge, ()),
+        (directory, (bridge,)),
+        (display_owner, (directory,)),
+        (profile_owner, (directory, display_owner)),
+        (process, (directory, display_owner, profile_owner)),
+        (connection, (process, profile_owner)),
+        (scene, (bridge, connection, process)),
+        (recording, (scene, connection, directory, profile_owner)),
+    ), recording, connection
+
+
+def run(run_id, seconds, backend):
+    if not ID.fullmatch(run_id) or not 3 <= seconds <= 3600 or backend not in ("software", "gpu"):
+        raise ValueError("invalid production session")
+    session = Path.home() / ".local/share/splitcast-zero/runs" / run_id
+    nodes, recording, connection = desired(session, run_id, seconds, backend)
+    graph = Graph(nodes)
+    try:
+        if not graph.start():
+            raise RuntimeError("unexpected pending production startup")
+        print(f"ZC_PRODUCTION_READY {run_id}", flush=True)
+        while True:
+            command = control()
+            if command is not None:
+                if command != b"STOP\n":
+                    raise RuntimeError("production control lost")
+                break
+            if not graph.observe():
+                raise RuntimeError("unexpected pending production observation")
+            if time.monotonic() - recording.started >= seconds + 90:
+                raise TimeoutError("production lifetime")
+            time.sleep(.25)
+        recording.graceful = True
+    finally:
+        try:
+            if not graph.shutdown() or graph.mounted:
+                raise RuntimeError("production retirement unconfirmed")
+        finally:
+            graph.close()
+    if recording.failure is not None:
+        raise RuntimeError("OBS recording retirement failed") from recording.failure
+    if connection.failure is not None:
+        raise RuntimeError("OBS control retirement failed") from connection.failure
+    receipt = recording.receipt
+    if receipt is None:
+        raise RuntimeError("OBS recording receipt absent")
+    print(f"ZC_PRODUCTION_FLUSHED {run_id} {receipt['bytes']} {receipt['sha256']}", flush=True)
 
 
 def interrupted(signum, _frame):
@@ -378,6 +543,6 @@ if __name__ == "__main__":
     for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, interrupted)
     if sys.argv[1:] == ["--contract"]:
-        print("splitcast-zero-obs-production-v1")
+        print("splitcast-zero-obs-production-v3")
     else:
         run(sys.argv[1], int(sys.argv[2]), sys.argv[3])
