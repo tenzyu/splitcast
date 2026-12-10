@@ -82,8 +82,9 @@ The resource contract tests require callbacks to receive committed props and
 inputs, reject invocation before graph settlement, enforce one foreground task
 invocation per mounted generation, and preserve the actual dependency graph
 on health drift or panic. The same session declaration is exercised in both
-profiles and all three modes; loopback has 11, remote raw has 13, and remote
-with OBS has 15 resources. All 15 mount/retirement fault points are injected.
+profiles and all three modes; loopback has 12, remote raw has 14, and remote
+with OBS has 16 resources. All 16 mount/retirement fault points are injected.
+The local OBS authorization scenario has four resources.
 
 The domain architecture also checks the common local/remote capture graph,
 retained commit exhaustive sequences and OBS mock retirement failure, independent
@@ -92,3 +93,64 @@ FFI with mocked native effects. Build .#zero-production for the receiver v3
 contract; its check phase exercises these Python fixtures. Local authorization
 receipts deliberately do not assert OBS output success. Physical GPU/OBS and
 real network interoperability remain release gates.
+
+## Resumed generational verification
+
+See [the finite TLA+ model and trace-refinement results](model/README.md)
+and [the paired control-plane measurements](benchmarks/README.md#resumed-generation-migration-2026-12-10).
+Run both ends of the FFmpeg and managed-worker tests under the loopback
+execution profile. Use ZC_REQUIRE_RECORDER_TCP=1 so the TCP regression
+cannot silently skip. The pinned upstream ICE CLI uses AF_NETLINK through
+if-addrs even for explicit bind addresses; its interoperability test does
+not pass in the current loopback profile.
+
+The candidate retains 16 syntactic lifecycle predicates (15 active with
+remote OBS), compared with 24 in the original adapter. The software checks
+do not certify remote abort completion, arbitrary native worker cleanup,
+or physical GPU/capture acceptance. Strict control-plane performance
+noninferiority is not met for all workloads. The release remains gated.
+
+### Executed validation for the resumed candidate
+
+Code commit: 1ebbbf730f42c179ae74224c2c05611db5d689ef.
+
+- TLC 1.7.4: 93,983 generated states, 7,586 distinct states, no
+  invariant or conditional-liveness violation in three finite models.
+- Independent reference interpreter: 7,203 matching completion traces.
+- Reactive: 63 tests in both release and debug. Five affected Rust
+  crates: 90 release tests passed before explicitly ignored tests.
+  Managed UDP worker test executed separately and passed.
+- Python: 16 native-ice and 5 production-graph tests passed; actual
+  FFmpeg TCP fixture ran without skips. OBS C mock and Rust FFI passed.
+- rustfmt checked the eleven changed Rust files. Clippy all-targets
+  completed on five affected crates with warnings, not warning-free.
+- CPU-affine benchmark: three rotated runs per revision, 180 summary
+  rows; allocation counts unchanged from the preceding generation model.
+
+Nix batch 73b06b0f16d7465388863697bed01b3e finished with all seven
+installables successful (exit 0):
+
+| Installable | Result |
+| --- | --- |
+| splitcast-zero | PASS |
+| zero-obs-plugin | PASS |
+| zero-production | PASS |
+| checks.x86_64-linux.zero-capture | PASS |
+| zero-vpp-probe | PASS |
+| zero-encoder-probes | PASS |
+| zero-transport-probes | PASS |
+
+The immutable Nix build snapshot has tree
+ed6d83ed50334c696e1580a3018a519bdeb6e14c. The code commit differs from it
+only by verification documentation and measured benchmark TSV. The
+ICE interoperability test was executed separately and failed during
+AF_NETLINK interface enumeration. Package success does not waive that
+failure.
+
+Remaining native proof gaps include the journal's consuming finish
+path (timeout is currently reported as a media failure, not a retained
+writer retirement obligation), and audio child wait error handling.
+The remote abort protocols still lack positive remote exit receipts.
+The foreground session still chooses a terminal policy on aggregate
+faults; independent runtime branches are not an automatic recovery
+scheduler. These are not resolved by the finite generation model.
