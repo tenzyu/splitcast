@@ -70,7 +70,8 @@ producer g') is fixed at acquisition, not resolved via P during cleanup.
 Every binding points to an earlier acquisition. Thus physical binding
 reachability is a well-founded partial order independent of component
 containment. At most two callable generations of one logical key coexist.
-An unknown acquisition can instead leave a non-callable tombstone.
+A non-callable unknown-ownership tombstone also prevents acquiring another
+generation of that logical key; it is not reusable capacity.
 
 Strict Ref requires the producer's current revision; Identity preserves
 the consumer across a producer update; Consume reserves one affine payload
@@ -131,17 +132,21 @@ evidence before retirement; completion cannot resurrect that generation.
 Mount and update are still synchronous calls; the actual device/worker
 hosts currently poll readiness, rather than using an event-driven executor.
 
-Native failures are recorded by logical slot. A rejected mount explicitly
-attests that no unowned effect remains. Other mount errors or panics create
-unknown-ownership tombstones, hold exclusive claims and protect producer
-generations. Update/readiness/retirement failures retain their returned
-owner in Uncertain. A failed overlapping nonparallel candidate without
-disjointness proof revokes and conservatively quarantines its predecessor;
-this may require process termination rather than recovery. Invalidation
-and protection are distinct closures: a consumer may no longer be usable
-while still preventing the producer's release. Healthy independent
-resources can continue, although aggregate flush reports outstanding
-faults and the foreground product policy still chooses to stop.
+Native failures are indexed by physical generation. A single fault ledger
+records the failing generation, whether it blocks new intent, whether ownership
+is unknown, exclusive claims, and unresolved producer protection obligations.
+A rejected mount explicitly attests that no unowned effect remains. Other mount
+errors or panics create unknown-ownership tombstones. Update/readiness/retirement
+failures retain their returned owner in Uncertain. A failed overlapping
+nonparallel candidate without disjointness proof revokes and protects its
+predecessor until certified candidate retirement. An unknown-owner tombstone
+cannot supply that certificate. The admission mask is the forward closure
+of unavailable producer capabilities through their physical bindings, computed
+in acquisition order. It is not the reverse protection closure used to
+prevent unsafe release. A fault of a disjoint old generation cannot veto
+publication or new consumers of its successor. Historical faults remain
+inspectable by generation while unresolved. Aggregate flush still reports
+outstanding faults; the foreground product policy can choose to stop.
 
 A new desired topology can coexist with an old draining topology. A mixed
 physical retirement cycle is checked before acquisition; no invalid order
@@ -166,13 +171,11 @@ convergence indefinitely. This is not successful retirement.
 | Remote OBS | Rust FFI installs the compensation owner before invoking Python mount effects. Partially initialized Directory, Display, Process and Connection can retire without assuming successful mount. |
 | Evidence | Scenario checks retirement_certified, which includes unknown ownership, not only a count of returned handles. |
 
-The adapter's former 24 explicit lifecycle constraints were audited. Three
-are removed: device ready after epoch and epoch retire after device now
-follow the real epoch binding; pool ready after epoch is transitive through
-the device readiness requirement. The remaining 21 are intentionally
-preserved until their native/evidence protocol can be reduced further.
-The following classifications are conservative policy decisions, not claims
-that every retained edge is mathematically necessary.
+The adapter's former 24 explicit lifecycle predicates were audited.
+The first migration removed three using real epoch bindings and transitivity.
+The resumed migration (base 5949497) removes five additional order-only
+predicates and makes one conditional. These reductions do not replace an
+order predicate with an equivalent fake resource.
 
 | Constraint (target after predecessor) | Classification / rationale |
 | --- | --- |
@@ -181,37 +184,50 @@ that every retained edge is mathematically necessary.
 | ready pool after device | product policy: audio selection before GPU conversion allocation |
 | ready link after source | product policy: local media readiness before remote connection |
 | retired journal after auth | evidence sealing policy: record capture release |
-| retired display after auth | conservative native teardown policy, not a proven minimal edge |
-| retired device after source | existing media shutdown policy, not yet reduced |
 | retired source after link | native receiver completion obligation not yet a typed receipt |
 | ready peer after journal | product evidence policy |
 | ready display after peer | product remote preflight policy |
-| retired peer after journal | terminal evidence/remote ownership policy |
-| retired peer after display | conservative cleanup order, redundancy not yet proved |
-| retired run after peer | terminal run ownership/evidence policy |
 | ready display after preflight | product OBS preflight policy |
 | ready recorder after link | native bridge readiness obligation not yet a typed capability |
-| ready sender after recorder | product recording readiness policy |
+| ready sender after recorder | only without OBS; otherwise transitive through production |
 | retired recorder after link | native receiver completion obligation not yet a typed receipt |
 | retired source after recorder | conservative evidence/decoder drain order |
 | ready production after recorder | optional output preparation policy |
 | ready sender after production | product OBS setup policy |
 | retired production after journal | terminal media receipt policy |
 
-The remaining 21 predicates are not all derived from local contracts.
-A future reduction must prove their redundancy or express real receipts;
-renaming these edges would not meet the acceptance criterion.
+Removed predicates and ownership witnesses:
+
+| Removed retirement predecessor | Witness |
+| --- | --- |
+| authorization before display | source and pool own display; authorization has no VA borrow |
+| source before audio device | AudioTap owns the serial binding; source does not |
+| journal before peer | terminal EvidencePeer separately holds the SSH endpoint |
+| display before peer | no physical binding between local VA display and peer configuration |
+| peer before run | actual journal, receiver and recorder bindings protect the run; peer has no run binding |
+
+There are 16 syntactic predicates left (15 active in the full remote OBS
+configuration). The startup/evidence constraints and media drain obligations
+in the table are deliberately retained where no local capability proves
+them redundant. The scenario checks actual protection and independent
+retirement under injected authorization failure. The reduction is not a
+proof that every remaining constraint is necessary.
 
 ## Validation and remaining acceptance gaps
 
 The regression suite includes actual graph integration tests, a separate
 bounded reference graph evaluator, exhaustive affine and retained-slot
-sequences, failure injection and generation-ticket tests. No TLC/Lean
-runtime was available; bounded tests are not a formal proof. The actual
-one-shot pipeline still uses the shared Report for media receipts. Remote
-process failure/abort semantics are not fully migrated to positive remote
-retirement evidence. Some native hosts continue to use their existing
-cleanup contracts. The common model supports physical overlap when the
+sequences, failure injection and generation-ticket tests. The resumed
+candidate adds a TLC model and independent finite trace refinement test;
+see [model verification](../verification/model/README.md).
+The actual one-shot pipeline still uses the shared Report for media receipts.
+Recorder acquisition returns an owner before waiting for readiness. For the
+remote receiver, recorder and OBS, unconfirmed retirement now returns an
+error after requesting abort rather than certifying release from a local SSH
+exit or an absent flush receipt. There is not yet a positive remote abort
+receipt protocol. In such cases compensation may remain blocked until
+process exit. Some native hosts continue to use their existing cleanup
+contracts. The common model supports physical overlap when the
 host opts in; it is not a claim that every native adapter can hand over
 live generations. No new executor or worker was introduced.
 
@@ -230,8 +246,9 @@ or networking tests, debug runtime/scenario tests, C broker and OBS mock
 tests, Python and CLI checks. The runtime has 57 tests, including 12 new
 generation regression tests. The reference graph sequences, affine
 transitions, and retained-slot sequences remain part of those tests.
-The UDP capability probe returned EPERM; managed loopback and upstream
-interop were blocked rather than counted as passing.
+The UDP capability probe returned EPERM in that historical environment.
+The resumed environment supports private UDP/TCP; its ICE test still
+requires upstream AF_NETLINK interface enumeration (see model verification).
 
 See [benchmark measurements](../verification/benchmarks/generations.tsv).
 The candidate preserves allocation-free readiness polling and the

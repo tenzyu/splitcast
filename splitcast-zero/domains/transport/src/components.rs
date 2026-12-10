@@ -1,13 +1,18 @@
 //! Remote endpoint and raw recording resource contracts.
-pub mod ssh;
 mod raw;
+pub mod ssh;
 use raw::Recorder;
-use splitcast_zero_evidence::{Report, RunDirectory, lifecycle::Proof, host, HostResult};
-use splitcast_zero_reactive::{Access, Component, Error, Health, Ref, Resource, Retirement, Scope};
+use splitcast_zero_evidence::{HostResult, Report, RunDirectory, host, lifecycle::Proof};
+use splitcast_zero_reactive::{
+    Access, Component, Error, Health, Readiness, Ref, Resource, Retirement, Scope,
+};
 use std::{cell::RefCell, rc::Rc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode { Remote, Loopback }
+pub enum Mode {
+    Remote,
+    Loopback,
+}
 
 /// A remote peer exists only when a remote session is desired.
 pub struct RemotePeer {
@@ -24,7 +29,12 @@ impl Resource for RemotePeer {
         host(ssh::preflight(&ssh, config.receiver()))?;
         Ok(Self { ssh, config })
     }
-    fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> HostResult<Retirement> {
+    fn retire(
+        &mut self,
+        _: &Self::Props,
+        _: &Self::Inputs,
+        _: &Access<'_>,
+    ) -> HostResult<Retirement> {
         Ok(Retirement::Ready)
     }
 }
@@ -33,11 +43,19 @@ impl Resource for RemotePeer {
 /// worker, recorder, GPU object or authorization is owned by this capability.
 #[derive(Clone, Default)]
 pub struct EvidencePeer(Rc<RefCell<Option<Rc<crate::SshPeer>>>>);
-impl PartialEq for EvidencePeer { fn eq(&self, other: &Self) -> bool { Rc::ptr_eq(&self.0, &other.0) } }
+impl PartialEq for EvidencePeer {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
 impl Eq for EvidencePeer {}
 impl EvidencePeer {
-    pub fn register(&self, peer: Rc<crate::SshPeer>) { *self.0.borrow_mut() = Some(peer); }
-    pub fn endpoint(&self) -> Option<Rc<crate::SshPeer>> { self.0.borrow().clone() }
+    pub fn register(&self, peer: Rc<crate::SshPeer>) {
+        *self.0.borrow_mut() = Some(peer);
+    }
+    pub fn endpoint(&self) -> Option<Rc<crate::SshPeer>> {
+        self.0.borrow().clone()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -58,34 +76,62 @@ impl Resource for RawRecording {
         let id = &a.get(run)?.id;
         let recorder = host(Recorder::start(ssh, id, p.seconds, p.max_bytes))?;
 
-        Ok(Self { inner: RefCell::new(Some(recorder)) })
+        Ok(Self {
+            inner: RefCell::new(Some(recorder)),
+        })
+    }
+    fn ready(
+        &mut self,
+        _: &RecorderSpec,
+        _: &Self::Inputs,
+        _: &Access<'_>,
+    ) -> HostResult<Readiness> {
+        let recorder = self
+            .inner
+            .get_mut()
+            .as_mut()
+            .ok_or_else(|| Error::new("recorder owner missing"))?;
+        host(recorder.ready(std::time::Duration::from_secs(15)))?;
+        Ok(Readiness::Ready)
     }
     fn observe(&self, p: &RecorderSpec, _: &Self::Inputs, _: &Access<'_>) -> HostResult<Health> {
         if let Some(recorder) = self.inner.borrow_mut().as_mut() {
             if let Some(status) = host(recorder.poll_exit())? {
                 p.report.session.borrow_mut().completion.recorder_flush = Proof::Failed;
-                return Err(Error::new(format!("recorder exited before source seal: {status}")));
+                return Err(Error::new(format!(
+                    "recorder exited before source seal: {status}"
+                )));
             }
         }
         Ok(Health::Current)
     }
-    fn retire(&mut self, p: &RecorderSpec, _: &Self::Inputs, _: &Access<'_>) -> HostResult<Retirement> {
-        if p.report.graceful.get() {
-            if let Some(r) = self.inner.get_mut().as_mut() {
-                let result = r.finish();
-                p.report.session.borrow_mut().completion.recorder_flush =
-                    if result.is_ok() { Proof::Verified } else { Proof::Unknown };
-                if let Err(e) = result { p.report.fail("media", e); }
+    fn retire(
+        &mut self,
+        p: &RecorderSpec,
+        _: &Self::Inputs,
+        _: &Access<'_>,
+    ) -> HostResult<Retirement> {
+        if let Some(r) = self.inner.get_mut().as_mut() {
+            if p.report.graceful.get() {
+                match r.finish() {
+                    Ok(()) => {
+                        p.report.session.borrow_mut().completion.recorder_flush = Proof::Verified;
+                        return Ok(Retirement::Ready);
+                    }
+                    Err(e) => p.report.fail("media", e),
+                }
             }
+            r.request_abort();
+            p.report.session.borrow_mut().completion.recorder_flush = Proof::Unknown;
+            return Err(Error::new("remote recorder retirement unconfirmed"));
         }
-
         Ok(Retirement::Ready)
     }
 }
 
 /// The optional remote endpoint and raw recording capabilities.
-pub struct RemoteOutput<P, R, U>(std::marker::PhantomData<fn() -> (P,R,U)>);
-impl<P, R, U> Component for RemoteOutput<P,R,U>
+pub struct RemoteOutput<P, R, U>(std::marker::PhantomData<fn() -> (P, R, U)>);
+impl<P, R, U> Component for RemoteOutput<P, R, U>
 where
     P: Resource<Props = EvidencePeer, Inputs = ()>,
     U: Resource,
@@ -93,10 +139,13 @@ where
 {
     type Props = (bool, EvidencePeer, Ref<U>, RecorderSpec);
     type Output = (Option<Ref<P>>, Option<Ref<R>>);
-    fn render(scope: &mut Scope<'_>, (remote, evidence, run, spec): Self::Props)
-        -> HostResult<Self::Output>
-    {
-        if !remote { return Ok((None, None)); }
+    fn render(
+        scope: &mut Scope<'_>,
+        (remote, evidence, run, spec): Self::Props,
+    ) -> HostResult<Self::Output> {
+        if !remote {
+            return Ok((None, None));
+        }
         let peer = scope.resource::<P>("peer", evidence, ())?;
         let recorder = scope.resource::<R>("recording", spec, (peer.clone(), run))?;
         Ok((Some(peer), Some(recorder)))

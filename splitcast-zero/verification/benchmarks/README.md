@@ -75,3 +75,70 @@ mock timings vary widely across paired runs. These results do not
 establish performance noninferiority, and the candidate is not a
 release-approved replacement. No physical GPU or real network work
 was measured.
+
+## Resumed generation migration (2026-12-10)
+
+[resume-comparison.tsv](resume-comparison.tsv) contains every within-run
+summary from the actual private benchmark profile. All three executables
+were built with the realized zero-encoding Rust 1.95.0 toolchain, identical
+control-plane.rs and optimization level 3, and separate fresh target
+directories. Variants are original (6f894e926429c146ac1eb6a2a586c0636c53b3ba),
+previous (59494971d2a621d33962c80966523dee78619ad2), and this candidate.
+The process reported Cpus_allowed_list: 0; the profile's worker admission
+excludes other build/execution workers, not every process or interrupt
+on the host. No hardware performance inference is made.
+
+To reproduce, realize the pinned toolchain first, prepare the three
+checkouts and set their paths as ORIGINAL, PREVIOUS and CANDIDATE.
+Use an unused output directory OUT, on the same machine.
+Submit the following sequence in one benchmark-profile job, with the
+toolchain already on PATH (do not invoke a build worker from within it):
+
+    set -euo pipefail
+    mkdir "$OUT"
+    grep Cpus_allowed_list /proc/self/status
+    rustc --version
+    for variant in original previous candidate; do
+      case "$variant" in
+        original) root="$ORIGINAL";;
+        previous) root="$PREVIOUS";;
+        candidate) root="$CANDIDATE";;
+      esac
+      target="$OUT/target-$variant"
+      cargo build --release --locked --offline \
+        --manifest-path "$root/splitcast-zero/reactive/Cargo.toml" --target-dir "$target"
+      lib=$(find "$target/release/deps" -name 'libsplitcast_zero_reactive-*.rlib' -print -quit)
+      for kind in time alloc; do
+        args=()
+        if [ "$kind" = alloc ]; then args+=(--cfg count_alloc); fi
+        rustc --edition 2024 -C opt-level=3 "${args[@]}" \
+          --extern "splitcast_zero_reactive=$lib" -L "dependency=$target/release/deps" \
+          "$CANDIDATE/splitcast-zero/verification/benchmarks/control-plane.rs" \
+          -o "$OUT/$variant-$kind"
+      done
+    done
+    for round in 1 2 3; do
+      case "$round" in
+        1) variants="original previous candidate";;
+        2) variants="candidate original previous";;
+        3) variants="previous candidate original";;
+      esac
+      for variant in $variants; do
+        for kind in time alloc; do
+          "$OUT/$variant-$kind" >"$OUT/$variant-$kind-$round.tsv"
+        done
+      done
+    done
+
+Compare the median of the three medians, not a single minimum. The
+healthy observation pass no longer constructs a Stamp or resolves the
+same logical index multiple times: it walks the actual generation IDs
+and still validates external stamps at the public event boundary.
+It improves from 638.68 ns (original) and 1344.51 ns (previous) to
+258.60 ns per fixture operation. Allocation counts of the candidate equal
+the previous generation runtime. Clean flush, typed lookup and pending
+readiness polling allocate nothing. Typed lookup, leaf update, toggle and
+some chain workloads remain slower than the original. Extra physical
+index resolution is a control-plane cost, not part of the per-frame
+native scheduling loop. Strict performance noninferiority is not met;
+physical OBS and GPU performance remain unverified.

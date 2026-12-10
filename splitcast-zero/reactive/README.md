@@ -79,8 +79,10 @@ ownership dependencies; independent branches can shut down after a fault.
   Props must be immutable snapshots or explicit State/identity handles.
 - An irreversible effect is not a database transaction. Error::rejected certifies
   a clean acquisition rejection; other mount failures conservatively retain
-  protection and exclusive claims. Faults are scoped to logical slots; healthy
-  independent resources may continue, while flush reports unresolved failures.
+  protection and exclusive claims. Faults are indexed by physical generation; a disjoint historical fault
+  cannot veto a successor. An admission mask propagates through bound
+  generations independently of the reverse retirement protection relation.
+  Independent resources may continue, while flush reports unresolved failures.
   Explicit shutdown is compensation, not rollback. Uncertified owners are
   quarantined on Drop; retirement_certified includes unknown ownership.
 - Native retirement Ready certifies host destruction only, not successful media.
@@ -115,8 +117,9 @@ An epoch loss is terminal for this isolated session, not permission to restart.
 
 Tests use the same composition with mock Resource implementations for all modes,
 partial startup failures, and pending readiness/retirement. Actual file descriptor
-and socket ownership checks do not need a GPU. The real loopback handshake is
-opt-in because the current sandbox forbids UDP sendto (EPERM).
+and socket ownership checks do not need a GPU. The real managed-worker handshake is opt-in under the private loopback
+profile. The upstream ICE CLI also requires interface enumeration; UDP
+send/receive capability alone does not certify that path.
 
 Commands from splitcast-zero:
 

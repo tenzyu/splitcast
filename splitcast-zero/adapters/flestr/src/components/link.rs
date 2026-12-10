@@ -1,10 +1,25 @@
-use splitcast_zero_evidence::{RunDirectory, Report, host, host_error, HostResult, lifecycle::Proof};
-use splitcast_zero_transport::{self as ice, components::{Mode, RemotePeer}};
-use splitcast_zero_reactive::{Access, AffineResource, Error, Health, Ref, Resource, Retirement, Transfer};
 use anyhow::{Context, Result, ensure};
-use flestr::{MediaReceivePolicy, PeerKeys, ReceiverConfig, ReceiverHandle, WireEndOutcome,
-    media::{Admission, MediaInput, MediaSink}, net::{Driver, KeyPair, DEFAULT_BUFFER_BYTES}};
-use std::{cell::RefCell, net::UdpSocket, sync::{Arc, Mutex}, time::Duration};
+use flestr::{
+    MediaReceivePolicy, PeerKeys, ReceiverConfig, ReceiverHandle, WireEndOutcome,
+    media::{Admission, MediaInput, MediaSink},
+    net::{DEFAULT_BUFFER_BYTES, Driver, KeyPair},
+};
+use splitcast_zero_evidence::{
+    HostResult, Report, RunDirectory, host, host_error, lifecycle::Proof,
+};
+use splitcast_zero_reactive::{
+    Access, AffineResource, Error, Health, Ref, Resource, Retirement, Transfer,
+};
+use splitcast_zero_transport::{
+    self as ice,
+    components::{Mode, RemotePeer},
+};
+use std::{
+    cell::RefCell,
+    net::UdpSocket,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 #[derive(Default, Debug)]
 struct Received {
@@ -19,16 +34,18 @@ struct Received {
 struct Counter(Arc<Mutex<Received>>);
 impl MediaSink for Counter {
     fn offer(&self, input: MediaInput) -> Admission {
-        let mut r=self.0.lock().unwrap();
+        let mut r = self.0.lock().unwrap();
         match input {
-            MediaInput::Compressed(pic)=>{
-                if r.last_pts.is_some_and(|p|p>=pic.pts_us()) { r.nonmonotonic+=1; }
-                r.last_pts=Some(pic.pts_us());
-                r.video+=1;
-                r.joins+=usize::from(pic.as_join().is_some());
-                r.bytes+=pic.data().len();
+            MediaInput::Compressed(pic) => {
+                if r.last_pts.is_some_and(|p| p >= pic.pts_us()) {
+                    r.nonmonotonic += 1;
+                }
+                r.last_pts = Some(pic.pts_us());
+                r.video += 1;
+                r.joins += usize::from(pic.as_join().is_some());
+                r.bytes += pic.data().len();
             }
-            MediaInput::Pcm(_)=>r.audio+=1,
+            MediaInput::Pcm(_) => r.audio += 1,
         }
         Admission::Accepted
     }
@@ -47,7 +64,9 @@ pub struct Link {
 }
 impl AffineResource for Link {
     type Payload = (Driver, PeerKeys);
-    fn transfer(&self) -> &Transfer<Self::Payload> { &self.sender }
+    fn transfer(&self) -> &Transfer<Self::Payload> {
+        &self.sender
+    }
 }
 pub(super) struct LinkInner {
     remote_receiver: Option<ice::ReceiverProcess>,
@@ -56,21 +75,31 @@ pub(super) struct LinkInner {
 }
 impl LinkInner {
     fn loopback(sink: Counter) -> HostResult<(Driver, PeerKeys, ReceiverHandle)> {
-            let tx=UdpSocket::bind("127.0.0.1:0")?;
-            let rx=UdpSocket::bind("127.0.0.1:0")?;
-            let (tx_addr,rx_addr)=(tx.local_addr()?,rx.local_addr()?);
-            let tx_key=KeyPair::generate().map_err(host_error)?;
-            let rx_key=KeyPair::generate().map_err(host_error)?;
-            let sender=Driver::from_socket(tx,rx_addr,DEFAULT_BUFFER_BYTES).map_err(host_error)?;
-            let receiver=Driver::from_socket(rx,tx_addr,DEFAULT_BUFFER_BYTES).map_err(host_error)?;
-            let receiver_keys=PeerKeys::new(rx_key.private,tx_key.public);
-            let sender_keys=PeerKeys::new(tx_key.private,rx_key.public);
-            let rx=ReceiverHandle::spawn(receiver,receiver_keys,ReceiverConfig::default(),
-                MediaReceivePolicy::compressed(),sink,None).map_err(host_error)?;
-            Ok((sender,sender_keys,rx))
+        let tx = UdpSocket::bind("127.0.0.1:0")?;
+        let rx = UdpSocket::bind("127.0.0.1:0")?;
+        let (tx_addr, rx_addr) = (tx.local_addr()?, rx.local_addr()?);
+        let tx_key = KeyPair::generate().map_err(host_error)?;
+        let rx_key = KeyPair::generate().map_err(host_error)?;
+        let sender = Driver::from_socket(tx, rx_addr, DEFAULT_BUFFER_BYTES).map_err(host_error)?;
+        let receiver =
+            Driver::from_socket(rx, tx_addr, DEFAULT_BUFFER_BYTES).map_err(host_error)?;
+        let receiver_keys = PeerKeys::new(rx_key.private, tx_key.public);
+        let sender_keys = PeerKeys::new(tx_key.private, rx_key.public);
+        let rx = ReceiverHandle::spawn(
+            receiver,
+            receiver_keys,
+            ReceiverConfig::default(),
+            MediaReceivePolicy::compressed(),
+            sink,
+            None,
+        )
+        .map_err(host_error)?;
+        Ok((sender, sender_keys, rx))
     }
     pub fn request_abort(&mut self) {
-        if let Some(r) = &mut self.remote_receiver { r.request_abort(); }
+        if let Some(r) = &mut self.remote_receiver {
+            r.request_abort();
+        }
     }
     pub fn poll(&mut self, report: &Report) -> Result<()> {
         if let Some(receiver) = &mut self.remote_receiver {
@@ -91,19 +120,30 @@ impl Resource for Link {
             (Mode::Remote, Some(peer)) => {
                 let peer = a.get(peer)?;
                 let id = &a.get(run)?.id;
-                let (d, k, r) = host(ice::connect(&peer.ssh, peer.config.clone(), id, 0, p.lifetime))?;
+                let (d, k, r) = host(ice::connect(
+                    &peer.ssh,
+                    peer.config.clone(),
+                    id,
+                    0,
+                    p.lifetime,
+                ))?;
                 (d, k, None, Some(r))
             }
             (Mode::Loopback, None) => {
                 let (sender, sender_keys, rx) = LinkInner::loopback(sink.clone())?;
-                (sender,sender_keys,Some(rx),None)
+                (sender, sender_keys, Some(rx), None)
             }
             _ => return Err(Error::new("transport mode and declared peer disagree")),
         };
 
-        Ok(Self { inner: RefCell::new(LinkInner {
-            remote_receiver, rx, sink
-        }), sender: Transfer::new((driver,keys)) })
+        Ok(Self {
+            inner: RefCell::new(LinkInner {
+                remote_receiver,
+                rx,
+                sink,
+            }),
+            sender: Transfer::new((driver, keys)),
+        })
     }
     fn observe(&self, p: &LinkSpec, _: &Self::Inputs, _: &Access<'_>) -> HostResult<Health> {
         host(self.inner.borrow_mut().poll(&p.report))?;
@@ -114,23 +154,45 @@ impl Resource for Link {
         if p.report.graceful.get() {
             let result = (|| -> Result<()> {
                 if let Some(rx) = &inner.rx {
-                    let report = rx.closed().wait_timeout(Duration::from_secs(8))
+                    let report = rx
+                        .closed()
+                        .wait_timeout(Duration::from_secs(8))
                         .context("receiver close timeout")??;
                     let mut s = p.report.session.borrow_mut();
                     s.completion.receiver_exit = Proof::Verified;
-                    s.completion.receiver_playout = if report.peer_drain==flestr::DrainOutcome::PlayoutComplete
-                        && report.wire_end==WireEndOutcome::Received { Proof::Verified } else { Proof::Failed };
+                    s.completion.receiver_playout = if report.peer_drain
+                        == flestr::DrainOutcome::PlayoutComplete
+                        && report.wire_end == WireEndOutcome::Received
+                    {
+                        Proof::Verified
+                    } else {
+                        Proof::Failed
+                    };
                     println!("MANAGED_CLOSE rx={report:?}");
-                    ensure!(report.wire_end==WireEndOutcome::Received, "receiver wire end not accepted");
+                    ensure!(
+                        report.wire_end == WireEndOutcome::Received,
+                        "receiver wire end not accepted"
+                    );
                     let r = inner.sink.0.lock().unwrap();
-                    println!("LOOPBACK_RECEIVED received={} joins={} audio_blocks={} bytes={} nonmonotonic={}",
-                        r.video,r.joins,r.audio,r.bytes,r.nonmonotonic);
-                    ensure!(r.video>=30 && r.joins>=1 && r.audio>0 && r.nonmonotonic==0,
-                        "insufficient or nonmonotonic loopback receiver coverage");
+                    println!(
+                        "LOOPBACK_RECEIVED received={} joins={} audio_blocks={} bytes={} nonmonotonic={}",
+                        r.video, r.joins, r.audio, r.bytes, r.nonmonotonic
+                    );
+                    ensure!(
+                        r.video >= 30 && r.joins >= 1 && r.audio > 0 && r.nonmonotonic == 0,
+                        "insufficient or nonmonotonic loopback receiver coverage"
+                    );
                 } else {
-                    let result = inner.remote_receiver.as_mut().context("missing SSH receiver")?.finish();
-                    p.report.session.borrow_mut().completion.receiver_exit =
-                        if result.is_ok() { Proof::Verified } else { Proof::Unknown };
+                    let result = inner
+                        .remote_receiver
+                        .as_mut()
+                        .context("missing SSH receiver")?
+                        .finish();
+                    p.report.session.borrow_mut().completion.receiver_exit = if result.is_ok() {
+                        Proof::Verified
+                    } else {
+                        Proof::Unknown
+                    };
                     result?;
                     println!("ICE_RECEIVED unobservable_on_sender=true");
                 }
@@ -138,10 +200,12 @@ impl Resource for Link {
             })();
             if let Err(e) = result {
                 p.report.fail("media", e);
-                // Preserve the original recorder flush attempt after a remote
-                // receiver failure. The failure still blocks session success.
-                if p.mode == Mode::Remote { inner.request_abort(); }
-                else { p.report.graceful.set(false); }
+                // A failed remote close does not certify remote retirement.
+                if p.mode == Mode::Remote {
+                    inner.request_abort();
+                } else {
+                    p.report.graceful.set(false);
+                }
             }
         }
         if !p.report.graceful.get() || !p.report.media_ok() {
@@ -155,6 +219,11 @@ impl Resource for Link {
             }
             if let Some(r) = &mut inner.remote_receiver {
                 host(r.abort_and_wait())?;
+                if p.report.session.borrow().completion.receiver_exit != Proof::Verified {
+                    return Err(Error::new(
+                        "remote receiver retirement unconfirmed; local SSH exit is not a remote receipt",
+                    ));
+                }
             }
         }
 
@@ -164,10 +233,13 @@ impl Resource for Link {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flestr::{AudioConfig, AudioMode, FrameRate, SenderConfig, SenderExtent, SenderHandle, media::VideoLayout};
+    use flestr::{
+        AudioConfig, AudioMode, FrameRate, SenderConfig, SenderExtent, SenderHandle,
+        media::VideoLayout,
+    };
     use flestr_media::VideoCodec;
     #[test]
-    #[ignore = "requires UDP loopback send permission; sandbox sendto returns EPERM"]
+    #[ignore = "requires private UDP loopback; run in loopback profile"]
     fn actual_managed_workers_retire_after_affine_driver_transfer() -> Result<()> {
         let sink = Counter::default();
         let (driver, keys, receiver) = LinkInner::loopback(sink)?;
@@ -175,7 +247,7 @@ mod tests {
         let (driver, keys) = transfer.take()?;
         assert!(transfer.take().is_err());
         let media = flestr::CodedSenderMedia {
-            layout: VideoLayout::new(64,64,FrameRate::new(25,1)?)?,
+            layout: VideoLayout::new(64, 64, FrameRate::new(25, 1)?)?,
             video: VideoCodec::Av1,
             audio: AudioMode::PacedSilence(AudioConfig::pcm().packet_ms(20)),
             extent: SenderExtent::Live,
