@@ -21,6 +21,28 @@ The operator reported real-machine verification and approved this capture
 promotion on 2026-12-04 JST; no raw log or numerical result was supplied.
 See the release notes for the scope of that report.
 
+## Reproducible development tools
+
+Use the locked Zero toolchain rather than an unrelated global compiler:
+
+    nix develop .#zero-encoding
+    rustfmt --version
+    cargo clippy --version
+    tlc -workers 2 -config Model.cfg Model.tla
+
+The shell provides FFmpeg, PipeWire tools and diagnostic/benchmark tools.
+`checks.x86_64-linux.zero-devshell-tools` checks the shell's tool availability.
+Formatting, linting and model-checking a specific crate or model are separate
+checks; tool availability alone is not evidence of passing them.
+
+On neko7, realize `.#devShells.x86_64-linux.zero-encoding` with the durable
+Nix build worker first. When the isolated profiles are deployed, run socket
+integration tests with `neko7-exec --profile loopback submit -- ...` and
+benchmarks with `neko7-exec --profile benchmark submit -- ...`. Keep both
+ends of a local network test in one job. The loopback profile has no route
+to a real remote OBS/ICE peer; physical capture and network acceptance stay
+separate.
+
 ## Draft integration checks
 
 `check-boundaries.py` also checks the encoding, transport, Flestr adapter and

@@ -49,7 +49,10 @@
       # Do not opt into the EOL intel-media-sdk package. Check the installed
       # runtime first; VPP is independent of QSV discovery.
       zero-encoding = pkgs.mkShell {
-        nativeBuildInputs = with pkgs; [cargo rustc gcc binutils pkg-config git python3 openssh];
+        nativeBuildInputs = with pkgs; [
+          cargo rustc rustfmt clippy gcc binutils pkg-config git python3 openssh
+          jq util-linux time hyperfine strace tlaplus iproute2 pipewire
+        ];
         buildInputs = with pkgs; [libva libdrm libvpl ffmpeg];
         LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (with pkgs; [libva libdrm libvpl]) + ":/run/opengl-driver/lib";
       };
@@ -86,6 +89,17 @@
       };
     };
     checks.${system} = {
+      zero-devshell-tools = pkgs.runCommand "zero-devshell-tools" {
+        inherit (self.devShells.${system}.zero-encoding) nativeBuildInputs buildInputs;
+      } ''
+        for tool in cargo rustc rustfmt cargo-clippy pkg-config jq taskset time hyperfine strace tlc tlasany ip pw-cli ffmpeg; do
+          command -v "$tool"
+        done
+        rustfmt --version
+        cargo clippy --version
+        ffmpeg -version
+        touch "$out"
+      '';
       zero-capture = pkgs.callPackage ./splitcast-zero/nix/checks.nix {
         captureProxy = zero.splitcast-zero-obs-proxy;
         captureLease = zero.splitcast-zero-capture-lease;
