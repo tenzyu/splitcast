@@ -2,7 +2,7 @@ mod launcher;
 use launcher::Capture;
 use splitcast_zero_evidence::{RunDirectory, host, HostResult};
 use splitcast_zero_capture_lease::Epoch;
-use splitcast_zero_reactive::{Access, Component, Error, Health, Readiness, Ref, Resource, Retirement, Scope, Task};
+use splitcast_zero_reactive::{Access, Component, Error, ExclusiveKey, Health, Readiness, Ref, Resource, Retirement, Scope, Task};
 use std::{sync::atomic::{AtomicBool, Ordering}, cell::{Cell, RefCell}, marker::PhantomData, rc::{Rc, Weak}, sync::Arc, time::{Duration, Instant}};
 
 pub struct Authorization {
@@ -14,6 +14,7 @@ impl Authorization {
 impl Resource for Authorization {
     type Props = Revocation;
     type Inputs = Ref<RunDirectory>;
+    fn exclusive(_: &Revocation) -> Option<ExclusiveKey> { Some(ExclusiveKey::of::<Self>(0)) }
     fn mount(p: &Self::Props, run: &Self::Inputs, a: &Access<'_>) -> HostResult<Self> {
         let directory = &a.get(run)?.root;
         // A consent capability is one-shot, even if launch fails.
@@ -33,8 +34,13 @@ impl Resource for Authorization {
 pub struct AuthorizedEpoch {
     epoch: Option<Arc<Epoch>>,
     deadline: Instant,
+    process_group: u32,
 }
 impl AuthorizedEpoch {
+    pub fn process_group(&self) -> HostResult<u32> {
+        if !self.epoch()?.is_current() { return Err(Error::new("source epoch revoked")); }
+        Ok(self.process_group)
+    }
     pub fn epoch(&self) -> HostResult<&Arc<Epoch>> {
         self.epoch.as_ref().ok_or_else(|| Error::new("epoch is not ready"))
     }
@@ -43,9 +49,9 @@ impl Resource for AuthorizedEpoch {
     type Props = Stop;
     type Inputs = Ref<Authorization>;
     fn mount(_: &Stop, capture: &Self::Inputs, a: &Access<'_>) -> HostResult<Self> {
-        a.get(capture)?;
+        let process_group = a.get(capture)?.process_group();
         println!("Start the isolated fullscreen replay/menu in osu!; waiting for an eligible source.");
-        Ok(Self { epoch: None, deadline: Instant::now() + Duration::from_secs(90) })
+        Ok(Self { epoch: None, deadline: Instant::now() + Duration::from_secs(90), process_group })
     }
     fn ready(&mut self, stop: &Stop, authorization: &Self::Inputs, a: &Access<'_>) -> HostResult<Readiness> {
         if self.epoch.is_some() { return Ok(Readiness::Ready); }
@@ -82,7 +88,7 @@ impl Eq for Revocation {}
 impl Revocation {
     fn claim(&self) -> HostResult<()> {
         if self.0.claimed.replace(true) {
-            return Err(Error::new("authorization capability already used"));
+            return Err(Error::rejected("authorization capability already used"));
         }
         Ok(())
     }

@@ -42,7 +42,7 @@ pub fn run_local(profile: Profile, seconds: u64, stop: &'static AtomicBool) -> R
         if let Err(error) = app.settle(32) { report.fail("runtime", error); }
     }
     let shutdown = app.shutdown();
-    if !matches!(shutdown, Ok(Status::Stable)) || app.runtime().mounted_len() != 0 {
+    if !matches!(shutdown, Ok(Status::Stable)) || !app.runtime().retirement_certified() {
         revocation.emergency();
         report.fail("runtime", "local capture retirement incomplete");
     }

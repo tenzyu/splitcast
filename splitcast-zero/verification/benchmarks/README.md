@@ -52,3 +52,26 @@ validation or native commit (tested by counters). An actual pending
 readiness test additionally verifies that the independent branch starts,
 so the pending workload is not necessarily the same set of native effects
 as the previous globally blocking implementation.
+
+## Generation migration
+
+[generations.tsv](generations.tsv) records the separate optimized candidate
+versus baseline 6f894e926429c146ac1eb6a2a586c0636c53b3ba control-plane
+binaries, with identical existing fixture and Rust 1.99.1. The control-plane
+batches were not CPU-isolated; concurrent builds and frequency changes may
+affect timings. Counts are instrumentation results, not timing estimates.
+The OBS mock pairs alternated execution order on one permitted CPU, three
+times, 10,000 renders per mode; baseline adapter binary was rebuilt for
+the preceding computational model commit (the examples-only intervening
+change did not touch the adapter or runtime implementation).
+
+Identical dirty declarations and readiness-only polling preserve the
+50 and 0 allocation counts respectively. Leaf update (79 to 81) and
+12-node toggle (131 to 135) have extra control-plane allocations;
+lookup and healthy observation also cost more. The first candidate
+poll took about 6 us and allocated four times; the optimized readiness
+continuation takes about 1.18 us and allocates zero times. The OBS
+mock timings vary widely across paired runs. These results do not
+establish performance noninferiority, and the candidate is not a
+release-approved replacement. No physical GPU or real network work
+was measured.

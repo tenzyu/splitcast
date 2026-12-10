@@ -1,0 +1,378 @@
+//! Behavioral tests of the actual reconciler, not a separate lifecycle engine.
+use splitcast_zero_reactive::*;
+use std::cell::{Cell, RefCell};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Spec(u32, Handover);
+thread_local! {
+    static READY: Cell<Option<u32>> = const { Cell::new(None) };
+    static RETIRE: Cell<Option<u32>> = const { Cell::new(None) };
+    static REJECT: Cell<Option<u32>> = const { Cell::new(None) };
+    static RETIRE_FAIL: Cell<Option<u32>> = const { Cell::new(None) };
+    static READ_FAIL: Cell<Option<u32>> = const { Cell::new(None) };
+    static READER_WAIT: Cell<bool> = const { Cell::new(false) };
+    static TICKETS: RefCell<Vec<Operation>> = const { RefCell::new(vec![]) };
+    static TRACE: RefCell<Vec<(char,u32)>> = const { RefCell::new(vec![]) };
+}
+fn note(op: char, value: u32) { TRACE.with(|t| t.borrow_mut().push((op,value))); }
+fn trace() -> Vec<(char,u32)> { TRACE.with(|t| std::mem::take(&mut *t.borrow_mut())) }
+fn ticket() -> Operation { TICKETS.with(|t| t.borrow_mut().remove(0)) }
+
+struct Native(u32);
+impl Resource for Native {
+    type Props = Spec;
+    type Inputs = ();
+    fn mount(p: &Spec, _: &(), _: &Access<'_>) -> Result<Self> {
+        if REJECT.with(Cell::get) == Some(p.0) { return Err(Error::rejected("clean rejection")); }
+        note('+',p.0);
+        Ok(Self(p.0))
+    }
+    fn handover(_: &Spec, new: &Spec) -> Handover { new.1 }
+    fn ready(&mut self, _: &Spec, _: &(), a: &Access<'_>) -> Result<Readiness> {
+        if READY.with(Cell::get) == Some(self.0) {
+            TICKETS.with(|t| t.borrow_mut().push(a.operation().unwrap()));
+            Ok(Readiness::Awaiting)
+        } else { Ok(Readiness::Ready) }
+    }
+    fn observe(&self, _: &Spec, _: &(), _: &Access<'_>) -> Result<Health> {
+        if READ_FAIL.with(Cell::get)==Some(self.0) { return Err(Error::new("native owner lost")); }
+        Ok(Health::Current)
+    }
+    fn retire(&mut self, _: &Spec, _: &(), a: &Access<'_>) -> Result<Retirement> {
+        if RETIRE_FAIL.with(Cell::get)==Some(self.0) { return Err(Error::new("uncertified release")); }
+        if RETIRE.with(Cell::get)==Some(self.0) {
+            TICKETS.with(|t| t.borrow_mut().push(a.operation().unwrap()));
+            Ok(Retirement::Awaiting)
+        } else {
+            note('-',self.0);
+            Ok(Retirement::Ready)
+        }
+    }
+}
+impl Task for Native {
+    type Output = u32;
+    fn run(&mut self, _: &Spec, _: &(), _: &Access<'_>) -> Result<u32> { Ok(self.0) }
+}
+struct Reader(u32);
+impl Resource for Reader {
+    type Props = ();
+    type Inputs = Ref<Native>;
+    fn mount(_: &(), input: &Self::Inputs, a: &Access<'_>) -> Result<Self> {
+        let value = a.get(input)?.0;
+        note('r',value);
+        Ok(Self(value))
+    }
+    fn retire(&mut self, _: &(), input: &Self::Inputs, a: &Access<'_>) -> Result<Retirement> {
+        // A reader retiring after a publication switch must access its old
+        // exact generation, even when that generation is no longer published.
+        assert_eq!(a.get(input)?.0, self.0);
+        if READER_WAIT.with(Cell::get) { return Ok(Retirement::Pending); }
+        note('d',self.0);
+        Ok(Retirement::Ready)
+    }
+}
+
+#[test]
+fn mount_failure_does_not_poison_independent_tasks_or_retry() -> Result<()> {
+    REJECT.with(|f| f.set(Some(1)));
+    let added = State::new(false);
+    let mut app = App::new(|s| {
+        let bad = s.resource::<Native>("a", Spec(1,Handover::Exclusive), ())?;
+        s.resource::<Reader>("child", (), bad.clone())?;
+        let good = s.resource::<Native>("z", Spec(9,Handover::Exclusive), ())?;
+        if s.read(&added) { s.resource::<Native>("later", Spec(10,Handover::Exclusive), ())?; }
+        Ok((bad,good))
+    });
+    assert!(app.flush().unwrap_err().to_string().contains("clean rejection"));
+    assert_eq!(trace(), [('+',9)]);
+    let (bad,good) = app.output().unwrap().clone();
+    assert!(app.runtime().fault_at(&bad).is_some());
+    assert!(app.runtime().fault_at(&good).is_none());
+    assert_eq!(app.run_task(&good)?,9);
+    REJECT.with(|f| f.set(None));
+    assert!(app.set(&added,true).is_err());
+    assert_eq!(trace(), [('+',10)], "unchanged failed acquisition was not retried");
+    app.shutdown()?;
+    assert!(app.runtime().retirement_certified());
+    Ok(())
+}
+
+#[test]
+fn parallel_handover_routes_old_retirement_and_keeps_reader_binding() -> Result<()> {
+    let desired = State::new(1);
+    let mut app = App::new(|s| {
+        let value=s.read(&desired);
+        let p = s.resource::<Native>("producer",Spec(value,Handover::Parallel),())?;
+        let r = s.resource::<Reader>("reader",(),p.clone())?;
+        Ok((p,r))
+    });
+    app.flush()?;
+    let (producer,reader)=app.output().unwrap().clone();
+    let old=app.runtime().stamp(&producer)?;
+    trace();
+    READY.with(|f| f.set(Some(2)));
+    assert!(matches!(app.set(&desired,2)?,Status::Pending(_)));
+    let ready=ticket();
+    assert_eq!(ready.kind(),OperationKind::Readiness);
+    assert_eq!(app.get(&producer)?.0,1);
+    assert_eq!(app.get(&reader)?.0,1);
+    assert_eq!(trace(), [('+',2)]);
+    assert!(matches!(app.flush()?,Status::Pending(_)));
+    assert!(TICKETS.with(|t| t.borrow().is_empty()),"external op must not be issued twice");
+    READER_WAIT.with(|f| f.set(true));
+    assert!(app.complete(ready.complete(Ok(())))?);
+    assert!(!app.complete(ready.complete(Ok(())))?);
+    assert!(matches!(app.flush()?,Status::Pending(_)));
+    let current=app.runtime().stamp(&producer)?;
+    assert_ne!(old.generation(),current.generation());
+    assert_eq!(app.get(&producer)?.0,2);
+    assert!(app.get(&reader).is_err());
+    assert_eq!(app.runtime().mounted_len(),3);
+    RETIRE.with(|f| f.set(Some(1)));
+    READER_WAIT.with(|f| f.set(false));
+    assert!(matches!(app.flush()?,Status::Pending(_)));
+    let release=ticket();
+    assert_eq!(release.generation(),old.generation());
+    assert_eq!(release.kind(),OperationKind::Retirement);
+    assert_eq!(app.get(&reader)?.0,2);
+    assert!(trace().contains(&('d',1)));
+    assert!(app.complete(release.complete(Ok(())))?);
+    assert!(!app.complete(release.complete(Ok(())))?);
+    assert_eq!(app.flush()?,Status::Stable);
+    assert_eq!(app.runtime().mounted_len(),2);
+    assert!(app.runtime().is_current(&current));
+    app.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn retained_candidate_waits_for_exact_predecessor_release() -> Result<()> {
+    let desired=State::new(1);
+    let mut app=App::new(|s| { let value=s.read(&desired); s.resource::<Native>("native",Spec(value,Handover::Retained),()) });
+    app.flush()?;
+    let reference=app.output().unwrap().clone();
+    let old=app.runtime().stamp(&reference)?;
+    RETIRE.with(|f| f.set(Some(1)));
+    trace();
+    assert!(matches!(app.set(&desired,2)?,Status::Pending(_)));
+    let release=ticket();
+    assert_eq!(release.generation(),old.generation());
+    assert_eq!(app.runtime().mounted_len(),2);
+    assert!(app.get(&reference).is_err());
+    assert_eq!(trace(),[('+',2)]);
+    assert!(app.complete(release.complete(Ok(())))?);
+    assert_eq!(app.flush()?,Status::Stable);
+    assert_eq!(app.get(&reference)?.0,2);
+    app.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn retained_release_failure_never_publishes_candidate() -> Result<()> {
+    let desired=State::new(1);
+    let mut app=App::new(|s| { let value=s.read(&desired); s.resource::<Native>("native",Spec(value,Handover::Retained),()) });
+    app.flush()?;
+    let reference=app.output().unwrap().clone();
+    RETIRE_FAIL.with(|f| f.set(Some(1)));
+    assert!(app.set(&desired,2).is_err());
+    assert!(app.get(&reference).is_err());
+    assert!(app.flush().is_err());
+    assert!(app.get(&reference).is_err());
+    RETIRE_FAIL.with(|f| f.set(None));
+    app.shutdown()?;
+    assert!(app.runtime().retirement_certified());
+    Ok(())
+}
+
+#[test]
+fn clean_candidate_rejection_preserves_old_publication() -> Result<()> {
+    let desired=State::new(1);
+    let mut app=App::new(|s| { let value=s.read(&desired); s.resource::<Native>("native",Spec(value,Handover::Retained),()) });
+    app.flush()?;
+    let reference=app.output().unwrap().clone();
+    let old=app.runtime().stamp(&reference)?;
+    REJECT.with(|f| f.set(Some(2)));
+    assert!(app.set(&desired,2).is_err());
+    assert!(app.runtime().is_current(&old));
+    assert_eq!(app.get(&reference)?.0,1);
+    app.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn cancelled_readiness_requires_evidence_and_never_resurrects() -> Result<()> {
+    let desired=State::new(true);
+    READY.with(|f| f.set(Some(1)));
+    let mut app=App::new(|s| {
+        if s.read(&desired) { Ok(Some(s.resource::<Native>("native",Spec(1,Handover::Exclusive),())?)) }
+        else { Ok(None) }
+    });
+    assert!(matches!(app.flush()?,Status::Pending(_)));
+    let op=ticket();
+    let reference=app.output().unwrap().clone().unwrap();
+    assert!(matches!(app.set(&desired,false)?,Status::Pending(_)));
+    assert_eq!(trace(),[('+',1)]);
+    assert!(app.complete(op.complete(Ok(())))?);
+    assert!(app.get(&reference).is_err());
+    assert_eq!(app.flush()?,Status::Stable);
+    assert_eq!(trace(),[('-',1)]);
+    assert!(!app.complete(op.complete(Ok(())))?);
+    app.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn foreign_ticket_and_cancelled_candidate_cannot_commit() -> Result<()> {
+    READY.with(|f| f.set(Some(2)));
+    let desired=State::new(1);
+    let mut app=App::new(|s| { let value=s.read(&desired); s.resource::<Native>("native",Spec(value,Handover::Parallel),()) });
+    app.flush()?;
+    app.set(&desired,2)?;
+    let op=ticket();
+    let mut other=App::new(|s| s.resource::<Native>("native",Spec(2,Handover::Parallel),()));
+    other.flush()?;
+    let other_op=ticket();
+    assert!(!other.complete(op.complete(Ok(())))?);
+    assert!(!app.complete(other_op.complete(Ok(())))?);
+    app.set(&desired,1)?;
+    assert!(app.complete(op.complete(Ok(())))?);
+    app.flush()?;
+    assert_eq!(app.get(app.output().unwrap())?.0,1);
+    assert!(other.complete(other_op.complete(Ok(())))?);
+    other.flush()?;
+    other.shutdown()?;
+    app.shutdown()?;
+    Ok(())
+}
+
+struct UnknownMount;
+impl Resource for UnknownMount {
+    type Props = ();
+    type Inputs = Ref<Native>;
+    fn mount(_: &(), p: &Self::Inputs, a: &Access<'_>) -> Result<Self> {
+        a.get(p)?;
+        Err(Error::new("effect acknowledgment lost"))
+    }
+    fn retire(&mut self, _: &(), _: &Self::Inputs, _: &Access<'_>) -> Result<Retirement> {
+        unreachable!("no owner returned from mount")
+    }
+}
+#[test]
+fn unknown_mount_preserves_dependency_but_not_unrelated_owner() -> Result<()> {
+    let mut app=App::new(|s| {
+        let p=s.resource::<Native>("parent",Spec(1,Handover::Exclusive),())?;
+        s.resource::<UnknownMount>("unknown",(),p.clone())?;
+        let z=s.resource::<Native>("z",Spec(9,Handover::Exclusive),())?;
+        Ok((p,z))
+    });
+    assert!(app.flush().is_err());
+    assert_eq!(app.get(&app.output().unwrap().1)?.0,9);
+    assert!(app.shutdown().is_err());
+    assert_eq!(app.runtime().mounted_len(),1);
+    assert!(!app.runtime().retirement_certified());
+    let events=trace();
+    assert!(events.contains(&('-',9)));
+    assert!(!events.contains(&('-',1)));
+    Ok(())
+}
+
+#[test]
+fn observation_fault_invalidates_consumers_but_allows_independent_replacement() -> Result<()> {
+    let desired=State::new(9);
+    let mut app=App::new(|s| {
+        let p=s.resource::<Native>("a",Spec(1,Handover::Exclusive),())?;
+        let r=s.resource::<Reader>("reader",(),p.clone())?;
+        let value=s.read(&desired);
+        let z=s.resource::<Native>("z",Spec(value,Handover::Exclusive),())?;
+        Ok((p,r,z))
+    });
+    app.flush()?;
+    let (p,r,z)=app.output().unwrap().clone();
+    trace();
+    READ_FAIL.with(|f| f.set(Some(1)));
+    assert!(app.poll().is_err());
+    assert!(app.get(&p).is_err());
+    assert!(app.get(&r).is_err());
+    assert_eq!(app.get(&z)?.0,9);
+    assert!(app.set(&desired,10).is_err());
+    assert_eq!(app.get(&z)?.0,10);
+    app.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn unknown_overlapping_preparation_does_not_release_predecessor() -> Result<()> {
+    let desired = State::new(1);
+    let mut app = App::new(|s| {
+        let v = s.read(&desired);
+        s.resource::<Native>("native", Spec(v, Handover::Retained), ())
+    });
+    app.flush()?;
+    let reference = app.output().unwrap().clone();
+    trace();
+    READY.with(|f| f.set(Some(2)));
+    app.set(&desired, 2)?;
+    let op = ticket();
+    assert!(app.complete(op.complete(Err(Error::new("unknown readiness"))))?);
+    assert!(app.flush().is_err());
+    assert!(app.get(&reference).is_err());
+    assert!(app.shutdown().is_err());
+    assert!(!app.runtime().retirement_certified());
+    assert!(!trace().contains(&('-', 1)));
+    Ok(())
+}
+
+struct Claimed;
+impl Resource for Claimed {
+    type Props = u32;
+    type Inputs = ();
+    fn exclusive(_: &u32) -> Option<ExclusiveKey> {
+        Some(ExclusiveKey::of::<Self>(7))
+    }
+    fn mount(p: &u32, _: &(), _: &Access<'_>) -> Result<Self> {
+        note('+', *p);
+        Ok(Self)
+    }
+    fn retire(&mut self, p: &u32, _: &(), a: &Access<'_>) -> Result<Retirement> {
+        if RETIRE.with(Cell::get) == Some(*p) {
+            TICKETS.with(|t| t.borrow_mut().push(a.operation().unwrap()));
+            Ok(Retirement::Awaiting)
+        } else {
+            note('-', *p);
+            Ok(Retirement::Ready)
+        }
+    }
+}
+
+#[test]
+fn exclusive_claim_is_held_across_logical_keys_until_completion() -> Result<()> {
+    let desired = State::new(1);
+    let mut app = App::new(|s| {
+        let v = s.read(&desired);
+        let key = if v == 1 { "a" } else { "b" };
+        s.resource::<Claimed>(key, v, ())
+    });
+    app.flush()?;
+    trace();
+    RETIRE.with(|f| f.set(Some(1)));
+    assert!(matches!(app.set(&desired, 2)?, Status::Pending(_)));
+    assert!(trace().is_empty());
+    assert_eq!(app.runtime().mounted_len(), 1);
+    let op = ticket();
+    assert!(app.complete(op.complete(Ok(())))?);
+    assert_eq!(app.flush()?, Status::Stable);
+    assert_eq!(trace(), [('+',2)]);
+    app.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn duplicate_exclusive_claim_is_rejected_before_native_effect() {
+    let mut app = App::new(|s| {
+        s.resource::<Claimed>("a", 1, ())?;
+        s.resource::<Claimed>("b", 2, ())
+    });
+    assert!(app.flush().is_err());
+    assert!(trace().is_empty());
+    assert_eq!(app.runtime().mounted_len(), 0);
+}

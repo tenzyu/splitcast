@@ -21,7 +21,7 @@ impl Inputs for Edges {
         self.0.iter().flat_map(Inputs::dependencies).collect()
     }
 }
-struct Foreign;
+struct Foreign { started: bool }
 fn invoke(p: &Props, phase: u32) -> Result<i32> {
     match (p.callback)(p.context, p.id, phase) {
         value @ (0 | 1) => Ok(value),
@@ -31,12 +31,15 @@ fn invoke(p: &Props, phase: u32) -> Result<i32> {
 impl Resource for Foreign {
     type Props = Props;
     type Inputs = Edges;
-    fn mount(p: &Props, inputs: &Edges, a: &Access<'_>) -> Result<Self> {
+    fn mount(_: &Props, inputs: &Edges, a: &Access<'_>) -> Result<Self> {
         for input in &inputs.0 { a.get(input)?; }
-        if invoke(p, 0)? != 0 { return Err(Error::new("foreign mount must publish an owner")); }
-        Ok(Self)
+        Ok(Self { started: false })
     }
     fn ready(&mut self, p: &Props, _: &Edges, _: &Access<'_>) -> Result<Readiness> {
+        if !self.started {
+            self.started = true;
+            if invoke(p, 0)? != 0 { return Err(Error::new("foreign mount must publish an owner")); }
+        }
         Ok(if invoke(p, 1)? == 0 { Readiness::Ready } else { Readiness::Pending })
     }
     fn observe(&self, p: &Props, _: &Edges, _: &Access<'_>) -> Result<Health> {
@@ -46,7 +49,7 @@ impl Resource for Foreign {
         Ok(Health::Current)
     }
     fn retire(&mut self, p: &Props, _: &Edges, _: &Access<'_>) -> Result<Retirement> {
-        Ok(if invoke(p, 3)? == 0 { Retirement::Ready } else { Retirement::Pending })
+        Ok(if !self.started || invoke(p, 3)? == 0 { Retirement::Ready } else { Retirement::Pending })
     }
 }
 type Render = Box<dyn Fn(&mut Scope<'_>) -> Result<()>>;

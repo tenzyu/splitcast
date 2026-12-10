@@ -1,6 +1,6 @@
 //! Immutable declarations, graph validation and dependency ordering.
-use crate::{Error, Result, Access, Change, Dependency, Key, Resource};
-use crate::resource::{Edge, Mounted, MountedGraph};
+use crate::{Error, Result, Access, Change, Dependency, Key, Resource, Handover, ExclusiveKey};
+use crate::resource::{Edge, Mounted, Binding, Registry};
 use crate::model::{Intent, Phase};
 use std::{any::{Any, TypeId}, collections::{BTreeMap, BTreeSet}, rc::Rc};
 
@@ -15,8 +15,10 @@ pub(super) trait Declaration {
     fn kind(&self) -> TypeId;
     fn deps(&self) -> &[Dependency];
     fn diff(&self, old: &Mounted) -> Intent;
-    fn mount(&self, graph: &MountedGraph, retire_after: &[OrderRef]) -> Result<Mounted>;
-    fn update(&self, old: &mut Mounted, graph: &MountedGraph) -> Result<()>;
+    fn handover(&self, old: &Mounted) -> Handover;
+    fn exclusive(&self) -> Option<ExclusiveKey>;
+    fn mount(&self, key: Key, graph: &Registry, deps: &[Binding], retire_after: &[OrderRef]) -> Result<Mounted>;
+    fn update(&self, old: &mut Mounted, graph: &Registry) -> Result<()>;
 }
 pub(super) struct Spec<R: Resource> { pub(super) props: R::Props, pub(super) inputs: R::Inputs, pub(super) deps: Vec<Dependency> }
 impl<R: Resource> Declaration for Spec<R> {
@@ -28,8 +30,9 @@ impl<R: Resource> Declaration for Spec<R> {
     fn kind(&self) -> TypeId { TypeId::of::<R>() }
     fn deps(&self) -> &[Dependency] { &self.deps }
     fn diff(&self, old: &Mounted) -> Intent {
+        if old.exclusive != self.exclusive() { return Intent::Replace; }
         if old.phase.retiring() || old.kind != self.kind() { return Intent::Replace; }
-        if old.inputs.downcast_ref::<R::Inputs>() != Some(&self.inputs) || old.deps != self.deps {
+        if old.inputs.downcast_ref::<R::Inputs>() != Some(&self.inputs) || !old.deps.iter().map(|b| &b.dependency).eq(self.deps.iter()) {
             return Intent::Replace;
         }
         let previous = old.props.downcast_ref::<R::Props>().expect("internal type invariant");
@@ -39,20 +42,25 @@ impl<R: Resource> Declaration for Spec<R> {
             }
         }
     }
-    fn mount(&self, graph: &MountedGraph, retire_after: &[OrderRef]) -> Result<Mounted> {
+    fn exclusive(&self) -> Option<ExclusiveKey> { R::exclusive(&self.props) }
+    fn handover(&self, old: &Mounted) -> Handover {
+        if old.kind != self.kind() { return Handover::Exclusive; }
+        R::handover(old.props.downcast_ref::<R::Props>().expect("internal type invariant"), &self.props)
+    }
+    fn mount(&self, key: Key, graph: &Registry, deps: &[Binding], retire_after: &[OrderRef]) -> Result<Mounted> {
         // Clone declarative data before acquiring the native handle.
         let props = Box::new(self.props.clone());
         let inputs = Box::new(self.inputs.clone());
-        let deps = self.deps.clone();
         let retire_after = retire_after.to_vec();
-        let host = R::mount(&self.props, &self.inputs, &Access { mounted: graph, allowed: &self.deps, mounting: true })?;
-        Ok(Mounted { kind: self.kind(), props, inputs, deps,
-            host: Box::new(host), phase: Phase::acquired(), generation: 0, revision: 0, claimed: false, invoked: false, retire_after })
+        let exclusive = self.exclusive();
+        let host = R::mount(&self.props, &self.inputs, &Access { registry: graph, allowed: deps, mounting: true, cleanup: false, operation: None })?;
+        Ok(Mounted { key, kind: self.kind(), props, inputs, deps: vec![],
+            host: Box::new(host), phase: Phase::acquired(), generation: 0, revision: 0, claimed: false, invoked: false, retire_after, operation: None, policy: Handover::Exclusive, exclusive })
     }
-    fn update(&self, old: &mut Mounted, graph: &MountedGraph) -> Result<()> {
+    fn update(&self, old: &mut Mounted, graph: &Registry) -> Result<()> {
         let props = Box::new(self.props.clone());
         let host = old.host.any_mut().downcast_mut::<R>().expect("internal type invariant");
-        R::update(host, &self.props, &self.inputs, &Access { mounted: graph, allowed: &self.deps, mounting: false })?;
+        R::update(host, &self.props, &self.inputs, &Access { registry: graph, allowed: &old.deps, mounting: false, cleanup: false, operation: None })?;
         old.props = props;
         Ok(())
     }
@@ -77,7 +85,7 @@ impl Graph {
         for ((key, spec), (previous_key, previous)) in self.nodes.iter().zip(&old.nodes) {
             if key != previous_key { return GraphChange::Topology; }
             if Rc::ptr_eq(spec, previous) { continue; }
-            if spec.kind() != previous.kind() || spec.deps() != previous.deps() {
+            if spec.kind() != previous.kind() || spec.deps() != previous.deps() || spec.exclusive() != previous.exclusive() {
                 return GraphChange::Topology;
             }
             if !spec.same_values(previous.as_ref()) { change = GraphChange::Values; }
@@ -121,11 +129,15 @@ impl Graph {
     }
     pub(super) fn order(&self) -> Result<Vec<Key>> {
         let mut claims = BTreeSet::new();
+        let mut exclusive = BTreeSet::new();
         for (key, (kind, _)) in &self.orders {
             let target = self.nodes.get(key).ok_or_else(|| Error::new(format!("missing lifecycle target {key}")))?;
             if target.kind() != *kind { return Err(Error::new(format!("wrong lifecycle target type {key}"))); }
         }
         for (key, node) in &self.nodes {
+            if node.exclusive().is_some_and(|claim| !exclusive.insert(claim)) {
+                return Err(Error::new(format!("conflicting exclusive physical claims at {key}")));
+            }
             for d in node.deps() {
                 if d.edge == Edge::Consume && !claims.insert(d.key.clone()) {
                     return Err(Error::new(format!("multiple affine consumers of {}", d.key)));
@@ -173,9 +185,9 @@ pub(super) fn retirement_edges<'a>(nodes: impl Iterator<Item=(&'a Key, &'a [Depe
     edges
 }
 
-pub(super) fn topo(edges: BTreeMap<Key, Vec<Key>>) -> Result<Vec<Key>> {
+pub(super) fn topo<K: Ord + Clone + std::fmt::Display>(edges: BTreeMap<K, Vec<K>>) -> Result<Vec<K>> {
     let mut indegree = BTreeMap::new();
-    let mut outgoing: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
+    let mut outgoing: BTreeMap<K, Vec<K>> = BTreeMap::new();
     for (k, deps) in &edges {
         let unique: BTreeSet<_> = deps.iter().cloned().collect();
         indegree.insert(k.clone(), unique.len());

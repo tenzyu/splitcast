@@ -5,7 +5,7 @@
 //! Retirement consumes ownership, including on error: the host must quarantine
 //! an uncertified native object rather than free it. This is a commit primitive,
 //! not an independent scheduler.
-use crate::model::{Evidence, Effect, Intent, Phase};
+use crate::model::{Evidence, Phase, Handover};
 
 #[derive(Debug)]
 pub enum Replacement<T> {
@@ -35,18 +35,18 @@ impl<T> Retained<T> {
     pub fn reconcile<E>(&mut self, desired: Replacement<T>, mut retire: impl FnMut(T) -> Result<(), E>)
         -> Result<(), CommitError<E>>
     {
-        let (intent, candidate) = match desired {
+        let candidate = match desired {
             Replacement::Keep if !self.faulted() => return Ok(()),
             Replacement::Keep => return Err(CommitError::Faulted(None)),
-            Replacement::Absent => (Intent::Absent, None),
-            Replacement::Prepared(candidate) => (Intent::Replace, Some(candidate)),
+            Replacement::Absent => None,
+            Replacement::Prepared(candidate) => Some(candidate),
         };
         if self.faulted() {
             return Err(CommitError::Faulted(candidate.and_then(|c| retire(c).err())));
         }
         // The caller already prepared the next native generation. The same
         // retirement gate as the graph must certify release before publish.
-        if self.phase.select(intent, true, true) == Effect::Retire {
+        if self.phase.published() {
             self.phase.begin_retire();
             let previous = self.current.take().expect("published retained owner");
             if let Err(previous) = retire(previous) {
@@ -57,11 +57,12 @@ impl<T> Retained<T> {
             self.phase.retired(Evidence::Complete);
         }
         if let Some(candidate) = candidate {
-            debug_assert_eq!(self.phase.select(Intent::Keep, true, true), Effect::Acquire);
+            debug_assert!(Handover::Retained.can_prepare(self.current.is_some()));
             self.phase = Phase::acquired();
             // Prepared is native evidence of successful readiness, not of
             // previous retirement. Both proofs precede publication.
             self.phase.ready(Evidence::Complete);
+            assert!(self.phase.publish(Handover::Retained, false));
             self.current = Some(candidate);
         }
 

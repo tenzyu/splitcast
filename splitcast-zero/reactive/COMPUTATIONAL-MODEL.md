@@ -1,6 +1,6 @@
 # Computational model: generation, capability, evidence
 
-Baseline: PR #32, commit 2c74ec699234c9a88c5a2a5df88618e1d2a6262b.
+Baseline for the generation migration: PR #32, commit 6f894e926429c146ac1eb6a2a586c0636c53b3ba. Earlier comparative study retained below.
 The baseline's Native Resource graph is a subject of comparison, not a premise.
 
 ## Comparative study
@@ -52,161 +52,190 @@ the relation; migration does not mean gratuitously replacing working APIs.
 
 ## State space and composition
 
-Let k = (application identity, stable component scope, local key).
-A logical reference names k and its host type, not a physical object.
-A physical generation g is allocated monotonically on successful acquisition
-attempt; r is the successful in-place update revision of g.
-A current observation stamp is (k,g,r). The observed input State version is
-separate again. A notification is permission to observe, not a completion proof.
+A logical key k = (application, stable component scope, local name) indexes
+a declaration, not a handle. Every acquisition attempt receives a never
+reused physical generation g. A successful in-place update increments r.
+A current observation stamp is (k,g,r), whereas a native operation ticket
+is (application,g,serial,kind). These identities are not interchangeable.
 
-A pure declaration is D: k -> (host type, props, inputs).
-A scoped component evaluates props and watched State into a finite declaration,
-a set of temporal predicates and typed outputs. Composition is disjoint union
-of namespaced declarations plus union of temporal predicates, with equal
-predicate duplicates removed. Duplicate identities, wrong/missing target
-types and cycles are rejected before host effects. Exported references can be
-used by other scopes; the internal names are not part of the interface.
-Reordering sibling evaluation at stable keys preserves identity. Moving to a
-different scope is intentionally a new logical identity.
+D maps logical keys to pure host type, props and typed input declarations.
+Composition is the disjoint union of scoped declarations and temporal
+predicates. Duplicate identities, cycles, wrong/missing input types and
+duplicate exclusive claims are rejected before native effects. Equal pure
+values do not reconstruct the graph. Reordering siblings preserves identity.
 
-The runtime state contains D, committed native owners M, desired and mounted
-ordering certificates, observation revisions, affine claims, pending work and
-fault/quarantine information. Native handles are not pure State values.
-The relation is finite and local; a DAG is an implementation strategy for
-checking its well-founded partial orders.
+The actual registry consists of owners M[g], primary publication indices
+P[k], and preparing candidate indices C[k]. A physical binding (consumer g,
+producer g') is fixed at acquisition, not resolved via P during cleanup.
+Every binding points to an earlier acquisition. Thus physical binding
+reachability is a well-founded partial order independent of component
+containment. At most two callable generations of one logical key coexist.
+An unknown acquisition can instead leave a non-callable tombstone.
 
-Three existing input relations have distinct meanings:
-
-* Strict Ref: borrow a published native generation; replacement or semantic
-  update invalidates the dependent under the current conservative contract.
-* Identity: borrow the generation; in-place producer update does not
-  invalidate the dependent automatically.
-* Consume: reserve a producer generation once; a fresh consumer requires a
-  new producer generation. Runtime validates uniqueness before acquisition.
-
-All three protect the producer during dependent retirement. Order-only
-require_ready and require_retired predicates grant no physical access.
-They constrain a transition of their target; they do not manufacture an
-ownership dependency or force an otherwise retained predecessor to retire.
+Strict Ref requires the producer's current revision; Identity preserves
+the consumer across a producer update; Consume reserves one affine payload
+per producer generation. All three protect the bound producer until
+retirement of the consumer is certified. ExclusiveKey identifies a native
+exclusion class independent of logical key; live owners and unknown claims
+both block another acquisition in that class. It is local to an App, not a
+system-wide lock or a replacement for the R10 broker.
 
 ## Transition relation
 
-See reactive/src/model.rs. For one logical slot:
+The shared phase algebra in model.rs is:
 
-| Phase | Owns physical generation? | Published? |
+| Phase | Physical ownership | New publication |
 | --- | --- | --- |
-| Vacant | no | no |
-| Preparing | yes | no |
-| Published | yes | yes |
-| Retiring | yes | no |
-| Uncertain | possibly, or transferred to native quarantine | no |
+| Vacant | none | no |
+| Preparing | acquired owner | no |
+| Prepared | readiness proven | permitted by handover guard |
+| Published | acquired owner | yes |
+| Revoked | acquired owner | no |
+| Retiring | acquired owner | no |
+| Uncertain | retained/quarantined or unknown effect | no |
 
-The interpreter selects Idle, Blocked, Acquire, AwaitReady, Update or Retire
-from phase, intent (Absent, Keep, Update, Replace), ready-predecessor guard,
-and released-dependent guard. Acquisition requires no existing owner in that
-slot and satisfied predecessor predicates. A host returns the owner, not
-proof that it is ready. Only positive readiness publishes it.
-An in-place update preserves g and increments r only on successful return.
-A failed update is terminal, not an assertion of rollback.
+An acquisition requires available declared capabilities, a free exclusive
+claim, and an unconsumed affine payload. Preparation is not publication.
+Publication requires positive readiness evidence and a handover guard.
+Exclusive requires predecessor release before acquisition. Retained permits
+preparation while the predecessor is held but publication only after
+certified predecessor release. Parallel additionally requires a native
+contract that the generations and their failures are independent; publication
+can switch while old readers drain. Default is Exclusive. The generic
+runtime cannot discover GPU independence from a logical key.
 
-Retirement can begin when all dependent owners that protect it have supplied
-retirement proof and relevant retiring predecessors have finished. Once
-retirement starts, it cannot be cancelled into publication. Pending and
-Unknown both prohibit publication and physical release. Only complete
-retirement allows removal; an explicit compensation call may retry proof
-collection if the host contract permits it. Runtime Drop intentionally does
-not claim a native completion. A destructor panic protects the dependency
-closure across compensation attempts.
+A publication switch revokes the old generation; it is not a physical
+release. Revocation invalidates consumers through their actual binding
+closure. Retirement is allowed only after all owners that bind that
+generation have certified retirement and applicable order-only predicates
+are satisfied. It may use the exact old native handle for cleanup, never
+as authority to submit new media. Preparation cancellation never restores
+publication. Unknown retirement never permits release; explicit shutdown
+may collect another certificate under the native host's contract.
 
-The graph interpreter removes invalidated owners in a dependency-protected
-wave, then publishes desired generations. A new desired graph does not
-interleave new acquisition with an unfinished removal wave: the union of
-two separately acyclic order relations need not be acyclic. Within each
-wave, unrelated owners can progress despite a pending predecessor.
-A blocked update of a published generation cannot supply a stale desired
-revision to a newly acquiring dependent.
+The local OBS Retained<T> commit primitive uses the same phase and
+publication guard specialized for a host-prepared candidate and synchronous
+retirement. No allocation or generic graph traversal is performed per
+render. Its native quarantine callback remains necessary. This is not
+a proof of arbitrary interleaving equivalence between every specialization
+and the general interpreter.
 
-The retained slot interpreter is a specialization for a candidate already
-prepared by the native host. Keep (no new candidate) leaves the published
-frame untouched. Absent revokes it. Prepared uses the same retirement
-gate before publishing the new candidate; uncertain retirement latches a
-fault and transfers uncertain ownership to the native host's quarantine.
-It cannot claim native fence completion and does not allocate or reconstruct
-a graph per frame. This is not a generic multi-generation async handover
-implementation. The graph interpreter still supports break-before-make only.
+Pending means the host supports polling an outstanding operation. Awaiting
+means a host will supply an external completion; the reconciler does not
+reissue it. An Operation ticket binds the app, physical generation, serial
+and kind (readiness or retirement). Completion matches the outstanding
+external ticket exactly. Old-generation retirement evidence is useful even
+after a new generation is published. Duplicate, foreign, wrong-kind and
+stale tickets do not mutate ownership. Cancelled readiness still requires
+evidence before retirement; completion cannot resurrect that generation.
+Mount and update are still synchronous calls; the actual device/worker
+hosts currently poll readiness, rather than using an event-driven executor.
 
-For an unchanged declaration, ready owners with no stale observations or
-pending work have an empty effect set. Compare normalized topology first,
-then pure declaration values; identical values need neither validation nor
-commit. Props-only changes reuse the topology certificate. A readiness-only
-continuation on the same declaration skips invalidation analysis. The
-monotone invalidation closure has finitely many replacement upgrades; host
-feedback has a bounded settle budget. Liveness requires finite desired
-changes, successful host operations, and eventually arriving proof.
-Pending/unknown results may prevent convergence indefinitely; this is a safe
-observable outcome, not success. Native call duration is not bounded by
-the generic transition relation.
+Native failures are recorded by logical slot. A rejected mount explicitly
+attests that no unowned effect remains. Other mount errors or panics create
+unknown-ownership tombstones, hold exclusive claims and protect producer
+generations. Update/readiness/retirement failures retain their returned
+owner in Uncertain. A failed overlapping nonparallel candidate without
+disjointness proof revokes and conservatively quarantines its predecessor;
+this may require process termination rather than recovery. Invalidation
+and protection are distinct closures: a consumer may no longer be usable
+while still preventing the producer's release. Healthy independent
+resources can continue, although aggregate flush reports outstanding
+faults and the foreground product policy still chooses to stop.
+
+A new desired topology can coexist with an old draining topology. A mixed
+physical retirement cycle is checked before acquisition; no invalid order
+is executed. The bounded reconcile budget is not a bounded native operation
+duration. Under stable intent, finite successful effects, acyclic compatible
+physical orders, available capabilities and eventual completion evidence,
+the effect set becomes empty. Identical declarations and readiness-only
+continuations avoid graph validation/reconstruction. Uncertain ownership,
+missing evidence or conflicting capability requirements can block
+convergence indefinitely. This is not successful retirement.
 
 ## Domain reduction and ownership boundary
 
-| Domain | Declaration / derived values | Owner and evidence | Irreducible data plane |
-| --- | --- | --- | --- |
-| Capture control | one-shot authority, epoch, scoped component | launcher and authorization receipt, validated source epoch | operator consent, launch/revoke IO |
-| Capture lease/Wayland | authorized source and exclusive vs retained mode | protocol admission, original BO read lease; R/S and fence evidence; BLOCKED on uncertainty | Wayland dispatch, FD ownership, broker protocol, producer synchronization |
-| Encoding | VA display/pool/source declarations, profile | display and two NV12 slots, reservation and read leases, GPU completion | VPP submit/sync, native frame conversion |
-| Audio | device and tap, source selection | PipeWire callbacks and PCM sink ownership | clocked PCM scheduling, native data flow |
-| Transport | optional peer, recording, connection intent | SSH, ICE driver and child-process join/recording evidence | network protocol and media transfer |
-| Flestr adapter | audited pipeline, scoped typed dependencies and affine link input | sender, stream task, journal, media receipt | media tick, frame submission and drain |
-| Local OBS | common capture component, external OBS consumer | C retained slot specialization, texture/fence retirement | render tick, EGL import and draw |
-| Remote OBS | optional preflight/output component | remote process/control connection/scene/recording graph using Rust FFI | OBS callbacks, remote RPC, decode/render scheduling |
-| Evidence | run identity and terminal projection | proof receipts; capture release receipt now published by capture | file writes, hash, native artifact verification |
+| Domain | Actual use of the common model |
+| --- | --- |
+| Capture control | Authorization has an ExclusiveKey; Revocation remains one-shot. AuthorizedEpoch exports the process group only with a current authorized epoch. Local and remote scenarios compose the same capture component. |
+| Capture lease / Wayland | R10 broker remains the native owner and proof boundary. Its retained/exclusive protocol, DMA-BUF FD and fence semantics are unchanged. |
+| Encoding | VA display, VPP pool and source retain typed physical bindings. No unproven overlapping encoder is enabled. |
+| Audio | AudioDevice now requires AuthorizedEpoch, rather than the launcher plus an order-only edge. AudioTap consumes the sender's actual affine PCM producer. |
+| Transport / Flestr | Link's driver and keys and sender's PCM input are affine transfers. Native sender owns the worker before startup receipt. Unconsumed PCM input is dropped before worker join. |
+| Local OBS | Allocation-free retained slot continues to use the same phase algebra. Native rendering/fence callbacks unchanged. |
+| Remote OBS | Rust FFI installs the compensation owner before invoking Python mount effects. Partially initialized Directory, Display, Process and Connection can retire without assuming successful mount. |
+| Evidence | Scenario checks retirement_certified, which includes unknown ownership, not only a count of returned handles. |
 
-The physical operations and protocol meanings above were inspected in the
-baseline and retained, rather than relabelled as a new scheduler. The R10
-broker, VPP algorithm, native frame loop, PCM callbacks, OBS C source and
-Python OBS controller are unchanged by this commit. Their actual proof
-contracts remain mandatory. In particular, SOURCE revocation is not an
-authorization to start a new game; the one-shot authority is claimed before
-launch even if launch fails. GPU completion must not be synthesized from
-a timeout, process disappearance or a generic Resource phase.
+The adapter's former 24 explicit lifecycle constraints were audited. Three
+are removed: device ready after epoch and epoch retire after device now
+follow the real epoch binding; pool ready after epoch is transitive through
+the device readiness requirement. The remaining 21 are intentionally
+preserved until their native/evidence protocol can be reduced further.
+The following classifications are conservative policy decisions, not claims
+that every retained edge is mathematically necessary.
 
-## Product composition
+| Constraint (target after predecessor) | Classification / rationale |
+| --- | --- |
+| ready display after journal | product policy: evidence available before GPU initialization |
+| ready auth after display | product policy: preflight before capture consent is spent |
+| ready pool after device | product policy: audio selection before GPU conversion allocation |
+| ready link after source | product policy: local media readiness before remote connection |
+| retired journal after auth | evidence sealing policy: record capture release |
+| retired display after auth | conservative native teardown policy, not a proven minimal edge |
+| retired device after source | existing media shutdown policy, not yet reduced |
+| retired source after link | native receiver completion obligation not yet a typed receipt |
+| ready peer after journal | product evidence policy |
+| ready display after peer | product remote preflight policy |
+| retired peer after journal | terminal evidence/remote ownership policy |
+| retired peer after display | conservative cleanup order, redundancy not yet proved |
+| retired run after peer | terminal run ownership/evidence policy |
+| ready display after preflight | product OBS preflight policy |
+| ready recorder after link | native bridge readiness obligation not yet a typed capability |
+| ready sender after recorder | product recording readiness policy |
+| retired recorder after link | native receiver completion obligation not yet a typed receipt |
+| retired source after recorder | conservative evidence/decoder drain order |
+| ready production after recorder | optional output preparation policy |
+| ready sender after production | product OBS setup policy |
+| retired production after journal | terminal media receipt policy |
 
-The actual native-ice desired function calls CaptureComponent, RemoteOutput,
-RemoteObs, and AuditedPipeline with their exported capabilities. Local OBS
-uses the same CaptureComponent and Watch. All internal media slots and
-temporal predicates are owned by those components; the scenario no longer
-lists them or executes their lifecycles. The component test substitution
-contract resides with the adapter. Existing startup/drain policy is retained
-explicitly because evidence ordering is a real product obligation.
-The same resource counts are expected: local 4, loopback 12, remote raw 14,
-remote OBS 16. Reuse is intentional, not a promise to run retained and
-exclusive consumers simultaneously.
+The remaining 21 predicates are not all derived from local contracts.
+A future reduction must prove their redundancy or express real receipts;
+renaming these edges would not meet the acceptance criterion.
 
-## Limits and acceptance
+## Validation and remaining acceptance gaps
 
-Tests exercise actual graph code against an independent fact-based local
-decision table and a bounded reference interpreter for a producer/consumer
-pair plus an independent owner. They do not constitute an unbounded proof,
-a verified FFI bridge, or certification of native driver behavior.
-Existing affine and retained-slot sequences, mount/retire fault injection,
-actual scenario compositions with substituted effects, and native C/Python
-fixtures provide complementary coverage.
+The regression suite includes actual graph integration tests, a separate
+bounded reference graph evaluator, exhaustive affine and retained-slot
+sequences, failure injection and generation-ticket tests. No TLC/Lean
+runtime was available; bounded tests are not a formal proof. The actual
+one-shot pipeline still uses the shared Report for media receipts. Remote
+process failure/abort semantics are not fully migrated to positive remote
+retirement evidence. Some native hosts continue to use their existing
+cleanup contracts. The common model supports physical overlap when the
+host opts in; it is not a claim that every native adapter can hand over
+live generations. No new executor or worker was introduced.
 
-The model deliberately retains a terminal application fault for uncertain
-startup/observation/effect failures. Independent retirement can continue,
-but arbitrary independently running branches do not yet have separate
-failure domains. The foreground Task API is still a synchronous event
-boundary. Arbitrary overlapping graph generations, async completion tokens
-for native operations, an automatic external scheduler, and full
-fine-grained incremental compilation are not implemented. State versions
-and Stamp reject stale observations, not arbitrary asynchronous completion
-messages. Report is still shared in the media/evidence pipeline; only the
-capture receipt was extracted. These are remaining acceptance gaps, not
-features hidden behind renamed types.
+Physical release gates: actual R10 retained/exclusive exclusion and GPU
+completion, Gameplay Failure Isolation, Triple-Zero, ICE interoperability,
+remote OBS recording/remote ownership evidence, long-run A/V and GPU
+measurements. Performance noninferiority must be measured separately
+from the semantic checks. No real capture authorization or release is
+performed by the sandbox validation.
 
-Physical release gates: real R10 lease/fence/retained handover and
-exclusive-mode verification; no capture-induced gameplay regression or
-capture-miss blank; actual ICE and receiver interoperability; remote OBS
-recording/output and long-run A/V and GPU measurements. Unit/mocked trace
-results are not evidence of Triple-Zero on real hardware.
+### Sandbox candidate checks
+
+Against baseline 6f894e9, the final software suite passed 27 checks (all
+applicable check commands): 99 Rust release tests, five ignored physical
+or networking tests, debug runtime/scenario tests, C broker and OBS mock
+tests, Python and CLI checks. The runtime has 57 tests, including 12 new
+generation regression tests. The reference graph sequences, affine
+transitions, and retained-slot sequences remain part of those tests.
+The UDP capability probe returned EPERM; managed loopback and upstream
+interop were blocked rather than counted as passing.
+
+See [benchmark measurements](../verification/benchmarks/generations.tsv).
+The candidate preserves allocation-free readiness polling and the
+identical-declaration allocation count, but costs more for some lookup,
+observation, and update workloads. Performance noninferiority has not
+been established. This is a draft review candidate, not adoption or
+release approval. The Nix build matrix is separate from these checks.

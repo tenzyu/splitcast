@@ -13,7 +13,8 @@ mod model;
 pub use app::{App, Component, Scope, State};
 pub use desired::{Desired, Slot, Node, ResolveInputs, Consumed, Identified};
 pub use reconcile::{Runtime, Status, Event, Stamp};
-pub use resource::{Access, AffineResource, Change, Consume, Dependency, Health, Identity,
+pub use model::{Handover, Operation, OperationKind, Completion};
+pub use resource::{Access, AffineResource, Change, Consume, Dependency, ExclusiveKey, Health, Identity,
     Inputs, Key, Readiness, Ref, Resource, Retirement, Task, Transfer};
 
 pub use retained::{CommitError, Replacement, Retained};
@@ -21,12 +22,15 @@ pub use retained::{CommitError, Replacement, Retained};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Error(String);
+pub struct Error { message: String, rejected: bool }
 impl Error {
-    pub fn new(message: impl Into<String>) -> Self { Self(message.into()) }
+    pub fn new(message: impl Into<String>) -> Self { Self { message: message.into(), rejected: false } }
+    /// Acquisition rejected before any unowned native effect, or after certified cleanup.
+    pub fn rejected(message: impl Into<String>) -> Self { Self { message: message.into(), rejected: true } }
+    pub(crate) fn clean_rejection(&self) -> bool { self.rejected }
 }
 impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.0) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.message) }
 }
 impl std::error::Error for Error {}
 impl From<std::io::Error> for Error {

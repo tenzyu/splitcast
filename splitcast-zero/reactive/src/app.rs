@@ -1,5 +1,5 @@
 //! Reactive state, scoped components, and the application event boundary.
-use crate::{Error, Result, Key, Ref, Resource, Runtime, Status, Task, Inputs, Stamp};
+use crate::{Error, Result, Key, Ref, Resource, Runtime, Status, Task, Inputs, Stamp, Completion};
 use crate::graph::{Graph, GraphChange, Lifecycle, OrderRef, Spec};
 use std::{any::{Any, TypeId}, cell::{Cell, RefCell}, collections::{BTreeMap, BTreeSet},
     marker::PhantomData, rc::Rc};
@@ -161,7 +161,7 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
     pub fn get<R: Resource>(&self, reference: &Ref<R>) -> Result<&R> { self.runtime.get(reference) }
     pub fn get_mut<R: Resource>(&mut self, reference: &Ref<R>) -> Result<&mut R> { self.runtime.get_mut(reference) }
     pub fn run_task<R: Task>(&mut self, reference: &Ref<R>) -> Result<R::Output> {
-        if self.closed || self.pending || self.desired.is_none()
+        if self.closed || self.desired.is_none()
             || self.watches.iter().any(|w| w.version.get() != w.observed) {
             return Err(Error::new("task requires a committed desired state"));
         }
@@ -181,7 +181,6 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
     pub fn flush(&mut self) -> Result<Status> {
         self.runtime.events.clear();
         if self.closed { return Err(Error::new("app closed")); }
-        if let Some(e) = self.runtime.fault() { return Err(e.clone()); }
         let dirty = self.desired.is_none() || self.watches.iter().any(|w| w.version.get() != w.observed);
         let mut changed = false;
         if dirty {
@@ -214,7 +213,7 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
         }
         if !changed && !self.pending {
             self.runtime.events.clear();
-            return Ok(Status::Stable);
+            return self.runtime.fault().cloned().map_or(Ok(Status::Stable), Err);
         }
         self.pending = true;
         self.commits += 1;
@@ -233,7 +232,7 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
     /// on a newer committed revision. The host must observe actual state;
     /// this notification is not a native completion certificate.
     pub fn observe_at(&mut self, stamp: &Stamp) -> Result<Option<Status>> {
-        if self.closed || self.pending || self.watches.iter().any(|w| w.version.get() != w.observed) {
+        if self.closed || self.watches.iter().any(|w| w.version.get() != w.observed) {
             return Ok(None);
         }
         match self.runtime.observe_at(stamp)? {
@@ -243,6 +242,14 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
                 self.settle(64).map(Some)
             }
         }
+    }
+
+    /// Deliver native evidence even after shutdown was requested. The
+    /// caller chooses the next settle/shutdown event; no hidden executor.
+    pub fn complete(&mut self, completion: Completion) -> Result<bool> {
+        let accepted = self.runtime.complete(completion)?;
+        self.pending |= accepted;
+        Ok(accepted)
     }
 
     /// Commit to a fixed point when host observations invalidate the render.

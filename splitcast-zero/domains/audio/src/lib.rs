@@ -2,17 +2,17 @@ mod pipewire;
 use pipewire::AudioCapture;
 pub use splitcast_zero_evidence::AudioSummary;
 pub const HZ: u32 = pipewire::HZ;
-use splitcast_zero_capture_control::{Authorization, Stop};
+use splitcast_zero_capture_control::{AuthorizedEpoch, Stop};
 use splitcast_zero_evidence::{Report, host, HostResult, lifecycle::Proof};
-use splitcast_zero_reactive::{Access, Error, Health, Ref, Resource, Retirement};
+use splitcast_zero_reactive::{Access, AffineResource, Consume, Error, Health, Ref, Resource, Retirement};
 use std::cell::RefCell;
 
 pub struct AudioDevice(pub u64);
 impl Resource for AudioDevice {
     type Props = Stop;
-    type Inputs = Ref<Authorization>;
+    type Inputs = Ref<AuthorizedEpoch>;
     fn mount(stop: &Stop, capture: &Self::Inputs, a: &Access<'_>) -> HostResult<Self> {
-        Ok(Self(host(pipewire::discover(a.get(capture)?.process_group(), stop.0))?))
+        Ok(Self(host(pipewire::discover(a.get(capture)?.process_group()?, stop.0))?))
     }
     fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> HostResult<Retirement> { Ok(Retirement::Ready) }
 }
@@ -22,10 +22,10 @@ pub struct AudioTap<S: PcmSource> {
 }
 impl<S: PcmSource> Resource for AudioTap<S> {
     type Props = Report;
-    type Inputs = (Ref<S>, Ref<AudioDevice>);
+    type Inputs = (Consume<S>, Ref<AudioDevice>);
     fn mount(_: &Report, (sender, serial): &Self::Inputs, a: &Access<'_>) -> HostResult<Self> {
         let serial = a.get(serial)?.0;
-        let sink = a.get(sender)?.take_pcm()?;
+        let sink = a.take(sender)?;
         let audio = host(AudioCapture::start(serial, sink))?;
         Ok(Self { audio: RefCell::new(Some(audio)), marker: std::marker::PhantomData })
     }
@@ -64,7 +64,6 @@ pub trait PcmSink: Send + 'static {
     fn initial_silence(&mut self, elapsed_us: u64) -> anyhow::Result<()>;
     fn submit(&mut self, position: u64, samples: Vec<i16>, end: u64, sender_us: u64) -> anyhow::Result<()>;
 }
-pub trait PcmSource: Resource {
+pub trait PcmSource: AffineResource<Payload = Self::Sink> {
     type Sink: PcmSink;
-    fn take_pcm(&self) -> HostResult<Self::Sink>;
 }

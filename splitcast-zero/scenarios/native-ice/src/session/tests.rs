@@ -33,7 +33,7 @@ macro_rules! probe {
             type Props = $props;
             type Inputs = $inputs;
             fn mount(_: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> HostResult<Self> {
-                if FAIL.with(|f| f.get()) == Some($role) { return Err(Error::new(format!("injected {:?}", $role))); }
+                if FAIL.with(|f| f.get()) == Some($role) { return Err(Error::rejected(format!("injected {:?}", $role))); }
                 note(Event::Mount($role));
                 Ok(Self)
             }
@@ -62,14 +62,14 @@ probe!(X, Setup, (ProductionBackend, u64), Ref<P>);
 probe!(D, Display, (), ());
 probe!(C, Authorization, Revocation, Ref<U>);
 probe!(E, Epoch, Stop, Ref<C>);
-probe!(S, Serial, Stop, Ref<C>);
+probe!(S, Serial, Stop, Ref<E>);
 probe!(G, Pool, (), Ref<D>);
 probe!(V, Source, (Profile, Report), (Ref<D>, Ref<E>, Ref<G>));
 probe!(L, Link, LinkSpec, (Option<Ref<P>>, Ref<U>));
 probe!(R, Recorder, RecorderSpec, (Ref<P>, Ref<U>));
 probe!(O, Production, (u64, Report), (Ref<P>, Ref<U>, Ref<X>));
 probe!(T, Sender, SenderSpec, (Ref<V>, Consume<L>, Ref<J>, Ref<E>));
-probe!(A, Audio, Report, (Ref<T>, Ref<S>));
+probe!(A, Audio, Report, (Consume<T>, Ref<S>));
 probe!(W, Stream, StreamSpec, (Ref<A>, Option<Ref<O>>, Option<Ref<R>>, Ref<L>, Ref<T>, Ref<V>, Ref<E>, Ref<J>));
 impl Task for W {
     type Output = ();

@@ -1,5 +1,5 @@
 //! Typed host contract, identity, dependency capabilities, and native ownership.
-use crate::{Error, Result};
+use crate::{Error, Result, Handover, Operation};
 use crate::graph::OrderRef;
 use std::{any::{Any, TypeId}, cell::RefCell, collections::BTreeMap,
     fmt, marker::PhantomData, rc::Rc};
@@ -120,24 +120,41 @@ tuple_inputs!(A:0,B:1,C:2,D:3,E:4,F:5,G:6,H:7);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change { Update, Replace }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Retirement { Pending, Ready }
+pub enum Retirement { Pending, Awaiting, Ready }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Readiness { Pending, Ready }
+pub enum Readiness { Pending, Awaiting, Ready }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Health { Current, Replace }
 
 /// Host contract:
-/// - mount failure owns its partial cleanup (nothing is published to the runtime).
-/// - update must preserve identity; failure may be partial and faults the runtime.
+/// - Error::rejected attests no unowned native effect on failed acquisition.
+///   Other errors/panics protect the acquired dependency generations indefinitely.
+/// - update must preserve identity; partial failure revokes this generation.
+/// - Awaiting means the host delivers an actual completion using Access::operation.
+///   Pending is a repeatable polling contract for the same operation.
 /// - retire is repeatable, including after a failed update. Ready certifies Drop is safe.
 /// - Pending retains the handle AND its dependencies. Never fabricate completion.
 /// - host methods may not retain borrowed Access references.
+/// A physically exclusive claim, independent of logical component identity.
+/// The host selects a namespace and physical identifier. The native
+/// subsystem must still enforce exclusion across processes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExclusiveKey(TypeId, u64);
+impl ExclusiveKey {
+    pub fn of<T: 'static>(physical: u64) -> Self { Self(TypeId::of::<T>(), physical) }
+}
+
 pub trait Resource: Sized + 'static {
     type Props: Clone + Eq + 'static;
     type Inputs: Inputs;
     fn mount(props: &Self::Props, inputs: &Self::Inputs, access: &Access<'_>) -> Result<Self>;
     fn ready(&mut self, _props: &Self::Props, _inputs: &Self::Inputs, _access: &Access<'_>) -> Result<Readiness> { Ok(Readiness::Ready) }
     fn observe(&self, _props: &Self::Props, _inputs: &Self::Inputs, _access: &Access<'_>) -> Result<Health> { Ok(Health::Current) }
+    /// Opt in only with a native proof that preparation can overlap. Parallel
+    /// additionally guarantees that old-generation failure cannot invalidate
+    /// the new owner. The runtime permits at most two owners per logical key.
+    fn handover(_old: &Self::Props, _new: &Self::Props) -> Handover { Handover::Exclusive }
+    fn exclusive(_props: &Self::Props) -> Option<ExclusiveKey> { None }
     fn change(_old: &Self::Props, _new: &Self::Props) -> Change { Change::Replace }
     fn update(&mut self, _props: &Self::Props, _inputs: &Self::Inputs, _access: &Access<'_>) -> Result<()> {
         Err(Error::new("host selected Update without implementing update"))
@@ -183,7 +200,8 @@ pub(super) struct Mounted {
     pub(super) kind: TypeId,
     pub(super) props: Box<dyn Any>,
     pub(super) inputs: Box<dyn Any>,
-    pub(super) deps: Vec<Dependency>,
+    pub(super) key: Key,
+    pub(super) deps: Vec<Binding>,
     pub(super) host: Box<dyn Host>,
     pub(super) phase: crate::model::Phase,
     pub(super) generation: u64,
@@ -191,8 +209,41 @@ pub(super) struct Mounted {
     pub(super) claimed: bool,
     pub(super) invoked: bool,
     pub(super) retire_after: Vec<OrderRef>,
+    pub(super) operation: Option<PendingOperation>,
+    pub(super) policy: Handover,
+    pub(super) exclusive: Option<ExclusiveKey>,
 }
-pub(super) type MountedGraph = BTreeMap<Key, Mounted>;
+/// Native bindings are immutable for the lifetime of a physical owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Binding { pub(super) dependency: Dependency, pub(super) generation: u64 }
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PendingOperation { pub(super) ticket: Operation, pub(super) external: bool }
+#[derive(Default)]
+pub(super) struct Registry {
+    pub(super) owners: BTreeMap<u64, Mounted>,
+    // The primary may be preparing or draining; only Published is usable.
+    pub(super) primary: BTreeMap<Key, u64>,
+    pub(super) candidates: BTreeMap<Key, u64>,
+}
+impl Registry {
+    pub(super) fn current(&self, key: &Key) -> Option<&Mounted> {
+        self.primary.get(key).and_then(|id| self.owners.get(id))
+    }
+    pub(super) fn published(&self, key: &Key) -> Option<&Mounted> {
+        self.current(key).filter(|n| n.phase.published())
+    }
+    pub(super) fn bind(&self, deps: &[Dependency]) -> Result<Vec<Binding>> {
+        deps.iter().map(|d| {
+            let owner = self.published(&d.key).filter(|n| n.kind == d.kind)
+                .ok_or_else(|| Error::new(format!("dependency unavailable: {}", d.key)))?;
+            Ok(Binding { dependency: d.clone(), generation: owner.generation })
+        }).collect()
+    }
+    pub(super) fn unlink(&mut self, node: &Mounted) {
+        if self.primary.get(&node.key) == Some(&node.generation) { self.primary.remove(&node.key); }
+        if self.candidates.get(&node.key) == Some(&node.generation) { self.candidates.remove(&node.key); }
+    }
+}
 
 pub(super) fn host_call<T>(call: impl FnOnce() -> Result<T>) -> Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
@@ -200,24 +251,31 @@ pub(super) fn host_call<T>(call: impl FnOnce() -> Result<T>) -> Result<T> {
 }
 
 /// Only declared, mounted dependencies are accessible to host callbacks.
-pub struct Access<'a> { pub(super) mounted: &'a MountedGraph, pub(super) allowed: &'a [Dependency], pub(super) mounting: bool }
+pub struct Access<'a> {
+    pub(super) registry: &'a Registry,
+    pub(super) allowed: &'a [Binding],
+    pub(super) mounting: bool,
+    pub(super) cleanup: bool,
+    pub(super) operation: Option<Operation>,
+}
 impl Access<'_> {
+    /// Present only while invoking a readiness or retirement operation.
+    pub fn operation(&self) -> Option<Operation> { self.operation }
+
     pub fn take<R: AffineResource>(&self, input: &Consume<R>) -> Result<R::Payload> {
-        if !self.mounting || !self.allowed.iter().any(|d| d.key == input.0.key && d.kind == TypeId::of::<R>() && d.edge == Edge::Consume) {
+        if !self.mounting || !self.allowed.iter().any(|b| b.dependency.key == input.0.key && b.dependency.kind == TypeId::of::<R>() && b.dependency.edge == Edge::Consume) {
             return Err(Error::new("undeclared affine consumption"));
         }
         self.get(input.reference())?.transfer().take()
     }
 
-    /// Observe only this operation's declared dependencies. This never
-    /// reconciles or replaces a resource while a task borrows its graph.
-    /// Drift is an error; the task must yield before any new commit.
     pub fn check_dependencies(&self) -> Result<()> {
-        for dep in self.allowed {
-            let node = self.mounted.get(&dep.key)
+        for binding in self.allowed {
+            let dep = &binding.dependency;
+            let node = self.registry.owners.get(&binding.generation)
                 .filter(|n| n.kind == dep.kind && n.phase.published())
                 .ok_or_else(|| Error::new(format!("dependency unavailable: {}", dep.key)))?;
-            let access = Access { mounted: self.mounted, allowed: &node.deps, mounting: false };
+            let access = Access { registry: self.registry, allowed: &node.deps, mounting: false, cleanup: false, operation: None };
             match host_call(|| node.host.observe(node.props.as_ref(), node.inputs.as_ref(), &access))? {
                 Health::Current => {},
                 Health::Replace => return Err(Error::new(format!("dependency changed during task: {}", dep.key))),
@@ -226,13 +284,15 @@ impl Access<'_> {
         Ok(())
     }
 
+    /// Resolve the exact physical generation acquired by this owner, never
+    /// the current logical publication. Cleanup access permits disposal of a
+    /// revoked generation; it is NOT authorization for new media operations.
     pub fn get<R: Resource>(&self, reference: &Ref<R>) -> Result<&R> {
         let kind = TypeId::of::<R>();
-        if !self.allowed.iter().any(|d| d.key == reference.key && d.kind == kind) {
-            return Err(Error::new(format!("undeclared dependency {}", reference.key)));
-        }
-        let node = self.mounted.get(&reference.key)
-            .filter(|n| n.phase.published())
+        let binding = self.allowed.iter().find(|b| b.dependency.key == reference.key && b.dependency.kind == kind)
+            .ok_or_else(|| Error::new(format!("undeclared dependency {}", reference.key)))?;
+        let node = self.registry.owners.get(&binding.generation)
+            .filter(|n| n.phase.published() || self.cleanup)
             .ok_or_else(|| Error::new(format!("dependency unavailable: {}", reference.key)))?;
         node.host.any().downcast_ref::<R>()
             .ok_or_else(|| Error::new(format!("wrong dependency type: {}", reference.key)))

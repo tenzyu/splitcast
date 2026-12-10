@@ -300,7 +300,8 @@ impl Resource for Sneaky {
     type Props = Ref<Base>;
     type Inputs = ();
     fn mount(p: &Ref<Base>, _: &(), a: &Access<'_>) -> Result<Self> {
-        a.get(p)?; Ok(Self)
+        // This fixture has not performed any effect before checking access.
+        a.get(p).map_err(|e| Error::rejected(e.to_string()))?; Ok(Self)
     }
     fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> Result<Retirement> { unreachable!() }
 }

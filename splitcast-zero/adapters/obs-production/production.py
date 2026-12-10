@@ -288,6 +288,8 @@ class Bridge(Host):
 class Directory(Host):
     def __init__(self, session):
         self.path = session / "production"
+        self.private = None
+        self.log = None
 
     def mount(self, _bridge):
         self.path.mkdir(mode=0o700)
@@ -296,17 +298,23 @@ class Directory(Host):
             self.log = (self.path / "obs.log").open("xb")
         except BaseException:
             shutil.rmtree(self.private)
+            self.private = None
             raise
 
     def retire(self, _bridge):
-        self.log.close()
-        shutil.rmtree(self.private)
+        if self.log is not None:
+            self.log.close()
+            self.log = None
+        if self.private is not None:
+            shutil.rmtree(self.private)
+            self.private = None
         return True
 
 
 class Display(Host):
     def __init__(self, backend):
         self.backend = backend
+        self.child = None
 
     def mount(self, directory):
         self.env = os.environ.copy()
@@ -340,6 +348,7 @@ class Profile(Host):
 class Process(Host):
     def __init__(self, scale):
         self.scale = scale
+        self.child = None
 
     def mount(self, directory, display_owner, _profile):
         parent = os.getpid()
@@ -360,6 +369,7 @@ class Process(Host):
 class Connection(Host):
     def __init__(self):
         self.failure = None
+        self.obs = None
 
     def mount(self, process, profile_owner):
         wait("owned OBS loopback listener", lambda: owned_listener(process.child.pid, profile_owner.port), 30, (process.child,))
@@ -381,7 +391,8 @@ class Connection(Host):
 
     def retire(self, *_):
         try:
-            self.obs.close()
+            if self.obs is not None:
+                self.obs.close()
         except Exception as error:
             # The owned OBS process is the containment boundary. A failed
             # control connection cannot keep it alive; no success receipt.

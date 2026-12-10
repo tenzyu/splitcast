@@ -230,8 +230,7 @@ impl Reference {
             self.z = false;
             events.push(('-', "z"));
         }
-        if self.draining { return (true, events); }
-        if want_a {
+        if want_a && !self.draining {
             if !self.a {
                 self.a = true;
                 events.push(('+', "a"));
@@ -246,7 +245,7 @@ impl Reference {
             self.z = true;
             events.push(('+', "z"));
         }
-        (self.a && !self.published, events)
+        (self.draining || (self.a && !self.published), events)
     }
 }
 

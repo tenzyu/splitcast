@@ -68,7 +68,7 @@ pub fn run(profile: Profile, mode: Mode, seconds: u64, production_backend: Optio
         Ok(Status::Pending(k)) => request.report.fail("runtime", format!("shutdown pending: {k}")),
         Err(e) => request.report.fail("runtime", e),
     }
-    let retired = app.runtime().mounted_len() == 0;
+    let retired = app.runtime().retirement_certified();
     if !retired {
         request.revocation.emergency();
         request.report.fail("runtime", "unretired dependency closure quarantined until process exit");

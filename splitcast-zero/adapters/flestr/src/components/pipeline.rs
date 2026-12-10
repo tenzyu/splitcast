@@ -15,14 +15,14 @@ pub trait PipelineHosts: 'static {
     type Display: Resource<Props = (), Inputs = ()>;
     type Authorization: Resource<Props = Revocation, Inputs = Ref<Self::Run>>;
     type Epoch: Resource<Props = Stop, Inputs = Ref<Self::Authorization>>;
-    type Serial: Resource<Props = Stop, Inputs = Ref<Self::Authorization>>;
+    type Serial: Resource<Props = Stop, Inputs = Ref<Self::Epoch>>;
     type Pool: Resource<Props = (), Inputs = Ref<Self::Display>>;
     type Source: Resource<Props = (Profile, Report), Inputs = (Ref<Self::Display>, Ref<Self::Epoch>, Ref<Self::Pool>)>;
     type Link: Resource<Props = LinkSpec, Inputs = (Option<Ref<Self::Peer>>, Ref<Self::Run>)>;
     type Recorder: Resource<Props = RecorderSpec, Inputs = (Ref<Self::Peer>, Ref<Self::Run>)>;
     type Production: Resource;
     type Sender: Resource<Props = SenderSpec, Inputs = (Ref<Self::Source>, Consume<Self::Link>, Ref<Self::Journal>, Ref<Self::Epoch>)>;
-    type Audio: Resource<Props = Report, Inputs = (Ref<Self::Sender>, Ref<Self::Serial>)>;
+    type Audio: Resource<Props = Report, Inputs = (Consume<Self::Sender>, Ref<Self::Serial>)>;
     type Stream: Task<Props = StreamSpec, Output = (), Inputs = (
         Ref<Self::Audio>, Option<Ref<Self::Production>>, Option<Ref<Self::Recorder>>, Ref<Self::Link>,
         Ref<Self::Sender>, Ref<Self::Source>, Ref<Self::Epoch>, Ref<Self::Journal>,
@@ -59,7 +59,7 @@ impl<B: PipelineHosts> Component for AuditedPipeline<B> {
             records: p.journal_records, profile: p.profile, report: p.report.clone(),
         }, run.clone())?;
         let display = scope.resource::<B::Display>("display", (), ())?;
-        let device = scope.resource::<B::Serial>("device", p.stop, auth.clone())?;
+        let device = scope.resource::<B::Serial>("device", p.stop, epoch.clone())?;
         let pool = scope.resource::<B::Pool>("pool", (), display.clone())?;
         let source = scope.resource::<B::Source>("source", (p.profile, p.report.clone()),
             (display.clone(), epoch.clone(), pool.clone()))?;
@@ -70,20 +70,17 @@ impl<B: PipelineHosts> Component for AuditedPipeline<B> {
             mode: p.mode, profile: p.profile, stop: p.stop, report: p.report.clone(),
         }, (source.clone(), Consume::new(link.clone()), journal.clone(), epoch.clone()))?;
         let audio = scope.resource::<B::Audio>("audio", p.report.clone(),
-            (sender.clone(), device.clone()))?;
+            (Consume::new(sender.clone()), device.clone()))?;
 
         // Audited session policy: validate the output before authorizing
         // capture; finish media and recorders before sealing evidence.
         // These are temporal predicates, not native borrow dependencies.
         scope.require_ready(&display, &journal)?;
         scope.require_ready(&auth, &display)?;
-        scope.require_ready(&device, &epoch)?;
         scope.require_ready(&pool, &device)?;
-        scope.require_ready(&pool, &epoch)?;
         scope.require_ready(&link, &source)?;
         scope.require_retired(&journal, &auth)?;
         scope.require_retired(&display, &auth)?;
-        scope.require_retired(&epoch, &device)?;
         scope.require_retired(&device, &source)?;
         scope.require_retired(&source, &link)?;
         if let Some(peer) = &peer {

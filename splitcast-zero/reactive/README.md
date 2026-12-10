@@ -54,10 +54,12 @@ ownership dependencies; independent branches can shut down after a fault.
 - Validate the entire desired graph before committing effects. Compute Keep, Update
   and Replace from previous props, input identities, and observed host health.
   Replace propagates transitively through dependents. Validated desired order
-  is cached; mounted order follows actual topological insertion and retirement.
+  is cached; physical bindings determine retirement order.
   Immutable shared keys avoid allocating on clone.
-- Mount dependencies before consumers. Readiness can be Pending; a partial mount is
-  retained and no consumer starts before it is Ready.
+- Acquisition, readiness and publication are separate. Readiness/retirement
+  can be Pending (poll) or Awaiting (external Operation completion). Consumers
+  bind the published physical generation. Exclusive, Retained and Parallel
+  handover policies share the same transition algebra.
 - Every lifecycle callback receives the actual committed Props and Inputs.
   Native hosts need not store copies of declaration references or shared
   application configuration. An update error preserves the previous committed
@@ -75,9 +77,12 @@ ownership dependencies; independent branches can shut down after a fault.
   caller's event loop, not a hidden thread or a per-frame timer.
 - Host change classification and render are pure contracts, not an I/O sandbox.
   Props must be immutable snapshots or explicit State/identity handles.
-- An irreversible effect is not a database transaction. Partial mount cleanup is
-  the host's responsibility; failure faults the runtime. Explicit shutdown is
-  compensation, not rollback. Uncertified live resources are quarantined on Drop.
+- An irreversible effect is not a database transaction. Error::rejected certifies
+  a clean acquisition rejection; other mount failures conservatively retain
+  protection and exclusive claims. Faults are scoped to logical slots; healthy
+  independent resources may continue, while flush reports unresolved failures.
+  Explicit shutdown is compensation, not rollback. Uncertified owners are
+  quarantined on Drop; retirement_certified includes unknown ownership.
 - Native retirement Ready certifies host destruction only, not successful media.
   Physical proofs remain the responsibility of the host. Data-plane loops bypass
   reconciliation and retain their existing scheduling authorities.
