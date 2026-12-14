@@ -34,7 +34,7 @@ Use the realized zero-encoding toolchain. From the repository root:
       JAVA_TOOL_OPTIONS=-Xmx1g tlc -workers 2 -config "$mode.cfg" Generations.tla
     done
 
-On neko7 submit the TLC commands together in a private loopback job (Java
+On a sandbox worker submit the TLC commands together in a private loopback job (Java
 RMI requires TCP bind). Put TLC metadata outside the source tree if desired.
 TLC 1.7.4 checked finite reachability and both temporal properties,
 with weak fairness of advancement and retained revocation. Conditional

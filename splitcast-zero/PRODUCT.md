@@ -37,10 +37,10 @@ the actual Flestr Driver; immutable validated peer configurations are not
 linear resources. The actual R10 product is one-shot, so the generic
 recreation mechanism is not authorization to reopen its ICE run identity.
 
-Mount order is retained and updated as resources are committed/retired,
-rather than repeatedly sorting the mounted graph. Desired topology is
-validated and cached once per render; unchanged resources are not extracted
-and reinserted. Shared immutable keys eliminate per-clone path allocations.
+Generation order determines the default drain order. Explicit temporal
+predicates additionally require a physical retirement DAG. Desired topology
+is revalidated on topology changes. A mounted generation retains its
+accepted declaration through failed updates and pending retirement. Shared immutable keys eliminate per-clone path allocations.
 No dynamic graph reconstruction is executed per video tick. The local OBS
 adapter uses the allocation-free retained commit primitive on replacement or
 revocation; repeated draws borrow the committed texture.
@@ -64,6 +64,20 @@ evaluation and retires with one additional evaluation, including OBS.
 Both graphs are validated before any host effect. On failed retirement,
 the actual acquired dependency closure and ordered successors remain
 retained until safe cleanup or process exit.
+
+The application selects loopback or remote recording with optional OBS.
+RemoteOutput returns peer and recorder together. RemoteObs requires a peer
+and returns preflight and production together. AuditedPipeline derives mode
+from these capabilities. Its explicit predicates preserve product policy
+such as recorder readiness before sender admission and journal sealing
+after capture authorization retires. A temporal predicate grants no access.
+
+Audio child reap and PCM worker join are required on both graceful and
+abort paths. The journal closes admission before awaiting its writer.
+Both hosts retain join handles on deadline failure. A late join allows
+cleanup without retroactive journal success. The five-second worker
+budgets apply per attempt. File sync, process scheduling and thread
+destructors remain outside any hard real-time guarantee.
 
 ### Resource boundaries
 

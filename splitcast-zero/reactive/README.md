@@ -51,11 +51,24 @@ ownership dependencies; independent branches can shut down after a fault.
   reserves a single affine payload per mounted generation. A replacement
   consumer refreshes an already reserved producer; removal alone does not.
   Access::take is restricted to declared Consume edges during mount.
+  A shared Transfer cannot be drained directly. Transfer::take requires
+  exclusive access to a standalone value. App and Runtime expose no
+  mutable owner lookup. Use props for updates and Task for foreground work.
+  Callback authority is Mount, Live, or the issued Operation. Only a
+  retirement ticket permits lookup of revoked bindings. Host implementations
+  remain trusted to encapsulate their own interior mutability.
 - Validate the entire desired graph before committing effects. Compute Keep, Update
   and Replace from previous props, input identities, and observed host health.
   Replace propagates transitively through dependents. Validated desired order
   is cached; physical bindings determine retirement order.
-  Immutable shared keys avoid allocating on clone.
+  Each host keeps an Rc to the declaration that mounted or last updated it.
+  Physical bindings keep the exact upstream generations. Exclusive claims
+  are evaluated once per declaration, before native effects. A cached
+  declaration skips value comparison, while binding drift still invalidates.
+  A binding always points to an older generation. Ascending generation
+  order closes downstream invalidation in one pass. Reserving a consumed
+  producer again can force another pass in the opposite direction.
+  Dirty reconciliation still scans the registry. A clean flush skips it.
 - Acquisition, readiness and publication are separate. Readiness/retirement
   can be Pending (poll) or Awaiting (external Operation completion). Consumers
   bind the published physical generation. Exclusive, Retained and Parallel

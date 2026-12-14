@@ -35,13 +35,11 @@ The shell provides FFmpeg, PipeWire tools and diagnostic/benchmark tools.
 Formatting, linting and model-checking a specific crate or model are separate
 checks; tool availability alone is not evidence of passing them.
 
-On neko7, realize `.#devShells.x86_64-linux.zero-encoding` with the durable
-Nix build worker first. When the isolated profiles are deployed, run socket
-integration tests with `neko7-exec --profile loopback submit -- ...` and
-benchmarks with `neko7-exec --profile benchmark submit -- ...`. Keep both
-ends of a local network test in one job. The loopback profile has no route
-to a real remote OBS/ICE peer; physical capture and network acceptance stay
-separate.
+On a sandbox worker, realize `.#devShells.x86_64-linux.zero-encoding`
+through its build queue first. Run both endpoints of each network fixture
+in a single private loopback job. Use a CPU-affine benchmark job with
+exclusive admission for measurements. Keep logs, Python caches and Cargo
+targets outside the checkout used for portability checks.
 
 ## Draft integration checks
 
@@ -154,3 +152,148 @@ The remote abort protocols still lack positive remote exit receipts.
 The foreground session still chooses a terminal policy on aggregate
 faults; independent runtime branches are not an automatic recovery
 scheduler. These are not resolved by the finite generation model.
+
+## Ownership and completion evidence, 2026-12-14
+
+Base 123e2bba78688b50d29dded54faf3e76a630a9f0, code
+20c25e95944403242571e5497cb5392aa9bb13ec. Verification used an isolated
+checkout of the preceding build snapshot with the same source patch.
+The SHA-256 of `git diff 123e2bb 20c25e9` was
+`2abbbd6e2528d3cff8ebf82ae20dc4c680d080d40f203d007b0fede9d7097c3d`.
+The earlier journal and audio retirement gaps above apply to the base.
+
+### Falsifiable contracts
+
+- An external fixture could consume a shared transfer and overwrite an
+  owner through Runtime::get_mut on the base. The first fixture used
+  incorrect App generics. After correction, both functions compiled.
+  The two reactive compile-fail doctests now reject those functions.
+  Consumer mount also attempts and fails a second authorized take.
+- One immutable declaration per resource evaluation owns the exclusive
+  claim, props and inputs. The update fixture measures two claim calls
+  and zero props clones across two declarations, a clean flush and shutdown.
+  A six-node reverse-key chain enumerates 32 strict/identity patterns by
+  64 edit masks. Compare generation and revision against the first strict
+  edge downstream of an edited parent in all 2,048 cases.
+- The [existing three finite models](model/README.md) completed with
+  93,983 generated and 7,586 distinct states. The independent Rust oracle
+  passed 7,203 external-completion traces. These bounds do not model native
+  file durability, kernel scheduling or remote exit.
+- The native fixtures inject late writer exit, a panicking worker, a
+  child wait error and a missed deadline. A held channel prevents journal
+  termination deterministically. Releasing it permits a join but no
+  receipt. A real disposable child covers repeated reap. Resource-level
+  failure injection covers every role in the remote production graph.
+
+### Reproduction
+
+Use the pinned zero-encoding tools. Initial nested Nix development shell
+attempts failed on kernel namespace restrictions. Reused the realized
+toolchain. TLC could not bind in the default worker, so loopback was
+used for TLC and local socket tests. No isolation change is required.
+Run the TLC commands in the model README and the following from the root.
+The interop test requires ZC_TEST_RECEIVER pointing at the pinned binary.
+The Python production tests require websockets and the reactive FFI module.
+
+~~~bash
+z=splitcast-zero
+export CARGO_TARGET_DIR="$PWD/target/zero"
+python3 "$z/verification/check-boundaries.py"
+rustfmt --edition 2024 --check --config skip_children=true "$z"/reactive/src/{reconcile,resource}.rs
+for c in reactive domains/evidence domains/audio adapters/flestr scenarios/native-ice \
+         domains/transport adapters/obs-production adapters/obs/reconcile reactive/ffi \
+         domains/capture/lease domains/capture/wayland domains/capture/control domains/encoding
+do
+  cargo test --release --locked --offline --manifest-path "$z/$c/Cargo.toml"
+done
+cargo test --locked --offline --manifest-path "$z/reactive/Cargo.toml"
+cargo build --release --locked --offline --manifest-path "$z/reactive/ffi/Cargo.toml"
+export ZC_REACTIVE_FFI="$CARGO_TARGET_DIR/release/libsplitcast_zero_reactive_ffi.so"
+export PYTHONPATH="$PWD/$z/reactive/ffi:${PYTHONPATH:-}"
+export ZC_REQUIRE_RECORDER_TCP=1
+for c in adapters/obs-production scenarios/native-ice scenarios/osu-lazer verification
+do
+  python3 -m unittest discover -s "$z/$c/tests" -p 'test_*.py'
+done
+bash "$z/domains/capture/lease/tests/run.sh"
+bash "$z/adapters/obs/tests/run.sh"
+cargo test --release --locked --offline --manifest-path "$z/adapters/flestr/Cargo.toml" \
+  actual_managed_workers_retire_after_affine_driver_transfer -- --ignored
+cargo test --release --locked --offline --manifest-path "$z/domains/transport/Cargo.toml" \
+  ice_cli_interop -- --ignored --nocapture
+~~~
+
+### Control-plane cost
+
+[Raw paired sample](benchmarks/ownership.tsv). Use the benchmark README
+build instructions for the base (previous) and candidate, each with a
+fresh target. Three benchmark-profile rounds ran previous first, candidate
+first, then previous first. Each executable has seven timed batches per
+case. Compare the median of the three medians from the time binaries.
+Allocation counts come from separate instrumented binaries.
+
+| Operation | Calls before → after | Bytes before → after | Median ns before → after |
+| --- | --- | --- | --- |
+| Clean flush | 0 → 0 | 0 → 0 | 13.67 → 13.62 |
+| One leaf update | 81 → 80 | 14960 → 13736 | 14540.89 → 14764.84 |
+| Toggle 12 nodes | 135 → 118 | 23470.5 → 21710.5 | 25210.25 → 25257.84 |
+| Typed lookup | 0 → 0 | 0 → 0 | 28.64 → 37.88 |
+| Dirty chain of 256 | 2281 → 2281 | 157488 → 165680 | 193478.10 → 215787.67 |
+
+The cached claim adds declaration storage. Full dirty renders and registry
+scans remain. These samples do not establish performance noninferiority
+or gameplay latency. No new scheduler runs in the native media loop.
+
+### Results and remaining gates
+
+The 13 independent Zero release test suites passed 114 tests with five
+ignored. The managed UDP worker passed separately (115 total). The
+reactive suite passed 67 tests in each of debug and release, including
+doctests. The two counts overlap. The Python suites passed 5 production
+graph, 16 native session, 5 launcher and 4 verification tests. The real
+FFmpeg TCP test ran. Lease C tests, OBS mock, Rust FFI and architecture
+boundaries passed. The initial formatting check reported differences.
+After correction the two-file rustfmt command above passed. For the
+first nine crates in the loop, `cargo clippy --all-targets --locked
+--offline --manifest-path "$z/$c/Cargo.toml"` completed with warnings.
+
+All seven Nix installables succeeded in batch
+`5e350566a2cc44999a89efd35c0c693b` on snapshot tree
+`501da7e7f5ed8706c014ebea8e65b65bf2a1a0e0`. The sender package check
+also rejected all four unguarded CLI invocations. Reproduce with
+`nix build --no-link --keep-going .#splitcast-zero .#zero-obs-plugin
+.#zero-production .#checks.x86_64-linux.zero-capture .#zero-vpp-probe
+.#zero-encoder-probes .#zero-transport-probes`. The source inventory
+excluding verification and README/PRODUCT documentation matched the code
+commit (SHA-256 `4815a2beffe3ef4149547543e8dc2c0cf9a00e6a168291f5df69cfe1f4c68f55`
+over `git ls-tree -r HEAD splitcast-zero | grep -Ev 'verification|README.md|PRODUCT.md'`).
+
+The local pinned ICE CLI test failed before nomination while enumerating
+UDP interfaces (OS error 97). The [hosted transport job](https://github.com/tenzyu/splitcast/actions/runs/49215118584/job/151403652989)
+ran the real pinned CLI on the code commit and passed, including
+`ICE_CLI_INTEROP_OK receiver_control_eof_reaped=true`. Local reproduction
+still requires a sandbox supporting upstream interface enumeration.
+Three ignored Intel QSV/VAAPI probes need authorized hardware. Positive
+remote exit receipts, real physical capture and fault isolation,
+Triple-Zero, gameplay p99, synchronization, OBS lag and endurance remain
+[release gates](../PRODUCT.md#release-gates). No promotion or activation.
+
+For rollback revert the documentation, output composition, native
+retirement and runtime commits in reverse order as a unit. The base
+permits the two authority bypasses and premature retirement again.
+Keep isolation enabled.
+
+
+### Repository verifier
+
+The root workspace is separate from the Zero crates. An initial offline
+run lacked ureq. After `cargo fetch --locked` the default sandbox rejected
+socket operations, and local loopback runs saw two-agent timeouts.
+Generating caches and logs inside the checkout also polluted portability.
+The hosted [verify and verify-virtual jobs](https://github.com/tenzyu/splitcast/actions/runs/49215118570)
+passed all functional stages on the code commit, including native return
+and local transport. Both failed the final portability check. The two
+verification READMEs contained legacy machine aliases. This documentation
+revision removes those references without changing the verifier. Recheck
+with `cargo run --offline --locked -p splitcast-xtask -- portability`
+in a clean tree, then run `verify` in a loopback-enabled environment.
