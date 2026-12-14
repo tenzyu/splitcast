@@ -77,23 +77,79 @@ pub(super) struct Graph {
     // containment. It never grants a native borrow.
     orders: BTreeMap<Key, (TypeId, Lifecycle)>,
 }
-/// A red/green comparison of pure declarations. Physical observations
-/// and pending transitions remain separate invalidation sources.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum GraphChange { Same, Values, Topology }
-impl Graph {
-    pub(super) fn compare(&self, old: &Self) -> GraphChange {
-        if self.nodes.len() != old.nodes.len() || self.orders != old.orders { return GraphChange::Topology; }
-        let mut change = GraphChange::Same;
-        for ((key, spec), (previous_key, previous)) in self.nodes.iter().zip(&old.nodes) {
-            if key != previous_key { return GraphChange::Topology; }
-            if Rc::ptr_eq(spec, previous) { continue; }
-            if spec.kind() != previous.kind() || spec.deps() != previous.deps() || spec.exclusive() != previous.exclusive() {
-                return GraphChange::Topology;
+/// Preserves the exact seeds of a declaration change through validation.
+#[derive(Default)]
+pub(super) struct Delta {
+    pub topology: bool,
+    pub keys: Vec<Key>,
+}
+
+/// Cached with the validated order. Order-only edges constrain scheduling
+/// but never transfer invalidation. An affine claim can propagate backwards.
+#[derive(Default)]
+pub(super) struct Plan {
+    pub order: Vec<Key>,
+    // A one-shot session can start and retire without any local edits.
+    index: std::cell::OnceCell<Invalidation>,
+}
+struct Invalidation {
+    rank: BTreeMap<Key, usize>,
+    users: Vec<Vec<usize>>,
+}
+impl Invalidation {
+    fn new(graph: &Graph, order: &[Key]) -> Self {
+        let rank: BTreeMap<_, _> = order.iter().cloned().enumerate().map(|(i,k)| (k,i)).collect();
+        let mut users = vec![vec![]; order.len()];
+        for (i, key) in order.iter().enumerate() {
+            for dep in graph.nodes[key].deps() {
+                let producer = rank[&dep.key];
+                users[producer].push(i);
+                if dep.edge == Edge::Consume { users[i].push(producer); }
             }
-            if !spec.same_values(previous.as_ref()) { change = GraphChange::Values; }
         }
-        change
+        Self { rank, users }
+    }
+}
+impl Plan {
+    /// Every removed physical reader is either absent or has a changed
+    /// binding, so it is already a seed even if its old edge disappeared.
+    pub fn affected(&self, graph: &Graph, seeds: &[Key]) -> Vec<Key> {
+        let index = self.index.get_or_init(|| Invalidation::new(graph, &self.order));
+        let mut stack: Vec<_> = seeds.iter().filter_map(|key| index.rank.get(key).copied()).collect();
+        let mut seen = BTreeSet::new();
+        while let Some(i) = stack.pop() {
+            if seen.insert(i) { stack.extend(&index.users[i]); }
+        }
+        seen.into_iter().map(|i| self.order[i].clone()).collect()
+    }
+}
+impl Graph {
+    pub(super) fn compare(&self, old: &Self) -> Delta {
+        let mut delta = Delta { topology: self.orders != old.orders, keys: vec![] };
+        let mut previous = old.nodes.iter().peekable();
+        for (key, spec) in &self.nodes {
+            while let Some((removed, _)) = previous.next_if(|(k, _)| *k < key) {
+                delta.topology = true;
+                delta.keys.push(removed.clone());
+            }
+            let Some((_, prior)) = previous.next_if(|(k, _)| *k == key) else {
+                delta.topology = true;
+                delta.keys.push(key.clone());
+                continue;
+            };
+            if Rc::ptr_eq(spec, prior) { continue; }
+            if spec.kind() != prior.kind() || spec.deps() != prior.deps() || spec.exclusive() != prior.exclusive() {
+                delta.topology = true;
+            } else if spec.same_values(prior.as_ref()) {
+                continue;
+            }
+            delta.keys.push(key.clone());
+        }
+        for (removed, _) in previous {
+            delta.topology = true;
+            delta.keys.push(removed.clone());
+        }
+        delta
     }
 
     pub(super) fn add_order(&mut self, target: Key, kind: TypeId, mut order: Lifecycle) -> Result<()> {
@@ -130,7 +186,7 @@ impl Graph {
         }
         Ok(())
     }
-    pub(super) fn order(&self) -> Result<Vec<Key>> {
+    pub(super) fn order(&self) -> Result<Plan> {
         let mut claims = BTreeSet::new();
         let mut exclusive = BTreeSet::new();
         for (key, (kind, _)) in &self.orders {
@@ -167,7 +223,7 @@ impl Graph {
                 (k, n.deps(), self.retire_after(k)))))
                 .map_err(|e| Error::new(format!("retirement graph: {e}")))?;
         }
-        Ok(order)
+        Ok(Plan { order, ..Plan::default() })
     }
 }
 

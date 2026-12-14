@@ -1,11 +1,29 @@
 //! Composition of the audited native media pipeline.
 //! The host types parameterize effects, not the lifecycle algorithm.
-use super::{JournalSpec, LinkSpec, SenderSpec, StreamSpec};
+use super::{JournalSpec, LinkSpec, SourceInputs, SenderSpec, StreamSpec};
 use splitcast_zero_capture_control::{Revocation, Stop};
 use splitcast_zero_evidence::{Profile, Report};
-use splitcast_zero_reactive::{AffineResource, Component, Consume, Watch, Ref, Resource, Result, Scope, Task};
+use splitcast_zero_reactive::{AffineResource, Component, Consume, Watch, Ref, Resource, Result, Scope, Task, Inputs};
 use splitcast_zero_transport::components::{EvidencePeer, Mode, RecorderSpec};
 use std::marker::PhantomData;
+
+/// Borrowed by both the foreground driver and the native sender.
+pub type DrivePorts<S, E, J> = (Ref<S>, Ref<E>, Ref<J>);
+
+/// Foreground operations inherit the sender's working set. The transfer
+/// capability belongs only to the sender. Its monitor receives a Watch.
+pub trait SenderPorts: AffineResource<Inputs = SenderInputs<Self>> {
+    type Drive: Inputs;
+    type Link: AffineResource;
+}
+
+pub type SenderInputs<S> = (<S as SenderPorts>::Drive, Consume<<S as SenderPorts>::Link>);
+
+pub type StreamInputs<A, P, R, S> = (
+    (Watch<A>, Option<Watch<P>>, Option<Watch<R>>, Watch<<S as SenderPorts>::Link>),
+    Ref<S>,
+    <S as SenderPorts>::Drive,
+);
 
 pub trait PipelineHosts: 'static {
     type Run: Resource<Props = Report, Inputs = ()>;
@@ -19,35 +37,22 @@ pub trait PipelineHosts: 'static {
     type Pool: Resource<Props = (), Inputs = Ref<Self::Display>>;
     type Source: Resource<
             Props = (Profile, Report),
-            Inputs = (Ref<Self::Display>, Ref<Self::Epoch>, Ref<Self::Pool>),
+            Inputs = SourceInputs<Self::Display, Self::Epoch, Self::Pool>,
         >;
     type Link: AffineResource<Props = LinkSpec, Inputs = (Option<Ref<Self::Peer>>, Ref<Self::Run>)>;
     type Recorder: Resource<Props = RecorderSpec, Inputs = (Ref<Self::Peer>, Ref<Self::Run>)>;
     type Production: Resource;
-    type Sender: AffineResource<
-            Props = SenderSpec,
-            Inputs = (
-                Ref<Self::Source>,
-                Consume<Self::Link>,
-                Ref<Self::Journal>,
-                Ref<Self::Epoch>,
-            ),
-        >;
+    type Sender: SenderPorts<
+        Props = SenderSpec,
+        Drive = DrivePorts<Self::Source, Self::Epoch, Self::Journal>,
+        Link = Self::Link,
+    >;
     type Audio: Resource<Props = Report, Inputs = (Consume<Self::Sender>, Ref<Self::Serial>)>;
     type Stream: Task<
-            Props = StreamSpec,
-            Output = (),
-            Inputs = (
-                Watch<Self::Audio>,
-                Option<Watch<Self::Production>>,
-                Option<Watch<Self::Recorder>>,
-                Watch<Self::Link>,
-                Ref<Self::Sender>,
-                Ref<Self::Source>,
-                Ref<Self::Epoch>,
-                Ref<Self::Journal>,
-            ),
-        >;
+        Props = StreamSpec,
+        Output = (),
+        Inputs = StreamInputs<Self::Audio, Self::Production, Self::Recorder, Self::Sender>,
+    >;
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -108,6 +113,7 @@ impl<B: PipelineHosts> Component for AuditedPipeline<B> {
             },
             (remote.as_ref().map(|(peer, _, _)| peer.clone()), run.clone()),
         )?;
+        let drive = (source.clone(), epoch, journal.clone());
         let sender = scope.resource::<B::Sender>(
             "sender",
             SenderSpec {
@@ -116,12 +122,7 @@ impl<B: PipelineHosts> Component for AuditedPipeline<B> {
                 stop: p.stop,
                 report: p.report.clone(),
             },
-            (
-                source.clone(),
-                Consume::new(link.clone()),
-                journal.clone(),
-                epoch.clone(),
-            ),
+            (drive.clone(), Consume::new(link.clone())),
         )?;
         let audio = scope.resource::<B::Audio>(
             "audio",
@@ -169,8 +170,9 @@ impl<B: PipelineHosts> Component for AuditedPipeline<B> {
                 report: p.report,
             },
             (
-                Watch::new(audio), production.map(Watch::new), recorder.map(Watch::new),
-                Watch::new(link), sender, source, epoch, journal,
+                (Watch::new(audio), production.map(Watch::new), recorder.map(Watch::new), Watch::new(link)),
+                sender,
+                drive,
             ),
         )
     }

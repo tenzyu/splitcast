@@ -287,3 +287,41 @@ identical-declaration allocation count, but costs more for some lookup,
 observation, and update workloads. Performance noninferiority has not
 been established. This is a draft review candidate, not adoption or
 release approval. The Nix build matrix is separate from these checks.
+
+## Indexed reconciliation after 7499521
+
+The public declaration language is unchanged. The adapter defines one
+DrivePorts value for source, epoch and journal. SenderInputs adds a transfer
+claim and StreamInputs derives the corresponding watch from SenderPorts.
+The native and test bindings use the same shapes. This avoids the eight
+independently supplied Stream type parameters of the flat alias prototype.
+SourceInputs stays a simple alias because it has no second projection.
+
+Graph comparison merges ordered keys. It retains additions, removals and
+changed contracts. For a settled snapshot, every previously bound reader
+whose input disappeared has itself disappeared or changed its binding.
+Both cases are seeds. Follow desired edges from producer to reader, and
+also from affine consumer to producer since a consumed payload cannot be
+reissued. This is a conservative closure. The physical pass still distinguishes
+revision changes from identity changes. Temporal predicates grant no access
+and contribute no propagation edges.
+
+The rank and adjacency index is built lazily once per validated topology.
+Affected keys run in validated order for preparation and acquisition. The
+old generations run in acquisition order for propagation, including removed
+keys. A candidate transition can change publication immediately, so further
+planning uses all owners. Pending work, faults, stale observations and full
+startup or withdrawal bypass the sparse shortcut. Both paths use the same
+transition functions and physical evidence checks.
+
+This reduces physical comparisons and effect planning. Flat render and
+ordered graph comparison still visit unchanged declarations, structural
+edits still validate the whole topology, and final status can scan the
+registry. Index storage costs O(V + E) when used. No scheduler is added.
+
+The differential test compares full and indexed generation/revision traces
+on all 4096 length-three words over two value bits, a dependency selector
+and an optional leaf. The independent graph, affine and external-completion
+oracles remain separate. The incremental test counts equality calls on 64
+unchanged declarations. The former traversal made 128 on insertion, the
+indexed traversal makes 64 including the pure declaration comparison.

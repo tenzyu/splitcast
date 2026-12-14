@@ -1,6 +1,6 @@
 //! One registry of physical generations. Logical publication is an index,
 //! not ownership. The native bindings are fixed at acquisition.
-use crate::graph::{Graph, OrderRef, topo};
+use crate::graph::{Delta, Graph, OrderRef, Plan, topo};
 use crate::model::{Evidence, Intent, Phase};
 use crate::resource::{
     Binding, Callback, Edge, Mounted, PendingOperation, Registry, host_call, typed,
@@ -628,10 +628,20 @@ impl Runtime {
         Ok(())
     }
 
-    fn changes(&self, graph: &Graph, waiting: &BTreeSet<Key>) -> Result<BTreeMap<Key, Intent>> {
+    fn changes(
+        &self,
+        graph: &Graph,
+        waiting: &BTreeSet<Key>,
+        owners: impl Iterator<Item = u64> + Clone,
+        order: &[Key],
+    ) -> Result<BTreeMap<Key, Intent>> {
         let mut changes = BTreeMap::new();
-        for (key, id) in &self.registry.primary {
-            let n = &self.registry.owners[id];
+        for id in owners.clone() {
+            let n = &self.registry.owners[&id];
+            let key = &n.key;
+            if self.registry.primary.get(key) != Some(&id) {
+                continue;
+            }
             let intent = match graph.nodes.get(key) {
                 None => Intent::Absent,
                 Some(_) if waiting.contains(key) => Intent::Keep,
@@ -650,9 +660,10 @@ impl Runtime {
             // closes all downstream edges, regardless of lexical key order.
             // Only a reverse affine claim can require another pass.
             let mut changed = false;
-            for (id, node) in &self.registry.owners {
+            for id in owners.clone() {
+                let node = &self.registry.owners[&id];
                 let key = &node.key;
-                if self.registry.primary.get(key) != Some(id) {
+                if self.registry.primary.get(key) != Some(&id) {
                     continue;
                 }
                 if changes.get(key).is_some_and(|i| i.removes()) || self.blocked_intent(key) {
@@ -674,7 +685,8 @@ impl Runtime {
                     changes.insert(key.clone(), Intent::Replace);
                 }
             }
-            for (key, spec) in &graph.nodes {
+            for key in order {
+                let spec = &graph.nodes[key];
                 if self.blocked_intent(key)
                     || waiting.contains(key)
                     || (self.registry.primary.contains_key(key)
@@ -818,9 +830,11 @@ impl Runtime {
     pub(super) fn reconcile(
         &mut self,
         graph: &Graph,
-        desired_order: &[Key],
+        plan: &Plan,
         desired_changed: bool,
+        delta: Option<&Delta>,
     ) -> Result<Status> {
+        let desired_order = &plan.order;
         self.events.clear();
         if self.readiness_only
             && !desired_changed
@@ -832,16 +846,50 @@ impl Runtime {
         self.readiness_only = false;
         self.registry.hidden.clear();
         self.mask_faults();
-        let initial = self.changes(graph, &BTreeSet::new())?;
-        let (waiting, touched) = self.prepare_replacements(graph, desired_order, &initial)?;
+        // On a settled graph physical bindings match the previous
+        // declarations. Index changes in desired order for acquisition and
+        // physical order for invalidation. Mixed epochs use the full graph.
+        let sparse = delta.filter(|_| {
+            self.faults.is_empty()
+                && self.stale.is_empty()
+                && self.registry.owners.len() == self.registry.primary.len()
+        });
+        let affected;
+        let mut order = desired_order.as_slice();
+        let initial = if let Some(delta) = sparse {
+            affected = plan.affected(graph, &delta.keys);
+            order = &affected;
+            let mut ids: Vec<_> = affected
+                .iter()
+                .chain(delta.keys.iter().filter(|k| !graph.nodes.contains_key(*k)))
+                .filter_map(|k| self.registry.primary.get(k).copied())
+                .collect();
+            ids.sort_unstable();
+            self.changes(graph, &BTreeSet::new(), ids.into_iter(), order)?
+        } else {
+            self.changes(
+                graph,
+                &BTreeSet::new(),
+                self.registry.owners.keys().copied(),
+                order,
+            )?
+        };
+        let (waiting, touched) = self.prepare_replacements(graph, order, &initial)?;
         let changes = if touched {
             self.revoke_invalid();
-            self.changes(graph, &waiting)?
+            order = desired_order;
+            self.changes(graph, &waiting, self.registry.owners.keys().copied(), order)?
         } else {
             initial
         };
         let mut remove = BTreeSet::new();
-        if !changes.is_empty()
+        if sparse.is_some() && !touched {
+            for (key, intent) in &changes {
+                if intent.removes() {
+                    remove.insert(self.registry.primary[key]);
+                }
+            }
+        } else if !changes.is_empty()
             || !self.faults.is_empty()
             || self.registry.owners.len() != self.registry.primary.len()
         {
@@ -867,7 +915,8 @@ impl Runtime {
         self.mask_faults();
         // Once the removal wave has no surviving owners, adopt policy of
         // the new declaration. Avoid mixing independently validated orders.
-        if self.registry.hidden.is_empty()
+        if sparse.is_none_or(|delta| delta.topology)
+            && self.registry.hidden.is_empty()
             && self.registry.owners.len() == self.registry.primary.len()
         {
             let mut previous = Vec::new();
@@ -897,7 +946,7 @@ impl Runtime {
                 self.publish(id);
             }
         }
-        self.advance(graph, desired_order, changes, waiting)
+        self.advance(graph, order, changes, waiting)
     }
 
     fn advance(

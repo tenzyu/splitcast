@@ -2,11 +2,11 @@ mod epoch_fixture;
 use super::desired::desired;
 use super::*;
 use splitcast_zero_flestr::components::{
-    JournalSpec, LinkSpec, PipelineHosts, SenderSpec, StreamSpec,
+    JournalSpec, LinkSpec, PipelineHosts, SourceInputs, SenderSpec, StreamSpec, SenderPorts, SenderInputs, StreamInputs, DrivePorts,
 };
 use splitcast_zero_reactive::Result as HostResult;
 use splitcast_zero_reactive::{
-    Access, App, Consume, Error, Readiness, Ref, Resource, Retirement, State, Status, Task, AffineResource, Transfer, Watch,
+    Access, App, Consume, Error, Readiness, Ref, Resource, Retirement, State, Status, Task, AffineResource, Transfer,
 };
 use splitcast_zero_transport::components::RecorderSpec;
 use std::cell::{Cell, RefCell};
@@ -130,27 +130,17 @@ probe!(C, Authorization, Revocation, Ref<U>);
 probe!(E, Epoch, Stop, Ref<C>);
 probe!(S, Serial, Stop, Ref<E>);
 probe!(G, Pool, (), Ref<D>);
-probe!(V, Source, (Profile, Report), (Ref<D>, Ref<E>, Ref<G>));
+probe!(V, Source, (Profile, Report), SourceInputs<D, E, G>);
 probe!(L, Link, LinkSpec, (Option<Ref<P>>, Ref<U>));
 probe!(R, Recorder, RecorderSpec, (Ref<P>, Ref<U>));
 probe!(O, Production, (u64, Report), (Ref<P>, Ref<U>, Ref<X>));
-probe!(T, Sender, SenderSpec, (Ref<V>, Consume<L>, Ref<J>, Ref<E>));
+impl SenderPorts for T {
+    type Drive = DrivePorts<V, E, J>;
+    type Link = L;
+}
+probe!(T, Sender, SenderSpec, SenderInputs<T>);
 probe!(A, Audio, Report, (Consume<T>, Ref<S>));
-probe!(
-    W,
-    Stream,
-    StreamSpec,
-    (
-        Watch<A>,
-        Option<Watch<O>>,
-        Option<Watch<R>>,
-        Watch<L>,
-        Ref<T>,
-        Ref<V>,
-        Ref<E>,
-        Ref<J>
-    )
-);
+probe!(W, Stream, StreamSpec, StreamInputs<A, O, R, T>);
 impl AffineResource for L {
     type Payload = ();
     fn transfer(&self) -> HostResult<&Transfer<()>> {

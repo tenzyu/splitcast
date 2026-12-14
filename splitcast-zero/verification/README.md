@@ -297,3 +297,45 @@ verification READMEs contained legacy machine aliases. This documentation
 revision removes those references without changing the verifier. Recheck
 with `cargo run --offline --locked -p splitcast-xtask -- portability`
 in a clean tree, then run `verify` in a loopback-enabled environment.
+
+## Independent receiver recording experiment
+
+The transport crate exports RecordingSink<S> for a receiver-local host
+implementing RecordingSource. Its sole method supplies a nonzero loopback
+port. In a resource scope with an existing source reference, the entire
+additional declaration is:
+
+```rust
+if let Some(path) = scope.read(&secondary_path) {
+    scope.resource::<RecordingSink<Receiver>>("secondary", path, source.clone())?;
+}
+```
+
+Here Receiver is the application's source type and secondary_path is a
+State<Option<PathBuf>>. Use a fresh path in a private directory per take.
+The receiver must provide an independent NUT stream per subscriber. FFmpeg
+reads a connected descriptor and writes Matroska to a private staging file.
+Detaching shuts down this subscription's read half. Keep driving pending
+retirement until reaping. The five-second drain deadline is checked on these
+calls. Publication requires successful process exit, nonempty output and an
+atomic no-replace hard link. Treat FFmpeg duration and file size options as
+media limits, not hard wall-clock or disk quotas. An observed premature exit
+is a fault even with exit code zero. The application still receives errors
+and decides whether to continue healthy branches.
+
+Run from the repository root using the pinned toolchain and private loopback:
+
+    cargo test --release --locked --offline --manifest-path splitcast-zero/domains/transport/Cargo.toml secondary_recording_loopback -- --ignored --nocapture
+
+The fixture generates H.264 and PCM, supplies two actual TCP subscribers,
+detaches the second while the first is incomplete, then decodes the recorded
+tracks. Malformed input and early EOF must leave the primary generation live
+and no secondary file. An ordinary unit test protects existing destinations.
+This is a sandbox composition, with no product flag or production listener.
+Physical receiver fan-out, live mid-packet cuts, recording quality, remote
+storage and gameplay isolation remain release gates.
+
+For comparison use the same current verification/benchmarks/control-plane.rs
+against 7499521 and the current library following verification/benchmarks/README.md.
+The sink cases include flat render, declaration comparison, reconciliation
+and, on membership changes, topology validation. They use inert native hosts.

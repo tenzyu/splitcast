@@ -10,8 +10,8 @@ pub use evidence::{JournalSpec, JournalWriter};
 pub use link::{LinkSpec, Link};
 pub use sender::{SenderSpec, ManagedSender, Pcm};
 pub use stream::{Stream, StreamSpec};
-pub use video::{VaDisplay, VideoPool, VideoSource};
+pub use video::{SourceInputs, VaDisplay, VideoPool, VideoSource};
 pub const RATE: u64 = 12_000_000;
 
 mod pipeline;
-pub use pipeline::{AuditedPipeline, PipelineHosts, PipelineSpec};
+pub use pipeline::{AuditedPipeline, PipelineHosts, PipelineSpec, DrivePorts, SenderPorts, SenderInputs, StreamInputs};

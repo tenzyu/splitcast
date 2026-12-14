@@ -1,6 +1,6 @@
 //! Reactive state, scoped components, and the application event boundary.
 use crate::{Error, Result, Key, Ref, Resource, Runtime, Status, Task, Inputs, Stamp, Completion};
-use crate::graph::{Graph, GraphChange, Lifecycle, OrderRef, Spec};
+use crate::graph::{Graph, Plan, Lifecycle, OrderRef, Spec};
 use std::{any::{Any, TypeId}, cell::{Cell, RefCell}, collections::{BTreeMap, BTreeSet},
     marker::PhantomData, rc::Rc};
 
@@ -140,7 +140,7 @@ impl Scope<'_> {
 /// Event-loop integration: set/dispatch renders and commits, flush polls pending retirement.
 /// A clean flush with unchanged observed versions does not evaluate components.
 pub struct App<F, O> {
-    pub(super) id: u64, render: F, runtime: Runtime, desired: Option<Graph>, desired_order: Vec<Key>, output: Option<O>, watches: Vec<Watch>,
+    pub(super) id: u64, render: F, runtime: Runtime, desired: Option<Graph>, plan: Plan, output: Option<O>, watches: Vec<Watch>,
     states: StateStore, components: ComponentStore, pending: bool, closed: bool, renders: u64, validations: u64, commits: u64,
 }
 impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
@@ -155,7 +155,7 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
                 Err(observed) => current = observed,
             }
         };
-        Self { id, render, runtime: Runtime::new(), desired: None, desired_order: vec![], output: None, watches: vec![], states: BTreeMap::new(), components: BTreeMap::new(),
+        Self { id, render, runtime: Runtime::new(), desired: None, plan: Plan::default(), output: None, watches: vec![], states: BTreeMap::new(), components: BTreeMap::new(),
             pending: false, closed: false, renders: 0, validations: 0, commits: 0 }
     }
     pub fn runtime(&self) -> &Runtime { &self.runtime }
@@ -184,6 +184,7 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
         if self.closed { return Err(Error::new("app closed")); }
         let dirty = self.desired.is_none() || self.watches.iter().any(|w| w.version.get() != w.observed);
         let mut changed = false;
+        let mut delta = None;
         if dirty {
             let mut graph = Graph::default();
             let mut watches = vec![];
@@ -195,14 +196,17 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
                 watches: &mut watches, states: &mut states, seen_states: &mut seen,
                 components: &mut components, seen_components: &mut seen_components })?;
             graph.normalize();
-            let delta = self.desired.as_ref().map_or(GraphChange::Topology, |old| graph.compare(old));
-            // Only topology changes can invalidate the previously certified
-            // order. Equal derivations do not enter reconciliation at all.
-            if delta == GraphChange::Topology {
-                self.desired_order = graph.order()?;
+            // Crossing the empty graph changes every declaration. No index
+            // or list of individual changes is needed in that case.
+            delta = self.desired.as_ref()
+                .filter(|old| old.nodes.is_empty() == graph.nodes.is_empty())
+                .map(|old| graph.compare(old));
+            let topology = delta.as_ref().is_none_or(|d| d.topology);
+            if topology {
+                self.plan = graph.order()?;
                 self.validations += 1;
             }
-            changed = delta != GraphChange::Same;
+            changed = topology || delta.as_ref().is_some_and(|d| !d.keys.is_empty());
             states.retain(|k,_| seen.contains(k));
             self.states = states;
             components.retain(|k,_| seen_components.contains(k));
@@ -216,9 +220,12 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
             self.runtime.events.clear();
             return self.runtime.fault().cloned().map_or(Ok(Status::Stable), Err);
         }
+        // A pending physical transition can require work even when all
+        // declarations are equal. Only settled snapshots support a delta.
+        if self.pending { delta = None; }
         self.pending = true;
         self.commits += 1;
-        let status = self.runtime.reconcile(self.desired.as_ref().expect("rendered graph"), &self.desired_order, changed)?;
+        let status = self.runtime.reconcile(self.desired.as_ref().expect("rendered graph"), &self.plan, changed, delta.as_ref())?;
         self.pending = matches!(status, Status::Pending(_));
         Ok(status)
     }
@@ -272,3 +279,6 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
         self.runtime.shutdown()
     }
 }
+
+#[cfg(test)]
+mod differential;

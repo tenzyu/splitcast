@@ -1,8 +1,8 @@
 use splitcast_zero_evidence::{Profile, Report, host, HostResult};
 use splitcast_zero_capture_control::{AuthorizedEpoch, Stop};
 use splitcast_zero_transport::components::Mode;
-use super::{evidence::JournalWriter, link::Link, video::VideoSource};
-use splitcast_zero_reactive::{Access, AffineResource, Consume, Error, Readiness, Ref, Resource, Retirement, Transfer};
+use super::{DrivePorts, SenderPorts, SenderInputs, evidence::JournalWriter, link::Link, video::VideoSource};
+use splitcast_zero_reactive::{Access, AffineResource, Error, Readiness, Resource, Retirement, Transfer};
 use std::cell::RefCell;
 mod live;
 use live::Live;
@@ -31,10 +31,14 @@ impl ManagedSender {
             &mut journal, epoch.epoch()?, || Ok(a.check_dependencies()?)))
     }
 }
+impl SenderPorts for ManagedSender {
+    type Drive = DrivePorts<VideoSource, AuthorizedEpoch, JournalWriter>;
+    type Link = Link;
+}
 impl Resource for ManagedSender {
     type Props = SenderSpec;
-    type Inputs = (Ref<VideoSource>, Consume<Link>, Ref<JournalWriter>, Ref<AuthorizedEpoch>);
-    fn mount(p: &SenderSpec, (source, link, _, _): &Self::Inputs, a: &Access<'_>) -> HostResult<Self> {
+    type Inputs = SenderInputs<Self>;
+    fn mount(p: &SenderSpec, ((source, _, _), link): &Self::Inputs, a: &Access<'_>) -> HostResult<Self> {
         let live = host(Live::start(p, a.get(source)?, a.take(link)?))?;
         Ok(Self { live: RefCell::new(live), pcm: None })
     }
@@ -48,7 +52,7 @@ impl Resource for ManagedSender {
         }
         Ok(readiness)
     }
-    fn retire(&mut self, p: &SenderSpec, (source, link, journal, epoch): &Self::Inputs, a: &Access<'_>) -> HostResult<Retirement> {
+    fn retire(&mut self, p: &SenderSpec, ((source, epoch, journal), link): &Self::Inputs, a: &Access<'_>) -> HostResult<Retirement> {
         drop(self.pcm.take()); // release an unconsumed input before worker join
         let source = a.get(source)?;
         let link = a.get(link.reference())?;

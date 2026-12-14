@@ -64,6 +64,11 @@ jobs:
           persist-credentials: false
       - run: cargo test --release --locked --manifest-path splitcast-zero/domains/transport/Cargo.toml
       - run: cargo test --release --locked --offline --manifest-path splitcast-zero/domains/transport/Cargo.toml
+      - name: Verify independent recording and failure isolation
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y ffmpeg
+          cargo test --release --locked --offline --manifest-path splitcast-zero/domains/transport/Cargo.toml secondary_recording_loopback -- --ignored --nocapture
       - name: Build pinned upstream receiver CLI
         run: |
           rev=$(python3 -c 'import tomllib; print(tomllib.load(open("splitcast-zero/domains/transport/Cargo.toml","rb"))["dependencies"]["flestr-net"]["rev"])')

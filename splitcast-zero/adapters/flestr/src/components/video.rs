@@ -20,13 +20,16 @@ impl VaDisplayResource for VaDisplay {
     fn owner(&self) -> DisplayOwner { DisplayOwner(self.0.clone()) }
 }
 pub type VideoPool = PoolResource<VaDisplay>;
+pub type SourceInputs<Display = VaDisplay, Epoch = AuthorizedEpoch, Pool = VideoPool> =
+    (Ref<Display>, Ref<Epoch>, Ref<Pool>);
+
 pub struct VideoSource {
     pub(super) source: RefCell<Option<Source>>,
     pub(super) timing: Option<Arc<av_provider::NativeTimingAudit>>,
 }
 impl Resource for VideoSource {
     type Props = (Profile, Report);
-    type Inputs = (Ref<VaDisplay>, Ref<AuthorizedEpoch>, Ref<VideoPool>);
+    type Inputs = SourceInputs;
     fn mount((profile, _): &Self::Props, (display, epoch, pool): &Self::Inputs, a: &Access<'_>) -> HostResult<Self> {
         let epoch = a.get(epoch)?.epoch()?.clone();
         let mut source = host(Source::with_pool(a.get(display)?.0.clone(), epoch, av_provider::BACKEND, a.get(pool)?.borrow_owner()))?;

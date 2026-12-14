@@ -1,5 +1,7 @@
 use splitcast_zero_reactive::*;
-use std::{alloc::{GlobalAlloc, Layout, System}, cell::Cell, hint::black_box, time::Instant};
+use std::{cell::Cell, hint::black_box, time::Instant};
+#[cfg(count_alloc)]
+use std::alloc::{GlobalAlloc, Layout, System};
 #[cfg(count_alloc)]
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[cfg(count_alloc)]
@@ -146,6 +148,30 @@ fn main()->Result<()> {
         chain.settle(32)?;
         bench(|i|{st.set(i);black_box(chain.settle(32).unwrap());},&format!("flat_chain_dirty_{nodes}"),if nodes==256{300}else{1000});
         chain.shutdown()?;
+
+        // Rebuild flat declarations to include comparison and validation costs.
+        // Only one independent sink changes its props or membership.
+        let revision = State::new(Some(0u64));
+        let mut sinks = App::new(|s| {
+            let root = node(s, "receiver", 0, &[])?;
+            for i in 1..nodes {
+                node(s, &format!("fixed-{i}"), 0, std::slice::from_ref(&root))?;
+            }
+            if let Some(value) = s.read(&revision) {
+                node(s, "extra", value, &[root])?;
+            }
+            Ok(())
+        });
+        sinks.settle(32)?;
+        bench(|i| {
+            revision.set(Some(i));
+            assert_eq!(sinks.flush().unwrap(), Status::Stable);
+        }, &format!("sink_value_{nodes}"), 300);
+        bench(|i| {
+            revision.set((i % 2 == 0).then_some(0));
+            assert_eq!(sinks.flush().unwrap(), Status::Stable);
+        }, &format!("sink_toggle_{nodes}"), 150);
+        sinks.shutdown()?;
     }
     Ok(())
 }
