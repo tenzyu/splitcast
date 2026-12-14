@@ -268,7 +268,7 @@ impl Live {
         // including the error result. Timeout is not a completion proof.
         match self.handle.abort().wait_timeout(Duration::from_secs(6)) {
             Some(Ok(_)) => {},
-            Some(Err(e)) => report.fail("media", e),
+            Some(Err(e)) => report.media_failed(e),
             None => anyhow::bail!("sender worker join unconfirmed"),
         }
         if let Some(clock) = &self.clock {
@@ -281,7 +281,7 @@ impl Live {
     /// but only Flestr can certify sender completion.
     pub fn retire(&mut self, spec: &SenderSpec, source: &VideoSource, link: &mut LinkInner,
         journal: &mut Journal, epoch: &Epoch) -> Result<()> {
-        if !spec.report.graceful.get() {
+        if !spec.report.closing().draining() {
             return self.abort(&spec.report, link, source, journal);
         }
         let clock = self.clock()?.clone();
@@ -292,8 +292,7 @@ impl Live {
             Ok(report) => report,
             Err(e) => {
                 spec.report.session.borrow_mut().completion.sender_end = Proof::Failed;
-                spec.report.fail("media", e);
-                spec.report.graceful.set(false);
+                spec.report.abort_media(e);
                 return self.abort(&spec.report, link, source, journal);
             }
         };
@@ -335,7 +334,7 @@ impl Live {
                 "insufficient managed sender coverage; not a sustained FPS gate");
             Ok(())
         })();
-        if let Err(e) = result { spec.report.fail("media", e); }
+        if let Err(e) = result { spec.report.media_failed(e); }
         Ok(())
     }
 }

@@ -34,8 +34,10 @@ impl Resource for ObsSetup {
     }
 }
 
+enum OutputState { Running, Failed }
+
 pub struct ObsProduction {
-    inner: RefCell<Option<Production>>,
+    inner: RefCell<Option<(Production, OutputState)>>,
 }
 impl Resource for ObsProduction {
     type Props = (u64, Report);
@@ -49,10 +51,10 @@ impl Resource for ObsProduction {
         let ssh = &a.get(peer)?.ssh;
         let id = &a.get(run)?.id;
         let child = match Production::start(ssh, config, id, *seconds) {
-            Ok(child) => Some(child),
+            Ok(child) => Some((child, OutputState::Running)),
             Err(e) => {
                 report.session.borrow_mut().completion.production_flush = Proof::Failed;
-                report.fail("production", e);
+                report.production_failed(e);
                 None
             }
         };
@@ -67,12 +69,11 @@ impl Resource for ObsProduction {
         _: &Access<'_>,
     ) -> HostResult<Health> {
         // Optional production is not authority over the raw media session.
-        if report.session.borrow().completion.production_flush != Proof::Failed {
-            if let Some(child) = self.inner.borrow_mut().as_mut() {
-                if let Err(error) = child.poll() {
-                    report.session.borrow_mut().completion.production_flush = Proof::Failed;
-                    report.fail("production", error);
-                }
+        if let Some((child, state @ OutputState::Running)) = self.inner.borrow_mut().as_mut() {
+            if let Err(error) = child.poll() {
+                *state = OutputState::Failed;
+                report.session.borrow_mut().completion.production_flush = Proof::Failed;
+                report.production_failed(error);
             }
         }
         Ok(Health::Current)
@@ -85,25 +86,21 @@ impl Resource for ObsProduction {
     ) -> HostResult<Retirement> {
         // Production survives the source and journal, including capture
         // authorization release; its own decoder/hash has a separate receipt.
-        if let Some(child) = self.inner.get_mut().as_mut() {
-            if report.graceful.get()
-                && report.media_ok()
-                && report.auth_ok()
-                && report.session.borrow().completion.production_flush != Proof::Failed
-            {
-                match child.finish() {
-                    Ok(()) => {
-                        report.session.borrow_mut().completion.production_flush = Proof::Verified;
-                        return Ok(Retirement::Ready);
-                    }
-                    Err(e) => report.fail("production", e),
+        let Some((child, state)) = self.inner.get_mut() else {
+            return Ok(Retirement::Ready);
+        };
+        if report.closing().can_seal() && matches!(state, OutputState::Running) {
+            match child.finish() {
+                Ok(()) => {
+                    report.session.borrow_mut().completion.production_flush = Proof::Verified;
+                    return Ok(Retirement::Ready);
                 }
+                Err(e) => report.production_failed(e),
             }
-            child.request_abort();
-            report.session.borrow_mut().completion.production_flush = Proof::Unknown;
-            return Err(Error::new("remote OBS retirement unconfirmed"));
         }
-        Ok(Retirement::Ready)
+        child.request_abort();
+        report.session.borrow_mut().completion.production_flush = Proof::Unknown;
+        Err(Error::new("remote OBS retirement unconfirmed"))
     }
 }
 

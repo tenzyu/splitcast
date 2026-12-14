@@ -1,4 +1,6 @@
 //! Run identity and evidence schema shared by native components.
+mod closing;
+pub use closing::{Closing, DrainPermit};
 mod directory;
 mod profile;
 mod report;

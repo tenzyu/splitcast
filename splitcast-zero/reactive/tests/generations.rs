@@ -636,13 +636,13 @@ fn mounted_generation_reuses_the_validated_declaration() -> Result<()> {
         fn mount(p: &Config, _: &(), _: &Access<'_>) -> Result<Self> {
             Ok(Self(p.0))
         }
-        fn change(_: &Config, _: &Config) -> Change {
-            Change::Update
-        }
-        fn update(&mut self, p: &Config, _: &(), _: &Access<'_>) -> Result<()> {
-            self.0 = p.0;
-            Ok(())
-        }
+        const UPDATE: Option<Update<Self>> = Some(Update {
+            accepts: |_, _| true,
+            apply: |this, p, _, _| {
+                this.0 = p.0;
+                Ok(())
+            },
+        });
         fn retire(&mut self, p: &Config, _: &(), _: &Access<'_>) -> Result<Retirement> {
             assert_eq!(self.0, p.0);
             Ok(Retirement::Ready)
@@ -671,12 +671,12 @@ fn invalidation_matches_forward_reference_for_reverse_sorted_keys() -> Result<()
         fn mount(_: &bool, _: &Self::Inputs, _: &Access<'_>) -> Result<Self> {
             Ok(Self)
         }
-        fn change(_: &bool, _: &bool) -> Change {
-            Change::Update
-        }
-        fn update(&mut self, _: &bool, _: &Self::Inputs, _: &Access<'_>) -> Result<()> {
-            Ok(())
-        }
+        const UPDATE: Option<Update<Self>> = Some(Update {
+            accepts: |_, _| true,
+            apply: |_, _, _, _| {
+                Ok(())
+            },
+        });
         fn retire(&mut self, _: &bool, _: &Self::Inputs, _: &Access<'_>) -> Result<Retirement> {
             Ok(Retirement::Ready)
         }

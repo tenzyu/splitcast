@@ -71,7 +71,7 @@ impl<R: Resource> Ref<R> {
 /// ```compile_fail,E0596
 /// use splitcast_zero_reactive::{AffineResource, Result};
 /// fn steal<R: AffineResource>(owner: &R) -> Result<R::Payload> {
-///     owner.transfer().take()
+///     owner.transfer()?.take()
 /// }
 /// ```
 pub struct Transfer<T>(RefCell<Option<T>>);
@@ -99,6 +99,7 @@ impl<T> Transfer<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Edge {
     Strict,
+    Watch,
     Identity,
     Consume,
 }
@@ -112,45 +113,60 @@ pub struct Dependency {
 /// Opt-in to retaining the consumer across identity-preserving upstream updates.
 pub struct Identity<R: Resource>(Ref<R>);
 /// A generation-scoped exclusive ownership dependency.
-pub struct Consume<R: Resource>(Ref<R>);
+pub struct Consume<R: AffineResource>(Ref<R>);
+/// Revision dependency with health checks but no host access.
+pub struct Watch<R: Resource>(Ref<R>);
+impl Edge {
+    pub(super) fn pins_revision(self) -> bool {
+        matches!(self, Self::Strict | Self::Watch)
+    }
+}
+impl<R: Resource> Identity<R> {
+    pub fn reference(&self) -> &Ref<R> {
+        &self.0
+    }
+}
+impl<R: AffineResource> Consume<R> {
+    pub fn reference(&self) -> &Ref<R> {
+        &self.0
+    }
+}
 macro_rules! reference_input {
-    ($name:ident, $edge:ident) => {
-        impl<R: Resource> $name<R> {
+    ($name:ident, $bound:ident) => {
+        impl<R: $bound> $name<R> {
             pub fn new(reference: Ref<R>) -> Self {
                 Self(reference)
             }
-            pub fn reference(&self) -> &Ref<R> {
-                &self.0
-            }
         }
-        impl<R: Resource> Clone for $name<R> {
+        impl<R: $bound> Clone for $name<R> {
             fn clone(&self) -> Self {
                 Self(self.0.clone())
             }
         }
-        impl<R: Resource> PartialEq for $name<R> {
+        impl<R: $bound> PartialEq for $name<R> {
             fn eq(&self, other: &Self) -> bool {
                 self.0 == other.0
             }
         }
-        impl<R: Resource> Eq for $name<R> {}
-        impl<R: Resource> Inputs for $name<R> {
+        impl<R: $bound> Eq for $name<R> {}
+        impl<R: $bound> Inputs for $name<R> {
             fn dependencies(&self) -> Vec<Dependency> {
                 vec![Dependency {
                     key: self.0.key.clone(),
                     kind: TypeId::of::<R>(),
-                    edge: Edge::$edge,
+                    edge: Edge::$name,
                 }]
             }
         }
     };
 }
-reference_input!(Identity, Identity);
-reference_input!(Consume, Consume);
+reference_input!(Identity, Resource);
+reference_input!(Consume, AffineResource);
+reference_input!(Watch, Resource);
 
 pub trait AffineResource: Resource {
     type Payload;
-    fn transfer(&self) -> &Transfer<Self::Payload>;
+    fn transfer(&self) -> Result<&Transfer<Self::Payload>>;
 }
 
 /// Typed inputs describe both the edges and the bindings, without duplicate declarations.
@@ -195,10 +211,17 @@ tuple_inputs!(A:0,B:1,C:2,D:3,E:4,F:5);
 tuple_inputs!(A:0,B:1,C:2,D:3,E:4,F:5,G:6);
 tuple_inputs!(A:0,B:1,C:2,D:3,E:4,F:5,G:6,H:7);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Change {
-    Update,
-    Replace,
+/// In-place reconciliation is one indivisible contract.
+/// Without a writer the only legal change is replacement.
+/// ```compile_fail
+/// use splitcast_zero_reactive::{Resource, Update};
+/// fn incomplete<R: Resource>() -> Update<R> {
+///     Update { accepts: |_, _| true }
+/// }
+/// ```
+pub struct Update<R: Resource> {
+    pub accepts: fn(&R::Props, &R::Props) -> bool,
+    pub apply: fn(&mut R, &R::Props, &R::Inputs, &Access<'_>) -> Result<()>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Retirement {
@@ -267,19 +290,7 @@ pub trait Resource: Sized + 'static {
     fn exclusive(_props: &Self::Props) -> Option<ExclusiveKey> {
         None
     }
-    fn change(_old: &Self::Props, _new: &Self::Props) -> Change {
-        Change::Replace
-    }
-    fn update(
-        &mut self,
-        _props: &Self::Props,
-        _inputs: &Self::Inputs,
-        _access: &Access<'_>,
-    ) -> Result<()> {
-        Err(Error::new(
-            "host selected Update without implementing update",
-        ))
-    }
+    const UPDATE: Option<Update<Self>> = None;
     fn retire(
         &mut self,
         props: &Self::Props,
@@ -353,12 +364,39 @@ impl<R: Resource> Host for R {
     }
 }
 
+/// Reverse incidence of physical bindings, counted by the lifetime they pin.
+/// Duplicate edges count separately. A consumer still pins its producers while
+/// preparing, revoked, waiting for completion, or temporarily out for a callback.
+#[derive(Default)]
+pub(super) struct Readers {
+    revision: usize,
+    identity: usize,
+}
+impl Readers {
+    fn count(&mut self, edge: Edge) -> &mut usize {
+        if edge.pins_revision() {
+            &mut self.revision
+        } else {
+            &mut self.identity
+        }
+    }
+
+    pub(super) fn pins_revision(&self) -> bool {
+        self.revision != 0
+    }
+
+    pub(super) fn pins_owner(&self) -> bool {
+        self.pins_revision() || self.identity != 0
+    }
+}
+
 pub(super) struct Mounted {
     // Keep the exact declaration accepted by the native host, even while
     // a successor is desired or an obsolete generation is draining.
     pub(super) spec: Rc<dyn crate::graph::Declaration>,
     pub(super) key: Key,
     pub(super) deps: Vec<Binding>,
+    pub(super) readers: Readers,
     pub(super) host: Box<dyn Host>,
     pub(super) phase: crate::model::Phase,
     pub(super) generation: u64,
@@ -389,6 +427,30 @@ pub(super) struct Registry {
     pub(super) hidden: BTreeSet<u64>,
 }
 impl Registry {
+    // Check the incremental index against a direct multiset interpretation
+    // at stable registry boundaries, including after failed host calls.
+    #[cfg(debug_assertions)]
+    pub(super) fn check_readers(&self) {
+        let mut expected = BTreeMap::<u64, (usize, usize)>::new();
+        for node in self.owners.values() {
+            for binding in &node.deps {
+                assert!(binding.generation < node.generation);
+                assert!(self.owners.contains_key(&binding.generation));
+                let counts = expected.entry(binding.generation).or_default();
+                match binding.dependency.edge {
+                    Edge::Watch | Edge::Strict => counts.0 += 1,
+                    Edge::Identity | Edge::Consume => counts.1 += 1,
+                }
+            }
+        }
+        for (id, node) in &self.owners {
+            assert_eq!(
+                (node.readers.revision, node.readers.identity),
+                expected.remove(id).unwrap_or_default()
+            );
+        }
+    }
+
     pub(super) fn current(&self, key: &Key) -> Option<&Mounted> {
         self.primary.get(key).and_then(|id| self.owners.get(id))
     }
@@ -416,7 +478,35 @@ impl Registry {
             })
             .collect()
     }
+    fn reader_count(&mut self, binding: &Binding) -> &mut usize {
+        self.owners
+            .get_mut(&binding.generation)
+            .expect("a bound producer outlives its consumer")
+            .readers
+            .count(binding.dependency.edge)
+    }
+
+    // Link and unlink are the only lifetime boundaries. Ordinary callback
+    // extraction/reinsertion changes neither generation nor binding.
+    pub(super) fn link(&mut self, node: Mounted, candidate: bool) {
+        for binding in &node.deps {
+            *self.reader_count(binding) += 1;
+        }
+        let index = if candidate {
+            &mut self.candidates
+        } else {
+            &mut self.primary
+        };
+        index.insert(node.key.clone(), node.generation);
+        self.owners.insert(node.generation, node);
+    }
+
     pub(super) fn unlink(&mut self, node: &Mounted) {
+        // Any later native Drop failure transfers protection to the fault
+        // record before another operation can be admitted.
+        for binding in &node.deps {
+            *self.reader_count(binding) -= 1;
+        }
         if self.primary.get(&node.key) == Some(&node.generation) {
             self.primary.remove(&node.key);
         }
@@ -463,7 +553,7 @@ impl Access<'_> {
         {
             return Err(Error::new("undeclared affine consumption"));
         }
-        self.get(input.reference())?.transfer().claim()
+        self.get(input.reference())?.transfer()?.claim()
     }
 
     pub fn check_dependencies(&self) -> Result<()> {
@@ -504,7 +594,11 @@ impl Access<'_> {
         let binding = self
             .allowed
             .iter()
-            .find(|b| b.dependency.key == reference.key && b.dependency.kind == kind)
+            .find(|b| {
+                b.dependency.edge != Edge::Watch
+                    && b.dependency.key == reference.key
+                    && b.dependency.kind == kind
+            })
             .ok_or_else(|| Error::new(format!("undeclared dependency {}", reference.key)))?;
         let node = self
             .registry

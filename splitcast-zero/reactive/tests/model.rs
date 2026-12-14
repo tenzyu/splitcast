@@ -87,14 +87,14 @@ impl Resource for Mutable {
     type Props = u32;
     type Inputs = ();
     fn mount(p: &u32, _: &(), _: &Access<'_>) -> Result<Self> { Ok(Self(*p)) }
-    fn change(old: &u32, new: &u32) -> Change {
-        if old / 10 == new / 10 { Change::Update } else { Change::Replace }
-    }
-    fn update(&mut self, p: &u32, _: &(), _: &Access<'_>) -> Result<()> {
-        self.0 = *p;
-        note('u', "mutable");
-        Ok(())
-    }
+    const UPDATE: Option<Update<Self>> = Some(Update {
+        accepts: |old, new| old / 10 == new / 10,
+        apply: |this, p, _, _| {
+            this.0 = *p;
+            note('u', "mutable");
+            Ok(())
+        },
+    });
     fn observe(&self, _: &u32, _: &(), _: &Access<'_>) -> Result<Health> {
         note('o', "mutable");
         Ok(Health::Current)

@@ -19,9 +19,17 @@ impl SenderSpec {
 }
 
 pub struct ManagedSender {
-    pub(super) live: RefCell<Live>,
+    live: RefCell<Live>,
     pcm: Option<Transfer<Pcm>>,
-
+}
+impl ManagedSender {
+    pub(super) fn drive(&self, p: &super::StreamSpec, source: &VideoSource, epoch: &AuthorizedEpoch,
+        journal: &JournalWriter, a: &Access<'_>) -> HostResult<()> {
+        let mut live = self.live.try_borrow_mut().map_err(|_| Error::new("sender already driving"))?;
+        let mut journal = journal.active()?;
+        host(live.drive(p.mode, p.profile, p.seconds, p.stop, &p.report, source,
+            &mut journal, epoch.epoch()?, || Ok(a.check_dependencies()?)))
+    }
 }
 impl Resource for ManagedSender {
     type Props = SenderSpec;
@@ -61,8 +69,8 @@ pub struct Pcm {
 }
 impl AffineResource for ManagedSender {
     type Payload = Pcm;
-    fn transfer(&self) -> &Transfer<Pcm> {
-        self.pcm.as_ref().expect("PCM capability is published only after readiness")
+    fn transfer(&self) -> HostResult<&Transfer<Pcm>> {
+        self.pcm.as_ref().ok_or_else(|| Error::new("PCM producer unpublished"))
     }
 }
 impl splitcast_zero_audio::PcmSource for ManagedSender { type Sink = Pcm; }

@@ -6,7 +6,7 @@ use splitcast_zero_flestr::components::{
 };
 use splitcast_zero_reactive::Result as HostResult;
 use splitcast_zero_reactive::{
-    Access, App, Consume, Error, Readiness, Ref, Resource, Retirement, State, Status, Task,
+    Access, App, Consume, Error, Readiness, Ref, Resource, Retirement, State, Status, Task, AffineResource, Transfer, Watch,
 };
 use splitcast_zero_transport::components::RecorderSpec;
 use std::cell::{Cell, RefCell};
@@ -141,16 +141,28 @@ probe!(
     Stream,
     StreamSpec,
     (
-        Ref<A>,
-        Option<Ref<O>>,
-        Option<Ref<R>>,
-        Ref<L>,
+        Watch<A>,
+        Option<Watch<O>>,
+        Option<Watch<R>>,
+        Watch<L>,
         Ref<T>,
         Ref<V>,
         Ref<E>,
         Ref<J>
     )
 );
+impl AffineResource for L {
+    type Payload = ();
+    fn transfer(&self) -> HostResult<&Transfer<()>> {
+        Err(Error::new("trace-only mock has no payload"))
+    }
+}
+impl AffineResource for T {
+    type Payload = ();
+    fn transfer(&self) -> HostResult<&Transfer<()>> {
+        Err(Error::new("trace-only mock has no payload"))
+    }
+}
 impl Task for W {
     type Output = ();
     fn run(&mut self, _: &StreamSpec, _: &Self::Inputs, a: &Access<'_>) -> HostResult<()> {
@@ -520,4 +532,33 @@ fn local_obs_uses_only_the_common_capture_graph() -> HostResult<()> {
         assert_eq!(retired, expected);
     }
     Ok(())
+}
+
+#[test]
+fn foreground_admits_only_after_success_and_retires_every_acquisition() {
+    for failure in std::iter::once(None).chain(ALL.into_iter().map(Some)) {
+        reset();
+        FAIL.with(|f| f.set(failure));
+        let (request, permit) = Request::prepare(facts(Mode::Remote, true).config, Stop(&STOP));
+        let mut ready = false;
+        let (result, retired) = foreground(
+            &request.report,
+            permit,
+            &request.revocation,
+            |scope| desired::<Mock>(scope, &request),
+            || {
+                assert!(!request.report.closing().draining());
+                ready = true;
+            },
+        );
+        assert_eq!(ready, failure.is_none());
+        assert_eq!(result.is_ok(), ready);
+        assert_eq!(request.report.closing().draining(), ready);
+        assert!(retired, "{failure:?}");
+        let events = trace();
+        for role in ALL {
+            let count = |event| events.iter().filter(|&&e| e == event).count();
+            assert_eq!(count(Event::Mount(role)), count(Event::Retire(role)));
+        }
+    }
 }

@@ -36,10 +36,10 @@ impl<S: PcmSource> Resource for AudioTap<S> {
     fn retire(&mut self, report: &Report, _: &Self::Inputs, _: &Access<'_>) -> HostResult<Retirement> {
         // Both abort and graceful drain must prove child exit AND worker join.
         let result = self.audio.get_mut().finish().inspect_err(|_| {
-            report.graceful.set(false);
+            report.closing().abort();
             report.session.borrow_mut().completion.audio_capture = Proof::Failed;
         })?;
-        if report.graceful.get() {
+        if report.closing().draining() {
             match result {
                 Ok(summary) => {
                     let mut s = report.session.borrow_mut();
@@ -48,8 +48,7 @@ impl<S: PcmSource> Resource for AudioTap<S> {
                 }
                 Err(e) => {
                     report.session.borrow_mut().completion.audio_capture = Proof::Failed;
-                    report.fail("media", e);
-                    report.graceful.set(false);
+                    report.abort_media(e);
                 }
             }
         }

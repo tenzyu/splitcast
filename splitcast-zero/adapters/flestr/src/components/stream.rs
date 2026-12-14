@@ -1,9 +1,9 @@
 use splitcast_zero_capture_control::{AuthorizedEpoch, Stop};
-use splitcast_zero_evidence::{Profile, Report, host, HostResult};
+use splitcast_zero_evidence::{Profile, Report, HostResult};
 use splitcast_zero_transport::components::{Mode, RawRecording};
 use splitcast_zero_audio::AudioTap;
 use super::{evidence::JournalWriter, sender::ManagedSender, link::Link, video::VideoSource};
-use splitcast_zero_reactive::{Access, Ref, Resource, Retirement, Task};
+use splitcast_zero_reactive::{Access, Ref, Resource, Retirement, Task, Watch};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct StreamSpec {
@@ -18,7 +18,7 @@ pub struct Stream<P: Resource>(std::marker::PhantomData<fn() -> P>);
 impl<P: Resource> Resource for Stream<P> {
     type Props = StreamSpec;
     type Inputs = (
-        Ref<AudioTap<ManagedSender>>, Option<Ref<P>>, Option<Ref<RawRecording>>, Ref<Link>,
+        Watch<AudioTap<ManagedSender>>, Option<Watch<P>>, Option<Watch<RawRecording>>, Watch<Link>,
         Ref<ManagedSender>, Ref<VideoSource>, Ref<AuthorizedEpoch>, Ref<JournalWriter>,
     );
 
@@ -32,12 +32,6 @@ impl<P: Resource> Task for Stream<P> {
     type Output = ();
     fn run(&mut self, p: &StreamSpec, (_, _, _, _, sender, source, epoch, journal): &Self::Inputs,
         a: &Access<'_>) -> HostResult<()> {
-        let mut live = a.get(sender)?.live.borrow_mut();
-        let mut journal = a.get(journal)?.active()?;
-        let source = a.get(source)?;
-        let epoch = a.get(epoch)?.epoch()?;
-        host(live.drive(p.mode, p.profile, p.seconds, p.stop, &p.report, source,
-            &mut journal,
-            epoch, || Ok(a.check_dependencies()?)))
+        a.get(sender)?.drive(p, a.get(source)?, a.get(epoch)?, a.get(journal)?, a)
     }
 }

@@ -1,5 +1,5 @@
 //! Immutable declarations, graph validation and dependency ordering.
-use crate::{Error, Result, Access, Change, Dependency, Key, Resource, Handover, ExclusiveKey};
+use crate::{Error, Result, Access, Dependency, Key, Resource, Handover, ExclusiveKey};
 use crate::resource::{Callback, Edge, Mounted, Binding, Registry};
 use crate::model::{Intent, Phase};
 use std::{any::{Any, TypeId}, collections::{BTreeMap, BTreeSet}, rc::Rc};
@@ -45,9 +45,9 @@ impl<R: Resource> Declaration for Spec<R> {
         }
         let previous = old.spec.props().downcast_ref::<R::Props>().expect("internal type invariant");
         if previous == &self.props { Intent::Keep } else if !old.phase.published() { Intent::Replace } else {
-            match R::change(previous, &self.props) {
-                Change::Update => Intent::Update, Change::Replace => Intent::Replace,
-            }
+            if R::UPDATE.is_some_and(|update| (update.accepts)(previous, &self.props)) {
+                Intent::Update
+            } else { Intent::Replace }
         }
     }
     fn exclusive(&self) -> Option<ExclusiveKey> { self.exclusive }
@@ -58,12 +58,12 @@ impl<R: Resource> Declaration for Spec<R> {
     fn mount(self: Rc<Self>, key: Key, graph: &Registry, deps: &[Binding], retire_after: &[OrderRef]) -> Result<Mounted> {
         let retire_after = retire_after.to_vec();
         let host = R::mount(&self.props, &self.inputs, &Access { registry: graph, allowed: deps, callback: Callback::Mount })?;
-        Ok(Mounted { key, spec: self, deps: vec![],
+        Ok(Mounted { key, spec: self, deps: vec![], readers: Default::default(),
             host: Box::new(host), phase: Phase::acquired(), generation: 0, revision: 0, claimed: false, invoked: false, retire_after, operation: None, policy: Handover::Exclusive })
     }
     fn update(self: Rc<Self>, old: &mut Mounted, graph: &Registry) -> Result<()> {
         let host = old.host.any_mut().downcast_mut::<R>().expect("internal type invariant");
-        R::update(host, &self.props, &self.inputs, &Access { registry: graph, allowed: &old.deps, callback: Callback::Live })?;
+        (R::UPDATE.expect("update intent requires a writer").apply)(host, &self.props, &self.inputs, &Access { registry: graph, allowed: &old.deps, callback: Callback::Live })?;
         old.spec = self;
         Ok(())
     }

@@ -41,9 +41,9 @@ impl Resource for JournalWriter {
         let Writer::Closing(writer) = state else {
             return Err(splitcast_zero_evidence::host_error("missing journal owner"));
         };
-        let ok = p.report.media_ok() && p.report.graceful.get();
+        let ok = p.report.closing().can_seal();
         if let Err(e) = writer.finish(ok, Duration::from_secs(5))? {
-            p.report.fail("journal", e);
+            p.report.journal_failed(e);
         }
         *state = Writer::Closed;
         p.report.journal_retired.set(true);

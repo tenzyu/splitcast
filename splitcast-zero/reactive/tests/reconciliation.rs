@@ -20,12 +20,12 @@ impl Resource for Base {
     fn mount(p: &Settings, _: &(), _: &Access<'_>) -> Result<Self> {
         note("base mount"); Ok(Self { id: id(), rate: p.rate })
     }
-    fn change(old: &Settings, new: &Settings) -> Change {
-        if old.device != new.device { Change::Replace } else { Change::Update }
-    }
-    fn update(&mut self, p: &Settings, _: &(), _: &Access<'_>) -> Result<()> {
-        note("base update"); self.rate = p.rate; Ok(())
-    }
+    const UPDATE: Option<Update<Self>> = Some(Update {
+        accepts: |old, new| old.device == new.device,
+        apply: |this, p, _, _| {
+            note("base update"); this.rate = p.rate; Ok(())
+        },
+    });
     fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> Result<Retirement> {
         note("base retire"); Ok(Retirement::Ready)
     }
@@ -274,8 +274,10 @@ impl Resource for Bad {
     type Props = bool;
     type Inputs = ();
     fn mount(_: &bool, _: &(), _: &Access<'_>) -> Result<Self> { note("bad mount"); Ok(Self) }
-    fn change(_: &bool, _: &bool) -> Change { Change::Update }
-    fn update(&mut self, _: &bool, _: &(), _: &Access<'_>) -> Result<()> { Err(Error::new("partial update")) }
+    const UPDATE: Option<Update<Self>> = Some(Update {
+        accepts: |_, _| true,
+        apply: |_, _, _, _| { Err(Error::new("partial update")) },
+    });
     fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> Result<Retirement> { note("bad retire"); Ok(Retirement::Ready) }
 }
 #[test]
@@ -544,7 +546,7 @@ impl Resource for Payload {
 }
 impl AffineResource for Payload {
     type Payload = u32;
-    fn transfer(&self) -> &Transfer<u32> { &self.payload }
+    fn transfer(&self) -> Result<&Transfer<u32>> { Ok(&self.payload) }
 }
 struct Consumer(u32);
 impl Resource for Consumer {
@@ -633,5 +635,46 @@ fn exhaust_affine_generation_transitions() -> Result<()> {
         app.shutdown()?;
         assert_eq!(app.runtime().mounted_len(), 0);
     }
+    Ok(())
+}
+
+struct Monitor;
+impl Resource for Monitor {
+    // The identity is deliberately smuggled in through props.
+    type Props = Ref<Base>;
+    type Inputs = (Watch<Base>, Watch<Base>);
+    fn mount(key: &Self::Props, _: &Self::Inputs, a: &Access<'_>) -> Result<Self> {
+        assert!(a.get(key).is_err());
+        a.check_dependencies()?;
+        note("watch");
+        Ok(Self)
+    }
+    fn retire(&mut self, key: &Self::Props, _: &Self::Inputs, a: &Access<'_>) -> Result<Retirement> {
+        assert!(a.get(key).is_err());
+        if BLOCK.with(Cell::get) { return Ok(Retirement::Pending); }
+        note("unwatch");
+        Ok(Retirement::Ready)
+    }
+}
+
+#[test]
+fn monitoring_pins_revision_without_borrow_authority() -> Result<()> {
+    let rate = State::new(60);
+    let mut app = App::new(|s| {
+        let props = Settings { device: 1, rate: s.read(&rate) };
+        let base = s.resource::<Base>("base", props, ())?;
+        let watch = Watch::new(base.clone());
+        s.resource::<Monitor>("monitor", base, (watch.clone(), watch))
+    });
+    assert_eq!(app.flush()?, Status::Stable);
+    assert_eq!(trace(), ["base mount", "watch"]);
+    BLOCK.with(|b| b.set(true));
+    assert!(matches!(app.set(&rate, 120)?, Status::Pending(_)));
+    assert!(trace().is_empty());
+    BLOCK.with(|b| b.set(false));
+    assert_eq!(app.flush()?, Status::Stable);
+    assert_eq!(trace(), ["unwatch", "base update", "watch"]);
+    assert_eq!(app.shutdown()?, Status::Stable);
+    assert_eq!(trace(), ["unwatch", "base retire", "base drop"]);
     Ok(())
 }

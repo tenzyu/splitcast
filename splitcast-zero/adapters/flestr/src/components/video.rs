@@ -35,8 +35,8 @@ impl Resource for VideoSource {
         Ok(Self { source: RefCell::new(Some(source)), timing })
     }
     fn retire(&mut self, (_, report): &Self::Props, (_, epoch, _): &Self::Inputs, a: &Access<'_>) -> HostResult<Retirement> {
-        if report.graceful.get() && !a.get(epoch)?.epoch()?.is_current() {
-            report.fail("media", "source epoch changed before final retirement");
+        if report.closing().draining() && !a.get(epoch)?.epoch()?.is_current() {
+            report.media_failed("source epoch changed before final retirement");
         }
         if self.source.get_mut().as_ref().is_some_and(|source| !source.pool_released()) {
             report.session.borrow_mut().completion.gpu_pool = Proof::Failed;

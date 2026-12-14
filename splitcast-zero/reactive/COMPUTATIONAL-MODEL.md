@@ -73,10 +73,41 @@ containment. At most two callable generations of one logical key coexist.
 A non-callable unknown-ownership tombstone also prevents acquiring another
 generation of that logical key; it is not reusable capacity.
 
-Strict Ref requires the producer's current revision; Identity preserves
-the consumer across a producer update; Consume reserves one affine payload
-per producer generation. All three protect the bound producer until
-retirement of the consumer is certified. ExclusiveKey identifies a native
+## Contract changes since 1d1e7a1
+
+| Input | Pins owner | Pins revision | Host borrow through Access | Payload claim |
+| --- | --- | --- | --- | --- |
+| Ref | yes | yes | yes | no |
+| Watch | yes | yes | no | no |
+| Identity | yes | no | yes | no |
+| Consume | yes | no | yes | mount only, affine producer |
+
+Access checks the actual binding even if props carry the same reference.
+Grants combine when a host has several inputs for one producer. The App
+owner remains trusted. Temporal order provides no access. Stream watches
+audio, output, recording and link while borrowing only its working inputs.
+An in-place change requires the acceptance predicate and writer in the
+same Update value. Equality, input identity and publication are checked
+first. A failed writer still requires physical compensation.
+
+For each physical producer, count incoming bindings by revision sensitivity,
+including duplicates. Acquisition links them once and terminal removal
+unlinks them once. Callback extraction, revocation and pending completion
+preserve them. A destructor panic transfers protection to the fault record.
+Debug builds compare both counts with an independent scan before draining.
+Fault masks may contain tombstones, so shutdown enumerates actual owners.
+A fresh mount prefix inherits acyclicity from graph validation. Mixed epochs
+still check prospective cycles. Temporal predecessors are indexed by key
+across generations and delay selected successors while pending in this wave.
+
+Both foreground products use one acquisition and shutdown policy. Only a
+successful task return consumes the single-use DrainPermit. Loss can forbid
+sealing while permitting independent cleanup. Fatal failure aborts the drain.
+Optional output failures remain local. Editing diagnostic receipts cannot
+authorize a drain. Native callbacks, scheduling and physical release proofs
+remain host responsibilities.
+
+ExclusiveKey identifies a native
 exclusion class independent of logical key; live owners and unknown claims
 both block another acquisition in that class. It is local to an App, not a
 system-wide lock or a replacement for the R10 broker.

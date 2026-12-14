@@ -14,6 +14,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
+#[derive(Clone, Copy)]
+enum Admission {
+    Fresh,
+    Mixed,
+    Candidate,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
     Stable,
@@ -273,14 +280,17 @@ impl Runtime {
         &self,
         extra: Option<(u64, &Key, &[Binding], &[OrderRef])>,
     ) -> BTreeMap<u64, Vec<u64>> {
-        let mut edges: BTreeMap<_, Vec<_>> = self
-            .registry
-            .owners
-            .keys()
-            .map(|id| (*id, vec![]))
-            .collect();
-        if let Some((id, _, _, _)) = extra {
+        // A temporal predicate applies to every physical generation of its
+        // logical predecessor, including a prospective handover candidate.
+        let mut by_key = BTreeSet::new();
+        let mut edges = BTreeMap::new();
+        for (&id, node) in &self.registry.owners {
             edges.insert(id, vec![]);
+            by_key.insert((&node.key, id));
+        }
+        if let Some((id, key, _, _)) = extra {
+            edges.insert(id, vec![]);
+            by_key.insert((key, id));
         }
         let mut add = |id: u64, deps: &[Binding], after: &[OrderRef]| {
             for b in deps {
@@ -288,17 +298,10 @@ impl Runtime {
                     predecessors.push(id);
                 }
             }
-            let before = self
-                .registry
-                .owners
-                .iter()
-                .filter(|(_, n)| after.iter().any(|d| d.key == n.key))
-                .map(|(i, _)| *i);
-            edges.get_mut(&id).unwrap().extend(before);
-            if let Some((extra_id, key, _, _)) = extra {
-                if after.iter().any(|d| &d.key == key) {
-                    edges.get_mut(&id).unwrap().push(extra_id);
-                }
+            let predecessors = edges.get_mut(&id).expect("registered owner");
+            for order in after {
+                let matching = by_key.range((&order.key, 0)..=(&order.key, u64::MAX));
+                predecessors.extend(matching.map(|&(_, generation)| generation));
             }
         };
         for (id, n) in &self.registry.owners {
@@ -315,7 +318,7 @@ impl Runtime {
         graph: &Graph,
         key: &Key,
         policy: Handover,
-        candidate: bool,
+        admission: Admission,
     ) -> Result<Option<u64>> {
         let spec = &graph.nodes[key];
         let exclusive = spec.exclusive();
@@ -338,12 +341,13 @@ impl Runtime {
             .ok_or_else(|| Error::new("generation identity exhausted"))?;
         // The union of two valid desired orders need not be valid. Reject
         // a prospective mixed-generation retirement cycle BEFORE effects.
-        if !graph.retire_after(key).is_empty()
-            || self
-                .registry
-                .owners
-                .values()
-                .any(|n| !n.retire_after.is_empty())
+        if !matches!(admission, Admission::Fresh)
+            && (!graph.retire_after(key).is_empty()
+                || self
+                    .registry
+                    .owners
+                    .values()
+                    .any(|n| !n.retire_after.is_empty()))
         {
             if topo(self.retirement_graph(Some((id, key, &bindings, graph.retire_after(key)))))
                 .is_err()
@@ -378,13 +382,8 @@ impl Runtime {
                 node.generation = id;
                 node.deps = bindings;
                 node.policy = policy;
-                self.registry.owners.insert(id, node);
-                let index = if candidate {
-                    &mut self.registry.candidates
-                } else {
-                    &mut self.registry.primary
-                };
-                index.insert(key.clone(), id);
+                self.registry
+                    .link(node, matches!(admission, Admission::Candidate));
                 self.events.push(Event::Mount(key.clone()));
                 Ok(Some(id))
             }
@@ -587,50 +586,44 @@ impl Runtime {
     }
 
     fn drain(&mut self, remove: &BTreeSet<u64>, explicit: bool) -> Result<()> {
+        #[cfg(debug_assertions)]
+        self.registry.check_readers();
         if remove.is_empty() {
             return Ok(());
         }
-        let order = if self
+        let temporal = self
             .registry
             .owners
             .values()
-            .all(|n| n.retire_after.is_empty())
-        {
-            self.registry
-                .owners
-                .keys()
-                .rev()
-                .copied()
-                .collect::<Vec<_>>()
-        } else {
+            .any(|n| !n.retire_after.is_empty());
+        let order = if temporal {
             topo(self.retirement_graph(None))?
+        } else {
+            remove.iter().rev().copied().collect()
         };
+        // Every temporal predecessor was already visited. A surviving
+        // predecessor only delays a successor selected in this same wave.
+        let mut pending = BTreeSet::new();
         for id in order {
-            if !remove.contains(&id) {
+            if temporal && !remove.contains(&id) {
                 continue;
             }
             let node = &self.registry.owners[&id];
-            if !explicit && node.phase == Phase::Uncertain {
-                continue;
-            }
-            if self.protected(id)
-                || self
-                    .registry
-                    .owners
-                    .values()
-                    .any(|n| n.deps.iter().any(|b| b.generation == id))
-                || node.retire_after.iter().any(|d| {
-                    self.unknown_at(&d.key)
-                        || self
-                            .registry
-                            .owners
-                            .iter()
-                            .any(|(i, n)| remove.contains(i) && n.key == d.key)
-                })
+            if (explicit || node.phase != Phase::Uncertain)
+                && !self.protected(id)
+                && !node.readers.pins_owner()
+                && !node
+                    .retire_after
+                    .iter()
+                    .any(|d| self.unknown_at(&d.key) || pending.contains(&d.key))
             {
-                continue;
+                self.retire(id)?;
             }
-            self.retire(id)?;
+            if temporal {
+                if let Some(node) = self.registry.owners.get(&id) {
+                    pending.insert(node.key.clone());
+                }
+            }
         }
         Ok(())
     }
@@ -674,7 +667,7 @@ impl Runtime {
                             .is_some_and(|n| n.phase.retiring())
                         || match changes.get(&b.dependency.key) {
                             None | Some(Intent::Keep) => false,
-                            Some(Intent::Update) => b.dependency.edge == Edge::Strict,
+                            Some(Intent::Update) => b.dependency.edge.pins_revision(),
                             _ => true,
                         }
                 }) {
@@ -799,7 +792,7 @@ impl Runtime {
                 waiting.insert(key.clone());
                 continue;
             }
-            if let Some(id) = self.acquire(graph, key, policy, true)? {
+            if let Some(id) = self.acquire(graph, key, policy, Admission::Candidate)? {
                 self.prepare(id)?;
                 if self.publish(id) {
                     continue;
@@ -919,6 +912,13 @@ impl Runtime {
             && self.registry.hidden.is_empty()
             && self.registry.owners.len() == self.registry.primary.len()
             && self.faults.is_empty();
+        // With no previous owners, each prefix is a subgraph of the
+        // already validated desired DAG. Only mixed epochs need rechecking.
+        let admission = if self.registry.owners.is_empty() {
+            Admission::Fresh
+        } else {
+            Admission::Mixed
+        };
         let mut blocked = waiting;
         let mut pending = None;
         for key in desired_order {
@@ -948,13 +948,7 @@ impl Runtime {
                     continue;
                 }
                 if intent == Intent::Update && node.phase.published() {
-                    if self.protected(id)
-                        || self.registry.owners.values().any(|n| {
-                            n.deps
-                                .iter()
-                                .any(|b| b.generation == id && b.dependency.edge == Edge::Strict)
-                        })
-                    {
+                    if self.protected(id) || node.readers.pins_revision() {
                         blocked.insert(key.clone());
                         pending.get_or_insert_with(|| key.clone());
                         continue;
@@ -993,7 +987,7 @@ impl Runtime {
                     pending.get_or_insert_with(|| key.clone());
                     continue;
                 }
-                if let Some(id) = self.acquire(graph, key, Handover::Exclusive, false)? {
+                if let Some(id) = self.acquire(graph, key, Handover::Exclusive, admission)? {
                     self.prepare(id)?;
                     self.publish(id);
                     self.stale.remove(key);
@@ -1103,11 +1097,11 @@ impl Runtime {
     pub fn shutdown(&mut self) -> Result<Status> {
         self.events.clear();
         self.readiness_only = false;
-        let remove = self.registry.owners.keys().copied().collect();
-        self.registry.hidden = remove;
+        // A fault mask can include tombstones after a completion. Only
+        // physical owners (including shadows and candidates) can retire.
+        let remove: BTreeSet<_> = self.registry.owners.keys().copied().collect();
+        self.registry.hidden = remove.clone();
         self.mask_faults();
-        // Shut down every owner, including retired shadows and candidates.
-        let remove = self.registry.hidden.clone();
         self.drain(&remove, true)?;
         self.faults
             .retain(|id, f| f.unknown_owner || self.registry.owners.contains_key(id));

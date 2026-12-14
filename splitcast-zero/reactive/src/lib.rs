@@ -14,7 +14,7 @@ pub use app::{App, Component, Scope, State};
 pub use desired::{Desired, Slot, Node, ResolveInputs, Consumed, Identified};
 pub use reconcile::{Runtime, Status, Event, Stamp};
 pub use model::{Handover, Operation, OperationKind, Completion};
-pub use resource::{Access, AffineResource, Change, Consume, Dependency, ExclusiveKey, Health, Identity,
+pub use resource::{Access, AffineResource, Update, Watch, Consume, Dependency, ExclusiveKey, Health, Identity,
     Inputs, Key, Readiness, Ref, Resource, Retirement, Task, Transfer};
 
 pub use retained::{CommitError, Replacement, Retained};

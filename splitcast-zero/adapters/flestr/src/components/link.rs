@@ -64,8 +64,8 @@ pub struct Link {
 }
 impl AffineResource for Link {
     type Payload = (Driver, PeerKeys);
-    fn transfer(&self) -> &Transfer<Self::Payload> {
-        &self.sender
+    fn transfer(&self) -> HostResult<&Transfer<Self::Payload>> {
+        Ok(&self.sender)
     }
 }
 pub(super) struct LinkInner {
@@ -151,7 +151,8 @@ impl Resource for Link {
     }
     fn retire(&mut self, p: &LinkSpec, _: &Self::Inputs, _: &Access<'_>) -> HostResult<Retirement> {
         let inner = self.inner.get_mut();
-        if p.report.graceful.get() {
+        let mut remote_exited = false;
+        if p.report.closing().draining() {
             let result = (|| -> Result<()> {
                 if let Some(rx) = &inner.rx {
                     let report = rx
@@ -194,32 +195,32 @@ impl Resource for Link {
                         Proof::Unknown
                     };
                     result?;
+                    remote_exited = true;
                     println!("ICE_RECEIVED unobservable_on_sender=true");
                 }
                 Ok(())
             })();
             if let Err(e) = result {
-                p.report.fail("media", e);
                 // A failed remote close does not certify remote retirement.
                 if p.mode == Mode::Remote {
-                    inner.request_abort();
+                    p.report.media_failed(e);
                 } else {
-                    p.report.graceful.set(false);
+                    p.report.abort_media(e);
                 }
             }
         }
-        if !p.report.graceful.get() || !p.report.media_ok() {
+        if !p.report.closing().can_seal() {
             inner.request_abort();
             if let Some(rx) = &inner.rx {
                 match rx.abort().wait_timeout(Duration::from_secs(6)) {
                     None => return Err(Error::new("receiver worker join unconfirmed")),
-                    Some(Err(e)) => p.report.fail("media", e),
+                    Some(Err(e)) => p.report.media_failed(e),
                     Some(Ok(_)) => {}
                 }
             }
             if let Some(r) = &mut inner.remote_receiver {
                 host(r.abort_and_wait())?;
-                if p.report.session.borrow().completion.receiver_exit != Proof::Verified {
+                if !remote_exited {
                     return Err(Error::new(
                         "remote receiver retirement unconfirmed; local SSH exit is not a remote receipt",
                     ));

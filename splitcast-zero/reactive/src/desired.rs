@@ -1,5 +1,5 @@
 //! Pure desired-state values. No renderer, scheduler or native operation here.
-use crate::{App, Consume, Identity, Inputs, Key, Ref,
+use crate::{AffineResource, Watch, App, Consume, Identity, Inputs, Key, Ref,
     Resource, Result, Scope, Task};
 use crate::graph::{Lifecycle, OrderRef};
 use std::{any::TypeId, marker::PhantomData, rc::Rc};
@@ -12,14 +12,18 @@ impl<R: Resource> Clone for Slot<R> { fn clone(&self) -> Self { *self } }
 impl<R: Resource> Slot<R> {
     pub const fn new(name: &'static str) -> Self { Self { name, marker: PhantomData } }
     pub fn when(self, enabled: bool) -> Option<Self> { enabled.then_some(self) }
-    pub fn consume(self) -> Consumed<R> { Consumed(self) }
+    /// ```compile_fail
+    /// use splitcast_zero_reactive::{Slot, Resource};
+    /// fn reserve<R: Resource>(slot: Slot<R>) { slot.consume(); }
+    /// ```
+    pub fn consume(self) -> Consumed<R> where R: AffineResource { Consumed(self) }
     pub fn identity(self) -> Identified<R> { Identified(self) }
     pub fn with<I: ResolveInputs<Resolved = R::Inputs>>(self, props: &R::Props, inputs: I) -> Node<R,I> {
         Node { slot: self, props: props.clone(), inputs, start: vec![], retire: vec![] }
     }
     fn order_ref(self) -> OrderSlot { OrderSlot { name: self.name, kind: TypeId::of::<R>() } }
 }
-pub struct Consumed<R: Resource>(Slot<R>);
+pub struct Consumed<R: AffineResource>(Slot<R>);
 pub struct Identified<R: Resource>(Slot<R>);
 
 /// Resolve symbolic inputs within the current component's identity scope.
@@ -36,7 +40,7 @@ impl<R: Resource> ResolveInputs for Slot<R> {
     type Resolved = Ref<R>;
     fn resolve(self, scope: &Scope<'_>) -> Result<Self::Resolved> { scope.reference(self.name) }
 }
-impl<R: Resource> ResolveInputs for Consumed<R> {
+impl<R: AffineResource> ResolveInputs for Consumed<R> {
     type Resolved = Consume<R>;
     fn resolve(self, scope: &Scope<'_>) -> Result<Self::Resolved> { Ok(Consume::new(self.0.resolve(scope)?)) }
 }
@@ -48,7 +52,11 @@ impl<R: Resource> ResolveInputs for Ref<R> {
     type Resolved = Self;
     fn resolve(self, _: &Scope<'_>) -> Result<Self> { Ok(self) }
 }
-impl<R: Resource> ResolveInputs for Consume<R> {
+impl<R: AffineResource> ResolveInputs for Consume<R> {
+    type Resolved = Self;
+    fn resolve(self, _: &Scope<'_>) -> Result<Self> { Ok(self) }
+}
+impl<R: Resource> ResolveInputs for Watch<R> {
     type Resolved = Self;
     fn resolve(self, _: &Scope<'_>) -> Result<Self> { Ok(self) }
 }

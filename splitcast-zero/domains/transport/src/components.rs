@@ -112,13 +112,13 @@ impl Resource for RawRecording {
         _: &Access<'_>,
     ) -> HostResult<Retirement> {
         if let Some(r) = self.inner.get_mut().as_mut() {
-            if p.report.graceful.get() {
+            if p.report.closing().draining() {
                 match r.finish() {
                     Ok(()) => {
                         p.report.session.borrow_mut().completion.recorder_flush = Proof::Verified;
                         return Ok(Retirement::Ready);
                     }
-                    Err(e) => p.report.fail("media", e),
+                    Err(e) => p.report.media_failed(e),
                 }
             }
             r.request_abort();

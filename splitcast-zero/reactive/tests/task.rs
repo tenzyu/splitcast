@@ -99,8 +99,10 @@ impl Resource for Mutable {
     type Props = u32;
     type Inputs = ();
     fn mount(_: &u32, _: &(), _: &Access<'_>) -> Result<Self> { Ok(Self) }
-    fn change(_: &u32, _: &u32) -> Change { Change::Update }
-    fn update(&mut self, _: &u32, _: &(), _: &Access<'_>) -> Result<()> { Ok(()) }
+    const UPDATE: Option<Update<Self>> = Some(Update {
+        accepts: |_, _| true,
+        apply: |_, _, _, _| { Ok(()) },
+    });
     fn retire(&mut self, props: &u32, _: &(), _: &Access<'_>) -> Result<Retirement> {
         assert_eq!(*props, 7, "retire receives the committed updated props");
         Ok(Retirement::Ready)

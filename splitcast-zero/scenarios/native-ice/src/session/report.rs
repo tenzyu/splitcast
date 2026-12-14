@@ -8,7 +8,7 @@ pub(super) fn capture_receipt(report: &Report, authority: &splitcast_zero_captur
     let receipt = authority.receipt();
     report.session.borrow_mut().completion.authorization_released =
         if receipt.released { Proof::Verified } else { Proof::Unknown };
-    if let Some(failure) = receipt.failure { report.fail("authorization", failure); }
+    if let Some(failure) = receipt.failure { report.authorization_failed(failure); }
 }
 
 pub(super) fn finish(report: &Report, config: super::config::Config, stop: super::config::Stop,
@@ -31,7 +31,7 @@ pub(super) fn finish(report: &Report, config: super::config::Config, stop: super
         bundle::collect(&ssh, &run_id, dir.parent().context("run directory missing")?,
             report.media_ok() && report.auth_ok(), output.production(), seconds).map(Some)
     } else { Ok(None) };
-    if let Err(e) = &collected { report.fail("remote_evidence", format!("{e:#}")); }
+    if let Err(e) = &collected { report.remote_evidence_failed(format!("{e:#}")); }
     if let Ok(Some(remote)) = &collected {
         let mut s = report.session.borrow_mut();
         if s.completion.receiver_exit == Proof::Verified {
@@ -44,7 +44,7 @@ pub(super) fn finish(report: &Report, config: super::config::Config, stop: super
         }
     }
     let media_ok = report.media_ok() && report.auth_ok() && collected.is_ok();
-    let evidence_ok = report.journal_retired.get() && !report.failures.borrow().contains_key("journal");
+    let evidence_ok = report.journal_retired.get() && !report.failures().contains_key("journal");
     let mut status = report.session.borrow_mut().terminal(evidence_ok, media_ok, &run_id);
     status["profile"] = serde_json::json!(profile.name());
     if !profile.detailed() {
@@ -57,13 +57,14 @@ pub(super) fn finish(report: &Report, config: super::config::Config, stop: super
             status["production_performance_gate"] = remote["production"]["performance_gate"].clone();
         }
     }
+    let failures = report.failures();
     status["failures"] = serde_json::json!({
-        "media": report.failures.borrow().get("media"),
-        "authorization": report.failures.borrow().get("authorization"),
-        "journal": report.failures.borrow().get("journal"),
-        "remote_evidence": report.failures.borrow().get("remote_evidence"),
-        "runtime": report.failures.borrow().get("runtime"),
-        "production": report.failures.borrow().get("production"),
+        "media": failures.get("media"),
+        "authorization": failures.get("authorization"),
+        "journal": failures.get("journal"),
+        "remote_evidence": failures.get("remote_evidence"),
+        "runtime": failures.get("runtime"),
+        "production": failures.get("production"),
     });
     splitcast_zero_evidence::write_status(&dir, &status)?;
     println!("ZC_SESSION_STATUS {status}");

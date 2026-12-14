@@ -3,7 +3,7 @@
 use super::{JournalSpec, LinkSpec, SenderSpec, StreamSpec};
 use splitcast_zero_capture_control::{Revocation, Stop};
 use splitcast_zero_evidence::{Profile, Report};
-use splitcast_zero_reactive::{Component, Consume, Ref, Resource, Result, Scope, Task};
+use splitcast_zero_reactive::{AffineResource, Component, Consume, Watch, Ref, Resource, Result, Scope, Task};
 use splitcast_zero_transport::components::{EvidencePeer, Mode, RecorderSpec};
 use std::marker::PhantomData;
 
@@ -21,10 +21,10 @@ pub trait PipelineHosts: 'static {
             Props = (Profile, Report),
             Inputs = (Ref<Self::Display>, Ref<Self::Epoch>, Ref<Self::Pool>),
         >;
-    type Link: Resource<Props = LinkSpec, Inputs = (Option<Ref<Self::Peer>>, Ref<Self::Run>)>;
+    type Link: AffineResource<Props = LinkSpec, Inputs = (Option<Ref<Self::Peer>>, Ref<Self::Run>)>;
     type Recorder: Resource<Props = RecorderSpec, Inputs = (Ref<Self::Peer>, Ref<Self::Run>)>;
     type Production: Resource;
-    type Sender: Resource<
+    type Sender: AffineResource<
             Props = SenderSpec,
             Inputs = (
                 Ref<Self::Source>,
@@ -38,10 +38,10 @@ pub trait PipelineHosts: 'static {
             Props = StreamSpec,
             Output = (),
             Inputs = (
-                Ref<Self::Audio>,
-                Option<Ref<Self::Production>>,
-                Option<Ref<Self::Recorder>>,
-                Ref<Self::Link>,
+                Watch<Self::Audio>,
+                Option<Watch<Self::Production>>,
+                Option<Watch<Self::Recorder>>,
+                Watch<Self::Link>,
                 Ref<Self::Sender>,
                 Ref<Self::Source>,
                 Ref<Self::Epoch>,
@@ -169,7 +169,8 @@ impl<B: PipelineHosts> Component for AuditedPipeline<B> {
                 report: p.report,
             },
             (
-                audio, production, recorder, link, sender, source, epoch, journal,
+                Watch::new(audio), production.map(Watch::new), recorder.map(Watch::new),
+                Watch::new(link), sender, source, epoch, journal,
             ),
         )
     }

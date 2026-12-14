@@ -40,8 +40,10 @@ impl Resource for Host {
         for r in &d.0 { black_box(a.get(r)?.0); }
         Ok(Self(*p))
     }
-    fn change(_: &u64, _: &u64)->Change { Change::Update }
-    fn update(&mut self,p:&u64,_:&Deps,_:&Access<'_>)->Result<()> { self.0=black_box(*p); Ok(()) }
+    const UPDATE: Option<Update<Self>> = Some(Update {
+        accepts: |_, _| true,
+        apply: |this, p, _, _| { this.0=black_box(*p); Ok(()) },
+    });
     fn ready(&mut self,_:&Self::Props,_:&Self::Inputs,_:&Access<'_>)->Result<Readiness>{
         Ok(if self.0==u64::MAX && BLOCK.with(Cell::get) { Readiness::Pending } else { Readiness::Ready })
     }
