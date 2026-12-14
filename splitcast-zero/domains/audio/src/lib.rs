@@ -4,7 +4,7 @@ pub use splitcast_zero_evidence::AudioSummary;
 pub const HZ: u32 = pipewire::HZ;
 use splitcast_zero_capture_control::{AuthorizedEpoch, Stop};
 use splitcast_zero_evidence::{Report, host, HostResult, lifecycle::Proof};
-use splitcast_zero_reactive::{Access, AffineResource, Consume, Error, Health, Ref, Resource, Retirement};
+use splitcast_zero_reactive::{Access, AffineResource, Consume, Health, Ref, Resource, Retirement};
 use std::cell::RefCell;
 
 pub struct AudioDevice(pub u64);
@@ -18,7 +18,7 @@ impl Resource for AudioDevice {
 }
 pub struct AudioTap<S: PcmSource> {
     marker: std::marker::PhantomData<fn() -> S>,
-    audio: RefCell<Option<AudioCapture>>,
+    audio: RefCell<AudioCapture>,
 }
 impl<S: PcmSource> Resource for AudioTap<S> {
     type Props = Report;
@@ -27,27 +27,29 @@ impl<S: PcmSource> Resource for AudioTap<S> {
         let serial = a.get(serial)?.0;
         let sink = a.take(sender)?;
         let audio = host(AudioCapture::start(serial, sink))?;
-        Ok(Self { audio: RefCell::new(Some(audio)), marker: std::marker::PhantomData })
+        Ok(Self { audio: RefCell::new(audio), marker: std::marker::PhantomData })
     }
     fn observe(&self, _: &Report, _: &Self::Inputs, _: &Access<'_>) -> HostResult<Health> {
-        let mut audio = self.audio.borrow_mut();
-        host(audio.as_mut().ok_or_else(|| Error::new("audio closed"))?.check())?;
+        host(self.audio.borrow_mut().check())?;
         Ok(Health::Current)
     }
     fn retire(&mut self, report: &Report, _: &Self::Inputs, _: &Access<'_>) -> HostResult<Retirement> {
-        if let Some(audio) = self.audio.get_mut().take() {
-            if report.graceful.get() {
-                match audio.finish() {
-                    Ok(summary) => {
-                        let mut s = report.session.borrow_mut();
-                        s.audio = Some(summary);
-                        s.completion.audio_capture = Proof::Verified;
-                    }
-                    Err(e) => {
-                        report.session.borrow_mut().completion.audio_capture = Proof::Failed;
-                        report.fail("media", e);
-                        report.graceful.set(false);
-                    }
+        // Both abort and graceful drain must prove child exit AND worker join.
+        let result = self.audio.get_mut().finish().inspect_err(|_| {
+            report.graceful.set(false);
+            report.session.borrow_mut().completion.audio_capture = Proof::Failed;
+        })?;
+        if report.graceful.get() {
+            match result {
+                Ok(summary) => {
+                    let mut s = report.session.borrow_mut();
+                    s.audio = Some(summary);
+                    s.completion.audio_capture = Proof::Verified;
+                }
+                Err(e) => {
+                    report.session.borrow_mut().completion.audio_capture = Proof::Failed;
+                    report.fail("media", e);
+                    report.graceful.set(false);
                 }
             }
         }

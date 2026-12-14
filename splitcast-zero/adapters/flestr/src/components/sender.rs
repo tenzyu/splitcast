@@ -46,9 +46,8 @@ impl Resource for ManagedSender {
         let link = a.get(link.reference())?;
         let journal = a.get(journal)?;
         let epoch = a.get(epoch)?;
-        let mut journal = journal.journal.borrow_mut();
-        let journal = journal.as_mut().ok_or_else(|| Error::new("journal retired before sender"))?;
-        host(self.live.get_mut().retire(p, source, &mut link.inner.borrow_mut(), journal, epoch.epoch()?))?;
+        let mut journal = journal.active()?;
+        host(self.live.get_mut().retire(p, source, &mut link.inner.borrow_mut(), &mut journal, epoch.epoch()?))?;
 
         Ok(Retirement::Ready)
     }

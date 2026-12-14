@@ -210,3 +210,37 @@ mod tests {
         assert_eq!(report["obligations"]["gpu_pool"], "Unknown");
     }
 }
+
+/// The outer error retains the native obligation for an explicit retry.
+/// Once joined, even a panic is a terminal workload failure, not a live worker.
+pub fn join_until<T>(
+    worker: &mut Option<std::thread::JoinHandle<anyhow::Result<T>>>,
+    deadline: Instant,
+) -> crate::HostResult<anyhow::Result<T>> {
+    let handle = worker.as_ref().ok_or_else(|| crate::host_error("worker already joined"))?;
+    while !handle.is_finished() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(crate::host_error("worker exit unconfirmed at deadline"));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(1)));
+    }
+    let handle = worker.take().expect("exclusive owner checked above");
+    Ok(handle.join().unwrap_or_else(|_| Err(anyhow::anyhow!("worker panicked"))))
+}
+
+#[test]
+fn deadline_retains_worker_and_panic_is_terminal() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut worker = Some(std::thread::spawn(move || -> anyhow::Result<()> {
+        rx.recv()?;
+        panic!("injected");
+    }));
+    assert!(join_until(&mut worker, Instant::now()).is_err());
+    assert!(worker.is_some());
+    tx.send(()).unwrap();
+    let result = join_until(&mut worker, Instant::now() + Duration::from_secs(2)).unwrap();
+    assert!(result.is_err());
+    assert!(worker.is_none());
+    assert!(join_until(&mut worker, Instant::now()).is_err());
+}

@@ -3,7 +3,7 @@ use splitcast_zero_evidence::{Profile, Report, host, HostResult};
 use splitcast_zero_transport::components::{Mode, RawRecording};
 use splitcast_zero_audio::AudioTap;
 use super::{evidence::JournalWriter, sender::ManagedSender, link::Link, video::VideoSource};
-use splitcast_zero_reactive::{Access, Error, Ref, Resource, Retirement, Task};
+use splitcast_zero_reactive::{Access, Ref, Resource, Retirement, Task};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct StreamSpec {
@@ -33,11 +33,11 @@ impl<P: Resource> Task for Stream<P> {
     fn run(&mut self, p: &StreamSpec, (_, _, _, _, sender, source, epoch, journal): &Self::Inputs,
         a: &Access<'_>) -> HostResult<()> {
         let mut live = a.get(sender)?.live.borrow_mut();
-        let mut journal = a.get(journal)?.journal.borrow_mut();
+        let mut journal = a.get(journal)?.active()?;
         let source = a.get(source)?;
         let epoch = a.get(epoch)?.epoch()?;
         host(live.drive(p.mode, p.profile, p.seconds, p.stop, &p.report, source,
-            journal.as_mut().ok_or_else(|| Error::new("journal closed"))?,
+            &mut journal,
             epoch, || Ok(a.check_dependencies()?)))
     }
 }

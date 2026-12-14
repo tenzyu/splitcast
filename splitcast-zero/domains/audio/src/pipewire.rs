@@ -2,7 +2,7 @@
 //! Device-clock correction remains in flestr. Pipe read timestamps are
 //! callback-arrival observations, never claimed as hardware timestamps.
 use anyhow::{Context, Result, ensure, bail};
-use splitcast_zero_evidence::AudioSummary;
+use splitcast_zero_evidence::{AudioSummary, HostResult, host_error, lifecycle::join_until};
 use super::PcmSink;
 use serde_json::Value;
 use std::{fs, io::{Read, ErrorKind}, os::fd::AsRawFd,
@@ -93,17 +93,21 @@ impl AudioCapture {
             "-",
         ]).process_group(0).stdin(Stdio::null()).stdout(Stdio::piped())
             .stderr(Stdio::inherit()).spawn().context("start scoped PipeWire tap")?;
-        let mut pipe = child.stdout.take().context("missing PCM stdout")?;
+        let Some(mut pipe) = child.stdout.take() else {
+            stop_child(&mut child, Instant::now() + Duration::from_secs(5))?;
+            bail!("missing PCM stdout");
+        };
         let fd = pipe.as_raw_fd();
         if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
-            let _ = child.kill(); let _ = child.wait();
-            return Err(std::io::Error::last_os_error()).context("nonblocking PCM pipe");
+            let error = std::io::Error::last_os_error();
+            stop_child(&mut child, Instant::now() + Duration::from_secs(5))?;
+            return Err(error).context("nonblocking PCM pipe");
         }
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Stats::default());
         let started = Instant::now();
         let (halt, counters) = (stop.clone(), stats.clone());
-        let worker = thread::spawn(move || -> Result<()> {
+        let worker = thread::Builder::new().spawn(move || -> Result<()> {
             let mut bytes = [0u8; BLOCK_BYTES];
             let mut filled = 0;
             let mut position = 0u64;
@@ -148,6 +152,13 @@ impl AudioCapture {
             }
             Ok(())
         });
+        let worker = match worker {
+            Ok(worker) => worker,
+            Err(error) => {
+                stop_child(&mut child, Instant::now() + Duration::from_secs(5))?;
+                return Err(error).context("spawn PCM worker");
+            }
+        };
         println!("ZC_GAME_AUDIO_SOURCE serial={serial} rate={HZ} channels=2 observation=CallbackArrival");
         Ok(Self { child, stop, stats, worker: Some(worker), started })
     }
@@ -161,12 +172,14 @@ impl AudioCapture {
         Ok(())
     }
 
-    pub(crate) fn finish(mut self) -> Result<AudioSummary> {
+    pub(crate) fn finish(&mut self) -> HostResult<Result<AudioSummary>> {
+        let deadline = Instant::now() + Duration::from_secs(5);
         self.stop.store(true, Relaxed);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        self.worker.take().context("missing audio worker")?.join()
-            .map_err(|_| anyhow::anyhow!("audio worker panicked"))??;
+        stop_child(&mut self.child, deadline)?;
+        Ok(join_until(&mut self.worker, deadline)?.and_then(|()| self.summary()))
+    }
+
+    fn summary(&self) -> Result<AudioSummary> {
         let frames = self.stats.frames.load(Relaxed);
         let nonzero = self.stats.nonzero.load(Relaxed);
         println!("ZC_GAME_AUDIO_SUMMARY frames={frames} nonzero_frames={nonzero} rate={HZ} channels=2");
@@ -174,13 +187,52 @@ impl AudioCapture {
         Ok(AudioSummary { frames, nonzero_frames: nonzero })
     }
 }
+
+fn stop_child(child: &mut Child, deadline: Instant) -> HostResult<()> {
+    if child.try_wait()?.is_some() {
+        return Ok(());
+    }
+    // Exit may race kill. Only a successful reap proves termination.
+    let signal = child.kill();
+    await_exit(deadline, || child.try_wait().map(|status| status.is_some()))
+        .map_err(|e| host_error(format!("PCM child exit unknown: {e}, kill={signal:?}")))
+}
+
+fn await_exit(deadline: Instant, mut exited: impl FnMut() -> std::io::Result<bool>) -> HostResult<()> {
+    while !exited()? {
+        if Instant::now() >= deadline {
+            return Err(host_error("child still running at deadline"));
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
 impl Drop for AudioCapture {
     fn drop(&mut self) {
-        self.stop.store(true, Relaxed);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+        if self.worker.is_some() {
+            // Fallback only. The runtime retains uncertain owners and never
+            // treats this best-effort path as a retirement certificate.
+            let _ = self.finish();
+        }
     }
+}
+
+#[test]
+fn wait_failure_and_timeout_are_not_exit_evidence() {
+    let now = Instant::now();
+    assert!(await_exit(now, || Err(std::io::Error::other("injected wait error"))).is_err());
+    assert!(await_exit(now, || Ok(false)).is_err());
+    assert!(await_exit(now, || Ok(true)).is_ok());
+}
+
+#[test]
+fn owned_child_can_be_reaped_repeatedly() -> Result<()> {
+    let mut child = Command::new("sleep").arg("10").spawn()?;
+    stop_child(&mut child, Instant::now() + Duration::from_secs(2))?;
+    stop_child(&mut child, Instant::now())?;
+    assert!(child.try_wait()?.is_some());
+    Ok(())
 }
 
 #[test]

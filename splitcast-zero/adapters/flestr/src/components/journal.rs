@@ -138,7 +138,7 @@ pub struct Journal {
     run_id: String,
     dir: PathBuf,
     handoff: Handoff,
-    done: Receiver<Result<WriterReport>>,
+    worker: thread::JoinHandle<Result<WriterReport>>,
 }
 
 impl Journal {
@@ -161,12 +161,11 @@ impl Journal {
         let dir = run.sender.clone();
         let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.join("events.jsonl"))?;
         let (tx, rx) = mpsc::sync_channel(capacity);
-        let (report_tx, done) = mpsc::sync_channel(1);
         let writer_id = run_id.clone();
-        thread::Builder::new().name("zero-evidence".into()).spawn(move || {
-            let _ = report_tx.send(write_records(file, rx, writer_id));
+        let worker = thread::Builder::new().name("zero-evidence".into()).spawn(move || {
+            write_records(file, rx, writer_id)
         })?;
-        Ok(Self { profile, summary_terminal: false, profile_valid: true, run_id, dir, handoff: Handoff { tx, attempted: 0, accepted: 0, limit }, done })
+        Ok(Self { profile, summary_terminal: false, profile_valid: true, run_id, dir, handoff: Handoff { tx, attempted: 0, accepted: 0, limit }, worker })
     }
 
     #[cfg(test)]
@@ -207,16 +206,43 @@ impl Journal {
         }
     }
 
-    /// This receipt certifies only this sender observer, not receiver playout,
-    /// recorder completion, physical acceptance or whole-session success.
-    /// No receipt is issued after loss, writer failure, timeout or a failed
-    /// diagnostic. A missing receipt leaves the journal prefix recoverable.
-    pub fn finish(self, session_ok: bool, timeout: Duration) -> Result<()> {
-        let Self { profile, summary_terminal, profile_valid, run_id, dir, handoff, done } = self;
+    pub(super) fn close(self) -> Closing {
+        let Self { profile, summary_terminal, profile_valid, run_id, dir, handoff, worker } = self;
         let Handoff { tx, attempted, accepted, .. } = handoff;
         drop(tx);
         println!("ZC_JOURNAL_ACCOUNTING run_id={run_id} attempted={attempted} accepted={accepted} dropped={}", attempted-accepted);
-        let report = done.recv_timeout(timeout).context("journal flush deadline/disconnect")??;
+        Closing { profile, summary_terminal, profile_valid, run_id, dir, attempted, accepted,
+            worker: Some(worker), expired: false }
+    }
+}
+
+/// Closing owns the only join handle and has no submission capability.
+pub(super) struct Closing {
+    profile: Profile,
+    summary_terminal: bool,
+    profile_valid: bool,
+    run_id: String,
+    dir: PathBuf,
+    attempted: u64,
+    accepted: u64,
+    worker: Option<thread::JoinHandle<Result<WriterReport>>>,
+    expired: bool,
+}
+
+impl Closing {
+    pub(super) fn finish(&mut self, session_ok: bool, timeout: Duration)
+        -> splitcast_zero_evidence::HostResult<Result<()>>
+    {
+        let joined = splitcast_zero_evidence::lifecycle::join_until(&mut self.worker, Instant::now() + timeout)
+            .inspect_err(|_| self.expired = true)?;
+        Ok(joined.and_then(|report| self.receipt(report, session_ok)))
+    }
+
+    /// Only the sender observer is certified. Late cleanup cannot turn a
+    /// missed deadline into a successful session.
+    fn receipt(&self, report: WriterReport, session_ok: bool) -> Result<()> {
+        ensure!(!self.expired, "journal deadline expired");
+        let Self { profile, summary_terminal, profile_valid, ref run_id, ref dir, attempted, accepted, .. } = *self;
         ensure!(report.count == accepted, "writer count mismatch");
         println!("ZC_JOURNAL run_id={run_id} attempted={attempted} persisted={} dropped={}",
             report.count, attempted - accepted);
@@ -233,7 +259,7 @@ impl Journal {
         file.write_all(b"\n")?;
         file.sync_all()?;
         fs::rename(&pending, &final_path)?;
-        if let Err(error) = File::open(&dir).and_then(|d| d.sync_all()) {
+        if let Err(error) = File::open(dir).and_then(|d| d.sync_all()) {
             let _ = fs::remove_file(&final_path);
             return Err(error).context("sender receipt visibility not durable");
         }
@@ -272,7 +298,7 @@ mod tests {
             let (id, dir) = j.identity();
             let (id, dir) = (id.to_owned(), dir.to_owned());
             for tick in 0..3 { j.offer(record(tick)); }
-            assert_eq!(j.finish(diagnostic_ok, Duration::from_secs(2)).is_ok(), expected_complete);
+            assert_eq!(j.close().finish(diagnostic_ok, Duration::from_secs(2))?.is_ok(), expected_complete);
             let bytes = fs::read(dir.join("events.jsonl"))?;
             assert_eq!(bytes.last(), Some(&b'\n'));
             let rows: Vec<Value> = bytes[..bytes.len()-1].split(|b| *b == b'\n')
@@ -311,7 +337,7 @@ mod tests {
                 j.offer(Record::Summary(Summary { observed_us: 3_600_000_000, terminal: true, ..Summary::default() }));
             }
             if wrong_profile { j.offer(record(0)); }
-            assert_eq!(j.finish(true, Duration::from_secs(5)).is_ok(), expected);
+            assert_eq!(j.close().finish(true, Duration::from_secs(5))?.is_ok(), expected);
             assert!(fs::metadata(dir.join("events.jsonl"))?.len() <= 3616 * MAX_LINE_BYTES as u64);
             let receipt = dir.join("journal-receipt.json");
             assert_eq!(receipt.exists(), expected);
@@ -326,4 +352,20 @@ mod tests {
         Ok(())
     }
 
+
+    #[test]
+    fn late_join_cannot_issue_receipt() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("zero-late-{}", run_id()?));
+        let j = Journal::open(&root, 1, 1)?;
+        let hold = j.handoff.tx.clone();
+        let mut closing = j.close();
+        assert!(closing.finish(true, Duration::ZERO).is_err());
+        assert!(closing.worker.is_some());
+        drop(hold);
+        assert!(closing.finish(true, Duration::from_secs(2))?.is_err());
+        assert!(closing.worker.is_none());
+        assert!(!closing.dir.join("journal-receipt.json").exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 }
