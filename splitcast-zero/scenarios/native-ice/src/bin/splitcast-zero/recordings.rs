@@ -1,7 +1,7 @@
 //! Receiver-local control only. No borrow of the sender task, game or primary recorder.
 use super::{Ordering, STOP};
 use anyhow::{Context, Result, ensure};
-use splitcast_zero_reactive::{App, State, Status};
+use splitcast_zero_reactive::{App, State};
 use splitcast_zero_transport::components::{LocalReceiver, RecordingSink};
 use std::{
     fs::{self, File},
@@ -20,12 +20,8 @@ fn report(message: impl std::fmt::Display) -> Result<()> {
     Ok(())
 }
 
-fn settle(mut step: impl FnMut() -> splitcast_zero_reactive::Result<Status>) -> Result<()> {
-    while matches!(step()?, Status::Pending(_)) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    Ok(())
-}
+const INTERVAL: Duration = Duration::from_millis(20);
+const RETRIES: usize = 500;
 
 pub(super) fn run(id: &str) -> Result<()> {
     let root = PathBuf::from(std::env::var_os("HOME").context("missing HOME")?)
@@ -36,7 +32,7 @@ pub(super) fn run(id: &str) -> Result<()> {
     let desired = State::new(None::<NonZeroU64>);
     let mut app = App::new(|s| {
         let input = s.resource::<LocalReceiver>("receiver", receiver.clone(), ())?;
-        if let Some(n) = s.read(&desired) {
+        if let Some(n) = desired.get() {
             s.resource::<RecordingSink<LocalReceiver>>(
                 "secondary",
                 takes.join(format!("{n}.mkv")),
@@ -45,7 +41,7 @@ pub(super) fn run(id: &str) -> Result<()> {
         }
         Ok(())
     });
-    app.flush()?;
+    app.drive(INTERVAL, RETRIES)?.require_stable()?;
     fs::DirBuilder::new().mode(0o700).create(&takes)?;
     let result = (|| -> Result<()> {
         let mut input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
@@ -88,7 +84,7 @@ pub(super) fn run(id: &str) -> Result<()> {
             let next = NonZeroU64::new(std::str::from_utf8(&line)?.parse()?);
             line.clear();
             desired.set(next);
-            match (next, settle(|| app.flush())) {
+            match (next, app.drive(INTERVAL, RETRIES)?.require_stable()) {
                 (Some(n), Ok(())) => report(format_args!("active={n}"))?,
                 (Some(n), Err(e)) => {
                     eprintln!("{e}");
@@ -103,6 +99,6 @@ pub(super) fn run(id: &str) -> Result<()> {
         ensure!(app.runtime().fault().is_none(), "recording failed");
         Ok(())
     })();
-    settle(|| app.shutdown())?;
+    app.close(INTERVAL, RETRIES)?.require_stable()?;
     result
 }

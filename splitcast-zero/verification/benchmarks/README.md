@@ -142,3 +142,31 @@ some chain workloads remain slower than the original. Extra physical
 index resolution is a control-plane cost, not part of the per-frame
 native scheduling loop. Strict performance noninferiority is not met;
 physical OBS and GPU performance remain unverified.
+
+## Per-component edit cost
+
+Use two checkouts with the same toolchain. From the current repository root:
+
+    git worktree add --detach ../splitcast-before 43e46f10d17c16d9fb647acdfb9207d56a83e13e
+    bash splitcast-zero/verification/benchmarks/locality.sh ../splitcast-before/splitcast-zero/reactive splitcast-zero/reactive
+
+Each independently keyed child subscribes to its own State, exports () and
+updates one inert host in place. The fixture changes the last child and
+checks the resulting host id and value, counts all callbacks and checks
+certified teardown. Seven batches follow an unmeasured warmup. Times and
+allocator requests use separate optimized binaries. root_visits counts
+iterations of the user's root loop, not internal tree comparisons.
+
+| Children | Root visits before / after | Allocation calls before / after | Requested bytes before / after |
+| ---: | ---: | ---: | ---: |
+| 16 | 16 / 0 | 99 / 21 | 11,040 / 3,192 |
+| 256 | 256 / 0 | 1,251 / 22 | 132,104 / 3,216 |
+| 4,096 | 4,096 / 0 | 19,647 / 22 | 2,089,992 / 3,216 |
+| 65,536 | 65,536 / 0 | 313,850 / 22 | 33,381,440 / 3,216 |
+
+Both variants rendered one child and performed one update, zero mounts
+and zero retirements per edit. Counts were reproduced in the private
+loopback sandbox. Timings in that shared environment are diagnostic.
+This measures steady edits. It excludes upfront indexing, topology
+validation, pending operations, teardown, arbitrary root computation and
+all media work. It does not establish general performance noninferiority.

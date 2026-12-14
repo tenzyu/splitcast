@@ -66,11 +66,15 @@ the actual acquired dependency closure and ordered successors remain
 retained until safe cleanup or process exit.
 
 The application selects loopback or remote recording with optional OBS.
-RemoteOutput returns peer and recorder together. RemoteObs requires a peer
-and returns preflight and production together. AuditedPipeline derives mode
-from these capabilities. Its explicit predicates preserve product policy
-such as recorder readiness before sender admission and journal sealing
-after capture authorization retires. A temporal predicate grants no access.
+RemoteObs requires a peer and returns preflight and production together.
+AuditedPipeline derives mode from the remote declaration. RemoteOutput
+binds the link and required recorder to the same peer and run. Only a
+nominated receiver grants one recorder claim. The recorder retains the
+specific session receipt, with no ability to stop the receiver. Both
+start and finish follow the receiver, so transport owns these two temporal
+predicates. Only successful process finish certifies exit, independent
+of recorder flush or remote playout. Sender watches recorder health before
+claiming the driver. A temporal predicate grants no access.
 
 Audio child reap and PCM worker join are required on both graceful and
 abort paths. The journal closes admission before awaiting its writer.

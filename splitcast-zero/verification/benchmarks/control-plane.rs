@@ -1,34 +1,7 @@
 use splitcast_zero_reactive::*;
 use std::{cell::Cell, hint::black_box, time::Instant};
-#[cfg(count_alloc)]
-use std::alloc::{GlobalAlloc, Layout, System};
-#[cfg(count_alloc)]
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-#[cfg(count_alloc)]
-static CALLS: AtomicU64 = AtomicU64::new(0);
-#[cfg(count_alloc)]
-static BYTES: AtomicU64 = AtomicU64::new(0);
-#[cfg(count_alloc)]
-struct Meter;
-#[cfg(count_alloc)]
-unsafe impl GlobalAlloc for Meter {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        CALLS.fetch_add(1, Relaxed); BYTES.fetch_add(l.size() as u64, Relaxed);
-        unsafe { System.alloc(l) }
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) { unsafe { System.dealloc(p,l) } }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        CALLS.fetch_add(1, Relaxed); BYTES.fetch_add(n as u64, Relaxed);
-        unsafe { System.realloc(p,l,n) }
-    }
-}
-#[cfg(count_alloc)]
-#[global_allocator]
-static ALLOC: Meter = Meter;
-fn counters() -> (u64,u64) {
-    #[cfg(count_alloc)] { (CALLS.load(Relaxed), BYTES.load(Relaxed)) }
-    #[cfg(not(count_alloc))] { (0,0) }
-}
+mod meter;
+use meter::counters;
 thread_local! { static BLOCK: Cell<bool> = const { Cell::new(false) }; }
 #[derive(Clone,Eq,PartialEq)]
 struct Deps(Vec<Ref<Host>>);

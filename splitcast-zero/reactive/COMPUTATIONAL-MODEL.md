@@ -229,13 +229,12 @@ order predicate with an equivalent fake resource.
 | ready pool after device | product policy: audio selection before GPU conversion allocation |
 | ready link after source | product policy: local media readiness before remote connection |
 | retired journal after auth | evidence sealing policy: record capture release |
-| retired source after link | native receiver completion obligation not yet a typed receipt |
+| retired source after link | conservative media drain order across remote and local paths |
 | ready peer after journal | product evidence policy |
 | ready display after peer | product remote preflight policy |
 | ready display after preflight | product OBS preflight policy |
-| ready recorder after link | native bridge readiness obligation not yet a typed capability |
-| ready sender after recorder | only without OBS; otherwise transitive through production |
-| retired recorder after link | native receiver completion obligation not yet a typed receipt |
+| ready recorder after link | transport schedules startup and checks a single-use nominated receiver claim |
+| retired recorder after link | transport schedules finalization and verifies a receipt for that receiver |
 | retired source after recorder | conservative evidence/decoder drain order |
 | ready production after recorder | optional output preparation policy |
 | ready sender after production | product OBS setup policy |
@@ -251,8 +250,12 @@ Removed predicates and ownership witnesses:
 | display before peer | no physical binding between local VA display and peer configuration |
 | peer before run | actual journal, receiver and recorder bindings protect the run; peer has no run binding |
 
-There are 16 syntactic predicates left (15 active in the full remote OBS
-configuration). The startup/evidence constraints and media drain obligations
+There are 13 explicit predicates in AuditedPipeline and two in
+RemoteOutput. Sender now watches the required recorder before it consumes
+the link. The recorder starts and finishes after the receiver. An ordinary
+borrow would invert the required retirement direction. Transport checks
+the claim and completion against the same physical ReceiverSession. A
+replacement, nonzero exit or abort cannot certify the old recording. The startup/evidence constraints and media drain obligations
 in the table are deliberately retained where no local capability proves
 them redundant. The scenario checks actual protection and independent
 retirement under injected authorization failure. The reduction is not a
@@ -320,7 +323,9 @@ reissued. This is a conservative closure. The physical pass still distinguishes
 revision changes from identity changes. Temporal predicates grant no access
 and contribute no propagation edges.
 
-The rank and adjacency index is built lazily once per validated topology.
+The rank and adjacency index is now built during topology validation.
+This pays the index cost even at one-shot startup and avoids charging the
+first localized update for a pass over unrelated nodes.
 Affected keys run in validated order for preparation and acquisition. The
 old generations run in acquisition order for propagation, including removed
 keys. A candidate transition can change publication immediately, so further
@@ -339,3 +344,38 @@ and an optional leaf. The independent graph, affine and external-completion
 oracles remain separate. The incremental test counts equality calls on 64
 unchanged declarations. The former traversal made 128 on insertion, the
 indexed traversal makes 64 including the pure declaration comparison.
+
+
+## Control plane changes from 43e46f1
+
+| Work item | Implementation | Falsification test |
+| --- | --- | --- |
+| Dependency tracking | State reads install scoped weak subscriptions with unwind restoration | subscriptions.rs switches sources, removes a reader, nests apps and retries rejected renders |
+| Progress and failure | Outcome reports a progress witness and the complete fault list | driver.rs rejects one branch while an independent branch becomes ready |
+| Driver | step, drive and close use one transition kernel | external completion yields, automatic drain never repeats uncertain release |
+| Incrementality | A write queues actual readers, equal exported values cut propagation | compare 1,024 five-snapshot histories with fresh values, check 4,096 discarded outputs |
+| Native contracts | ReceiverSession claim, successful finish receipt and sender watch | transport tests reject reuse, wrong run, abort and unsuccessful exit |
+| Programming model | One tracked read path and one foreground driver for both scenarios | native-ice session failure matrix and packaged live_recordings.py |
+
+The declaration collector is scoped to the current synchronous Rust thread.
+The application already owns non-Send state. Each successful evaluation
+replaces its subscriptions. A rejected evaluation keeps the committed
+cache and requeues its work. Component props and consumed exports must
+have sound equality. External mutable state without a tracked read cannot
+invalidate a pure computation. Do not place native effects in render.
+
+An isolated batch of leaf readers can run without invoking the root.
+Patch changed specs into the desired graph and the cached ancestors.
+Topology edits stage a graph copy for validation before publication.
+A changed consumed result, a change to temporal predicates or local state
+membership, or an invalidated parent uses the transactional root path.
+Only the affected cached paths are invalidated. An arbitrary root closure
+can still enumerate every child. Scope::component conservatively treats
+its returned value as observed even if the caller discards it. Use include
+to omit that value dependency. These bounds do not apply to arbitrary
+user computation, global health polling or physical drain waves.
+
+The foreground driver has no authority over media scheduling. A synchronous
+Task still borrows the graph until it returns. Driver retries do not create
+a time limit on native operations. A successful capture shutdown still
+requires ownership evidence independently of the returned progress.

@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod driver;
+pub use driver::{Outcome, Progress};
 mod desired;
 mod graph;
 mod reconcile;

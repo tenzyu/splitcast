@@ -1,10 +1,12 @@
 //! Composition of the audited native media pipeline.
 //! The host types parameterize effects, not the lifecycle algorithm.
-use super::{JournalSpec, LinkSpec, SourceInputs, SenderSpec, StreamSpec};
+use super::{JournalSpec, LinkSpec, SenderSpec, SourceInputs, StreamSpec};
 use splitcast_zero_capture_control::{Revocation, Stop};
 use splitcast_zero_evidence::{Profile, Report};
-use splitcast_zero_reactive::{AffineResource, Component, Consume, Watch, Ref, Resource, Result, Scope, Task, Inputs};
-use splitcast_zero_transport::components::{EvidencePeer, Mode, RecorderSpec};
+use splitcast_zero_reactive::{
+    AffineResource, Component, Consume, Inputs, Ref, Resource, Result, Scope, Task, Watch,
+};
+use splitcast_zero_transport::components::{EvidencePeer, Mode, RecorderSpec, RemoteOutput};
 use std::marker::PhantomData;
 
 /// Borrowed by both the foreground driver and the native sender.
@@ -15,12 +17,22 @@ pub type DrivePorts<S, E, J> = (Ref<S>, Ref<E>, Ref<J>);
 pub trait SenderPorts: AffineResource<Inputs = SenderInputs<Self>> {
     type Drive: Inputs;
     type Link: AffineResource;
+    type Recorder: Resource;
 }
 
-pub type SenderInputs<S> = (<S as SenderPorts>::Drive, Consume<<S as SenderPorts>::Link>);
+pub type SenderInputs<S> = (
+    <S as SenderPorts>::Drive,
+    Consume<<S as SenderPorts>::Link>,
+    Option<Watch<<S as SenderPorts>::Recorder>>,
+);
 
 pub type StreamInputs<A, P, R, S> = (
-    (Watch<A>, Option<Watch<P>>, Option<Watch<R>>, Watch<<S as SenderPorts>::Link>),
+    (
+        Watch<A>,
+        Option<Watch<P>>,
+        Option<Watch<R>>,
+        Watch<<S as SenderPorts>::Link>,
+    ),
     Ref<S>,
     <S as SenderPorts>::Drive,
 );
@@ -43,16 +55,17 @@ pub trait PipelineHosts: 'static {
     type Recorder: Resource<Props = RecorderSpec, Inputs = (Ref<Self::Peer>, Ref<Self::Run>)>;
     type Production: Resource;
     type Sender: SenderPorts<
-        Props = SenderSpec,
-        Drive = DrivePorts<Self::Source, Self::Epoch, Self::Journal>,
-        Link = Self::Link,
-    >;
+            Props = SenderSpec,
+            Drive = DrivePorts<Self::Source, Self::Epoch, Self::Journal>,
+            Link = Self::Link,
+            Recorder = Self::Recorder,
+        >;
     type Audio: Resource<Props = Report, Inputs = (Consume<Self::Sender>, Ref<Self::Serial>)>;
     type Stream: Task<
-        Props = StreamSpec,
-        Output = (),
-        Inputs = StreamInputs<Self::Audio, Self::Production, Self::Recorder, Self::Sender>,
-    >;
+            Props = StreamSpec,
+            Output = (),
+            Inputs = StreamInputs<Self::Audio, Self::Production, Self::Recorder, Self::Sender>,
+        >;
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -67,7 +80,7 @@ pub struct PipelineSpec {
 
 /// A remote session requires a recorder. Production additionally requires
 /// both preflight and output. The local branch holds no remote capabilities.
-pub type RemoteSession<P, R, S, O> = (Ref<P>, Ref<R>, Option<(Ref<S>, Ref<O>)>);
+pub type RemoteSession<P, S, O> = (Ref<P>, RecorderSpec, Option<(Ref<S>, Ref<O>)>);
 
 /// Only the stream task escapes. Cross-component constraints refer to
 /// published capabilities, not internal slot names or execution calls.
@@ -78,7 +91,7 @@ impl<B: PipelineHosts> Component for AuditedPipeline<B> {
         Ref<B::Run>,
         Ref<B::Authorization>,
         Ref<B::Epoch>,
-        Option<RemoteSession<B::Peer, B::Recorder, B::ObsSetup, B::Production>>,
+        Option<RemoteSession<B::Peer, B::ObsSetup, B::Production>>,
     );
     type Output = Ref<B::Stream>;
 
@@ -86,7 +99,11 @@ impl<B: PipelineHosts> Component for AuditedPipeline<B> {
         scope: &mut Scope<'_>,
         (p, run, auth, epoch, remote): Self::Props,
     ) -> Result<Self::Output> {
-        let mode = if remote.is_some() { Mode::Remote } else { Mode::Loopback };
+        let mode = if remote.is_some() {
+            Mode::Remote
+        } else {
+            Mode::Loopback
+        };
         let journal = scope.resource::<B::Journal>(
             "journal",
             JournalSpec {
@@ -104,15 +121,36 @@ impl<B: PipelineHosts> Component for AuditedPipeline<B> {
             (p.profile, p.report.clone()),
             (display.clone(), epoch.clone(), pool.clone()),
         )?;
-        let link = scope.resource::<B::Link>(
-            "link",
-            LinkSpec {
-                lifetime: p.receiver_lifetime,
-                mode,
-                report: p.report.clone(),
-            },
-            (remote.as_ref().map(|(peer, _, _)| peer.clone()), run.clone()),
-        )?;
+        let spec = LinkSpec {
+            lifetime: p.receiver_lifetime,
+            mode,
+            report: p.report.clone(),
+        };
+        let (link, recorder, production) = if let Some((peer, recording, obs)) = remote {
+            let (link, recorder) = scope
+                .component::<RemoteOutput<B::Peer, B::Recorder, B::Run, B::Link>>(
+                    "remote",
+                    (peer.clone(), run, spec, recording),
+                )?;
+            scope.require_ready(&peer, &journal)?;
+            scope.require_ready(&display, &peer)?;
+            scope.require_retired(&source, &recorder)?;
+            let production = if let Some((preflight, output)) = obs {
+                scope.require_ready(&display, &preflight)?;
+                scope.require_ready(&output, &recorder)?;
+                scope.require_retired(&output, &journal)?;
+                Some(output)
+            } else {
+                None
+            };
+            (link, Some(Watch::new(recorder)), production)
+        } else {
+            (
+                scope.resource::<B::Link>("link", spec, (None, run))?,
+                None,
+                None,
+            )
+        };
         let drive = (source.clone(), epoch, journal.clone());
         let sender = scope.resource::<B::Sender>(
             "sender",
@@ -122,7 +160,7 @@ impl<B: PipelineHosts> Component for AuditedPipeline<B> {
                 stop: p.stop,
                 report: p.report.clone(),
             },
-            (drive.clone(), Consume::new(link.clone())),
+            (drive.clone(), Consume::new(link.clone()), recorder.clone()),
         )?;
         let audio = scope.resource::<B::Audio>(
             "audio",
@@ -139,26 +177,9 @@ impl<B: PipelineHosts> Component for AuditedPipeline<B> {
         scope.require_ready(&link, &source)?;
         scope.require_retired(&journal, &auth)?;
         scope.require_retired(&source, &link)?;
-        let (recorder, production) = if let Some((peer, recorder, obs)) = remote {
-            scope.require_ready(&peer, &journal)?;
-            scope.require_ready(&display, &peer)?;
-            scope.require_ready(&recorder, &link)?;
-            scope.require_retired(&recorder, &link)?;
-            scope.require_retired(&source, &recorder)?;
-            let production = if let Some((preflight, output)) = obs {
-                scope.require_ready(&display, &preflight)?;
-                scope.require_ready(&output, &recorder)?;
-                scope.require_ready(&sender, &output)?;
-                scope.require_retired(&output, &journal)?;
-                Some(output)
-            } else {
-                scope.require_ready(&sender, &recorder)?;
-                None
-            };
-            (Some(recorder), production)
-        } else {
-            (None, None)
-        };
+        if let Some(output) = &production {
+            scope.require_ready(&sender, output)?;
+        }
 
         scope.resource::<B::Stream>(
             "stream",
@@ -170,7 +191,12 @@ impl<B: PipelineHosts> Component for AuditedPipeline<B> {
                 report: p.report,
             },
             (
-                (Watch::new(audio), production.map(Watch::new), recorder.map(Watch::new), Watch::new(link)),
+                (
+                    Watch::new(audio),
+                    production.map(Watch::new),
+                    recorder,
+                    Watch::new(link),
+                ),
                 sender,
                 drive,
             ),

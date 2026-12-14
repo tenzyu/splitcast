@@ -14,6 +14,12 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
+enum Drain<'a> {
+    Withdraw(&'a Graph),
+    Shutdown,
+    Continue,
+}
+
 #[derive(Clone, Copy)]
 enum Admission {
     Fresh,
@@ -105,11 +111,34 @@ impl Runtime {
             .find(|f| f.key == reference.key && f.blocks_intent)
             .map(|f| &f.error)
     }
-    fn report(&self, pending: Option<Key>) -> Result<Status> {
-        if let Some(error) = self.fault() {
-            return Err(error.clone());
+    pub(super) fn outcome(&self, status: Status) -> crate::Outcome {
+        use crate::Progress;
+        let progress = match status {
+            Status::Stable => Progress::Idle,
+            Status::Pending(key) => {
+                // Pollable work takes precedence over an external ticket. An
+                // unavailable owner alone is not a reason to wake repeatedly.
+                let mut progress = if self.faults.is_empty() {
+                    Progress::Poll(key)
+                } else {
+                    Progress::Blocked(key)
+                };
+                for owner in self.registry.owners.values() {
+                    if let Some(op) = owner.operation {
+                        if !op.external {
+                            progress = Progress::Poll(owner.key.clone());
+                            break;
+                        }
+                        progress = Progress::Awaiting(owner.key.clone());
+                    }
+                }
+                progress
+            }
+        };
+        crate::Outcome {
+            progress,
+            faults: self.faults.values().map(|f| f.error.clone()).collect(),
         }
-        Ok(pending.map_or(Status::Stable, Status::Pending))
     }
     /// Faults of a superseded owner remain inspectable without blocking
     /// acquisition through a different, independently published generation.
@@ -585,7 +614,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn drain(&mut self, remove: &BTreeSet<u64>, desired: Option<&Graph>) -> Result<()> {
+    fn drain(&mut self, remove: &BTreeSet<u64>, mode: Drain<'_>) -> Result<()> {
         #[cfg(debug_assertions)]
         self.registry.check_readers();
         if remove.is_empty() {
@@ -609,9 +638,11 @@ impl Runtime {
                 continue;
             }
             let node = &self.registry.owners[&id];
-            let authorized = match (desired, node.phase) {
-                (Some(graph), Phase::ObservationFailed) => !graph.nodes.contains_key(&node.key),
-                (Some(_), Phase::Uncertain) => false,
+            let authorized = match (&mode, node.phase) {
+                (Drain::Withdraw(graph), Phase::ObservationFailed) => {
+                    !graph.nodes.contains_key(&node.key)
+                }
+                (_, Phase::Uncertain) => matches!(mode, Drain::Shutdown),
                 _ => true,
             };
             if authorized
@@ -846,7 +877,13 @@ impl Runtime {
             && self.stale.is_empty()
             && self.faults.is_empty()
         {
-            return self.advance(graph, desired_order, BTreeMap::new(), BTreeSet::new());
+            return self.advance(
+                graph,
+                desired_order,
+                BTreeMap::new(),
+                BTreeSet::new(),
+                false,
+            );
         }
         self.readiness_only = false;
         self.registry.hidden.clear();
@@ -862,7 +899,7 @@ impl Runtime {
         let affected;
         let mut order = desired_order.as_slice();
         let initial = if let Some(delta) = sparse {
-            affected = plan.affected(graph, &delta.keys);
+            affected = plan.affected(&delta.keys);
             order = &affected;
             let mut ids: Vec<_> = affected
                 .iter()
@@ -914,7 +951,7 @@ impl Runtime {
             }
         }
         // Strict readers must leave before in-place update.
-        self.drain(&remove, Some(graph))?;
+        self.drain(&remove, Drain::Withdraw(graph))?;
         remove.retain(|id| self.registry.owners.contains_key(id));
         self.registry.hidden = remove;
         self.mask_faults();
@@ -951,7 +988,7 @@ impl Runtime {
                 self.publish(id);
             }
         }
-        self.advance(graph, order, changes, waiting)
+        self.advance(graph, order, changes, waiting, sparse.is_some() && !touched)
     }
 
     fn advance(
@@ -960,6 +997,7 @@ impl Runtime {
         desired_order: &[Key],
         changes: BTreeMap<Key, Intent>,
         waiting: BTreeSet<Key>,
+        sparse: bool,
     ) -> Result<Status> {
         let readiness_only = changes.is_empty()
             && waiting.is_empty()
@@ -1051,8 +1089,20 @@ impl Runtime {
                 pending.get_or_insert_with(|| key.clone());
             }
         }
-        // Mark descendants of new failures unusable before returning, even
-        // if a caller elects to continue other branches after this Err.
+        // A settled delta starts with no outstanding operations. All
+        // affected primaries were visited above. Without shadows, removals
+        // or failures no untouched owner can have acquired pending work.
+        if sparse
+            && pending.is_none()
+            && blocked.is_empty()
+            && self.registry.hidden.is_empty()
+            && self.registry.owners.len() == self.registry.primary.len()
+            && self.faults.is_empty()
+            && self.stale.is_empty()
+        {
+            return Ok(Status::Stable);
+        }
+        // Mark descendants of new failures unusable before returning.
         if !self.faults.is_empty() {
             self.revoke_invalid();
             self.mask_faults();
@@ -1084,7 +1134,7 @@ impl Runtime {
             && self.faults.is_empty()
             && self.stale.is_empty()
             && self.registry.owners.len() == self.registry.primary.len();
-        self.report(pending)
+        Ok(pending.map_or(Status::Stable, Status::Pending))
     }
 
     pub(super) fn observe(&mut self) -> Result<bool> {
@@ -1149,6 +1199,11 @@ impl Runtime {
     }
 
     pub fn shutdown(&mut self) -> Result<Status> {
+        let status = self.close_step(true)?;
+        self.fault().cloned().map_or(Ok(status), Err)
+    }
+
+    pub(super) fn close_step(&mut self, explicit: bool) -> Result<Status> {
         self.events.clear();
         self.readiness_only = false;
         // A fault mask can include tombstones after a completion. Only
@@ -1156,7 +1211,14 @@ impl Runtime {
         let remove: BTreeSet<_> = self.registry.owners.keys().copied().collect();
         self.registry.hidden = remove.clone();
         self.mask_faults();
-        self.drain(&remove, None)?;
+        self.drain(
+            &remove,
+            if explicit {
+                Drain::Shutdown
+            } else {
+                Drain::Continue
+            },
+        )?;
         self.faults
             .retain(|id, f| f.unknown_owner || self.registry.owners.contains_key(id));
         if self.retirement_certified() {
@@ -1164,14 +1226,13 @@ impl Runtime {
             self.registry.hidden.clear();
             return Ok(Status::Stable);
         }
-        self.report(
-            self.registry
-                .owners
-                .values()
-                .find(|n| n.operation.is_some())
-                .or_else(|| self.registry.owners.values().next())
-                .map(|n| n.key.clone()),
-        )
+        Ok(self
+            .registry
+            .owners
+            .values()
+            .find(|n| n.operation.is_some())
+            .or_else(|| self.registry.owners.values().next())
+            .map_or(Status::Stable, |n| Status::Pending(n.key.clone())))
     }
 
     fn available(&self, key: &Key) -> Option<&Mounted> {

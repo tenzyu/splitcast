@@ -118,15 +118,7 @@ impl Resource for Link {
         let sink = Counter::default();
         let (driver, keys, rx, remote_receiver) = match (p.mode, peer) {
             (Mode::Remote, Some(peer)) => {
-                let peer = a.get(peer)?;
-                let id = &a.get(run)?.id;
-                let (d, k, r) = host(ice::connect(
-                    &peer.ssh,
-                    peer.config.clone(),
-                    id,
-                    0,
-                    p.lifetime,
-                ))?;
+                let (d, k, r) = a.get(peer)?.connect(a.get(run)?, p.lifetime)?;
                 (d, k, None, Some(r))
             }
             (Mode::Loopback, None) => {
@@ -151,7 +143,6 @@ impl Resource for Link {
     }
     fn retire(&mut self, p: &LinkSpec, _: &Self::Inputs, _: &Access<'_>) -> HostResult<Retirement> {
         let inner = self.inner.get_mut();
-        let mut remote_exited = false;
         if p.report.closing().draining() {
             let result = (|| -> Result<()> {
                 if let Some(rx) = &inner.rx {
@@ -195,7 +186,6 @@ impl Resource for Link {
                         Proof::Unknown
                     };
                     result?;
-                    remote_exited = true;
                     println!("ICE_RECEIVED unobservable_on_sender=true");
                 }
                 Ok(())
@@ -220,7 +210,7 @@ impl Resource for Link {
             }
             if let Some(r) = &mut inner.remote_receiver {
                 host(r.abort_and_wait())?;
-                if !remote_exited {
+                if !r.drained() {
                     return Err(Error::new(
                         "remote receiver retirement unconfirmed; local SSH exit is not a remote receipt",
                     ));

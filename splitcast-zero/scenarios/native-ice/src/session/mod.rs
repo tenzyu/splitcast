@@ -14,7 +14,7 @@ use splitcast_zero_capture_control::Revocation;
 use splitcast_zero_transport::components::EvidencePeer;
 use bindings::Native;
 pub use splitcast_zero_obs_production::ProductionBackend;
-use splitcast_zero_reactive::{App, State, Status};
+use splitcast_zero_reactive::App;
 use std::{sync::atomic::AtomicBool, time::Duration};
 use anyhow::{Result, ensure};
 
@@ -56,17 +56,13 @@ fn foreground<T: splitcast_zero_reactive::Task<Output = ()>>(
         -> splitcast_zero_reactive::Result<splitcast_zero_reactive::Ref<T>>,
     on_ready: impl FnOnce(),
 ) -> (Result<()>, bool) {
-    let streaming = State::new(true);
-    let mut app = App::new(|scope| {
-        let enabled = scope.read(&streaming);
-        if enabled { desired(scope).map(Some) } else { Ok(None) }
-    });
-
+    // Bound foreground polls independently of time spent in native calls.
+    const INTERVAL: Duration = Duration::from_millis(50);
+    const RETRIES: usize = 3600;
+    let mut app = App::new(desired);
     let result = (|| -> Result<()> {
-        while let Status::Pending(_) = app.settle(32)? {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let task = app.output().and_then(Option::as_ref).cloned().ok_or_else(|| anyhow::anyhow!("foreground task unavailable"))?;
+        app.drive(INTERVAL, RETRIES)?.require_stable()?;
+        let task = app.output().cloned().ok_or_else(|| anyhow::anyhow!("foreground task unavailable"))?;
         on_ready();
         app.run_task(&task)?;
         Ok(())
@@ -76,18 +72,8 @@ fn foreground<T: splitcast_zero_reactive::Task<Output = ()>>(
         Err(e) => report.media_failed(format!("{e:#}")),
     }
 
-    streaming.set(false);
-    if app.runtime().fault().is_none() {
-        match app.settle(32) {
-            Ok(Status::Stable) => {},
-            Ok(Status::Pending(k)) => report.runtime_failed(format!("retirement pending: {k}")),
-            Err(e) => report.runtime_failed(e),
-        }
-    }
-    match app.shutdown() {
-        Ok(Status::Stable) => {},
-        Ok(Status::Pending(k)) => report.runtime_failed(format!("shutdown pending: {k}")),
-        Err(e) => report.runtime_failed(e),
+    if let Err(e) = app.close(INTERVAL, RETRIES).and_then(|outcome| outcome.require_stable()) {
+        report.runtime_failed(e);
     }
     let retired = app.runtime().retirement_certified();
     if !retired {

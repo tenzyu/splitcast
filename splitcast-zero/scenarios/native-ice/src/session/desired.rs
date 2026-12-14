@@ -3,7 +3,7 @@
 use super::{Request, bindings::Bindings};
 use splitcast_zero_capture_control::CaptureComponent;
 use splitcast_zero_flestr::components::{AuditedPipeline, PipelineSpec};
-use splitcast_zero_transport::components::{RemoteOutput, RecorderSpec};
+use splitcast_zero_transport::components::RecorderSpec;
 use splitcast_zero_obs_production::RemoteObs;
 use splitcast_zero_reactive::{Ref, Result, Scope};
 
@@ -16,10 +16,10 @@ pub(super) fn desired<B: Bindings>(scope: &mut Scope<'_>, request: &Request) -> 
     let remote = match config.output {
         super::config::Output::Loopback => None,
         super::config::Output::Remote(backend) => {
-            let (peer, recording) = scope.component::<RemoteOutput<B::Peer, B::Recorder, B::Run>>(
-                "remote", (evidence_peer.clone(), run.clone(), RecorderSpec {
-                    seconds: budget.seconds, max_bytes: budget.recording_bytes, report: report.clone(),
-                }))?;
+            let peer = scope.resource::<B::Peer>("peer", evidence_peer.clone(), ())?;
+            let recording = RecorderSpec {
+                seconds: budget.seconds, max_bytes: budget.recording_bytes, report: report.clone(),
+            };
             let obs = backend.map(|backend| {
                 scope.component::<RemoteObs<B::Peer, B::Run, B::ObsSetup, B::Production>>(
                     "obs", (backend, peer.clone(), run.clone(), budget.seconds, report.clone()))

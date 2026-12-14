@@ -22,12 +22,13 @@ secondary interpreter or domain-specific scheduler.
     }
 
     let mut app = App::new(|scope| {
-        let enabled = scope.read(&streaming);
+        let enabled = streaming.get();
         scope.declare(enabled.then(|| desired(&config)))
     });
 
-    app.settle(32)?;
-    app.set(&streaming, false)?;
+    app.step()?.require_stable()?;
+    streaming.set(false);
+    app.step()?.require_stable()?;
 
 The sample assumes application-provided Device, Output and Config. Tuple order
 does not encode execution order. Native input references define lifetime and
@@ -45,7 +46,12 @@ ownership dependencies; independent branches can shut down after a fault.
 ## Semantics
 
 - Components render immutable typed declarations. Each has scoped type/key identity,
-  local State, and a memoized subtree invalidated by props or observed state versions.
+  local State, and a memoized subtree. State::get subscribes the current
+  root or component automatically. Scope::read delegates to the same path.
+  A read outside a declaration is a snapshot. Repeated reads are deduplicated.
+  Component results consumed via Scope::component require Clone + Eq.
+  Use Scope::include when only the declarations matter. Its result is (),
+  and the child need not export a comparable value.
 - Typed Inputs describe dependency edges and restrict Access. Ref is strict;
   Identity retains a consumer across an identity-preserving update; Consume
   reserves a single affine payload per mounted generation. A replacement
@@ -68,7 +74,9 @@ ownership dependencies; independent branches can shut down after a fault.
   A binding always points to an older generation. Ascending generation
   order closes downstream invalidation in one pass. Reserving a consumed
   producer again can force another pass in the opposite direction.
-  Dirty reconciliation still scans the registry. A clean flush skips it.
+  Settled local edits visit the indexed closure. Changes to topology still
+  require global graph validation. Root reads, changed exports, nested
+  composition changes and mixed physical transitions can require full passes.
 - Acquisition, readiness and publication are separate. Readiness/retirement
   can be Pending (poll) or Awaiting (external Operation completion). Consumers
   bind the published physical generation. Exclusive, Retained and Parallel
@@ -85,9 +93,17 @@ ownership dependencies; independent branches can shut down after a fault.
   observed replacement during a task is terminal to that invocation.
 - Retire dependents before their dependencies. Pending/error preserves the resource
   and its dependency closure. Independent branches can still shut down.
-- Host observations can update State. settle() iterates to a bounded fixed point
-  and yields on Pending; set/dispatch/poll call settle. Poll is driven by the
-  caller's event loop, not a hidden thread or a per-frame timer.
+- Use App::step for event-loop integration. Outcome provides progress and
+  outstanding faults together. Poll means another native poll can help.
+  Awaiting requires an external completion, Blocked requires another decision
+  or evidence and Recompute means a callback invalidated the declaration.
+  Idle alone says nothing about success. Use require_stable for an all-required
+  product. An invalid declaration or internal error fails the step itself.
+- App::drive(interval, retries) and close(interval, retries) borrow the caller
+  for bounded work. A budget limits attempts, not host callback duration.
+  Completion delivery does not grant permission to retry an uncertain release.
+  Legacy flush/set/dispatch/settle/poll/shutdown aggregate errors and cannot
+  report simultaneous progress. They share the same transition functions.
 - Host change classification and render are pure contracts, not an I/O sandbox.
   Props must be immutable snapshots or explicit State/identity handles.
 - An irreversible effect is not a database transaction. Error::rejected certifies

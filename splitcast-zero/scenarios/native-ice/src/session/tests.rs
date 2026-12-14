@@ -137,6 +137,7 @@ probe!(O, Production, (u64, Report), (Ref<P>, Ref<U>, Ref<X>));
 impl SenderPorts for T {
     type Drive = DrivePorts<V, E, J>;
     type Link = L;
+    type Recorder = R;
 }
 probe!(T, Sender, SenderSpec, SenderInputs<T>);
 probe!(A, Audio, Report, (Consume<T>, Ref<S>));
@@ -355,6 +356,12 @@ fn every_mount_failure_compensates_exactly_the_acquired_hosts() -> HostResult<()
         );
         let startup = trace();
         assert!(!startup.contains(&Event::Mount(failed)));
+        if failed == Link {
+            assert!(!startup.contains(&Event::Mount(Recorder)));
+        }
+        if matches!(failed, Link | Recorder) {
+            assert!(!startup.contains(&Event::Mount(Sender)));
+        }
         assert_eq!(app.runtime().mounted_len(), startup.len());
         assert_eq!(app.shutdown()?, Status::Stable);
         assert_eq!(app.runtime().mounted_len(), 0);
@@ -440,6 +447,10 @@ fn every_retirement_failure_preserves_uncertified_hosts_and_retries_once() -> Ho
         assert!(app.runtime().mounted_len() > 0);
         let mut retired = trace();
         assert!(!retired.contains(&Event::Retire(failed)));
+        if failed == Link {
+            assert!(!retired.contains(&Event::Retire(Recorder)), "recorder sealed without receiver completion");
+            assert!(!retired.contains(&Event::Retire(Source)));
+        }
         if failed == Sender {
             for held in [
                 Link,

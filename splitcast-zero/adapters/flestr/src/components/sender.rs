@@ -34,11 +34,14 @@ impl ManagedSender {
 impl SenderPorts for ManagedSender {
     type Drive = DrivePorts<VideoSource, AuthorizedEpoch, JournalWriter>;
     type Link = Link;
+    type Recorder = splitcast_zero_transport::components::RawRecording;
 }
 impl Resource for ManagedSender {
     type Props = SenderSpec;
     type Inputs = SenderInputs<Self>;
-    fn mount(p: &SenderSpec, ((source, _, _), link): &Self::Inputs, a: &Access<'_>) -> HostResult<Self> {
+    fn mount(p: &SenderSpec, ((source, _, _), link, _): &Self::Inputs, a: &Access<'_>) -> HostResult<Self> {
+        // Validate the required recorder before claiming the one-shot driver.
+        a.check_dependencies().map_err(|e| Error::rejected(e.to_string()))?;
         let live = host(Live::start(p, a.get(source)?, a.take(link)?))?;
         Ok(Self { live: RefCell::new(live), pcm: None })
     }
@@ -52,7 +55,7 @@ impl Resource for ManagedSender {
         }
         Ok(readiness)
     }
-    fn retire(&mut self, p: &SenderSpec, ((source, epoch, journal), link): &Self::Inputs, a: &Access<'_>) -> HostResult<Retirement> {
+    fn retire(&mut self, p: &SenderSpec, ((source, epoch, journal), link, _): &Self::Inputs, a: &Access<'_>) -> HostResult<Retirement> {
         drop(self.pcm.take()); // release an unconsumed input before worker join
         let source = a.get(source)?;
         let link = a.get(link.reference())?;

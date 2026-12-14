@@ -89,9 +89,9 @@ pub(super) struct Delta {
 #[derive(Default)]
 pub(super) struct Plan {
     pub order: Vec<Key>,
-    // A one-shot session can start and retire without any local edits.
-    index: std::cell::OnceCell<Invalidation>,
+    index: Invalidation,
 }
+#[derive(Default)]
 struct Invalidation {
     rank: BTreeMap<Key, usize>,
     users: Vec<Vec<usize>>,
@@ -113,8 +113,8 @@ impl Invalidation {
 impl Plan {
     /// Every removed physical reader is either absent or has a changed
     /// binding, so it is already a seed even if its old edge disappeared.
-    pub fn affected(&self, graph: &Graph, seeds: &[Key]) -> Vec<Key> {
-        let index = self.index.get_or_init(|| Invalidation::new(graph, &self.order));
+    pub fn affected(&self, seeds: &[Key]) -> Vec<Key> {
+        let index = &self.index;
         let mut stack: Vec<_> = seeds.iter().filter_map(|key| index.rank.get(key).copied()).collect();
         let mut seen = BTreeSet::new();
         while let Some(i) = stack.pop() {
@@ -124,6 +124,19 @@ impl Plan {
     }
 }
 impl Graph {
+    // Local components own disjoint qualified resource keys. Temporal
+    // predicates may also come from an ancestor, so never patch those.
+    pub(super) fn same_orders(&self, other: &Self) -> bool { self.orders == other.orders }
+    pub(super) fn patch_node(&mut self, id: &Key, next: &Self) {
+        if let Some(spec) = next.nodes.get(id) {
+            if self.nodes.insert(id.clone(), spec.clone()).is_none() {
+                self.occupied.insert(id.clone());
+            }
+        } else {
+            self.nodes.remove(id);
+            self.occupied.remove(id);
+        }
+    }
     pub(super) fn compare(&self, old: &Self) -> Delta {
         let mut delta = Delta { topology: self.orders != old.orders, keys: vec![] };
         let mut previous = old.nodes.iter().peekable();
@@ -223,7 +236,7 @@ impl Graph {
                 (k, n.deps(), self.retire_after(k)))))
                 .map_err(|e| Error::new(format!("retirement graph: {e}")))?;
         }
-        Ok(Plan { order, ..Plan::default() })
+        Ok(Plan { index: Invalidation::new(self, &order), order })
     }
 }
 

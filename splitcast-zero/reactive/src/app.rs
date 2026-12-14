@@ -1,147 +1,295 @@
 //! Reactive state, scoped components, and the application event boundary.
-use crate::{Error, Result, Key, Ref, Resource, Runtime, Status, Task, Inputs, Stamp, Completion};
-use crate::graph::{Graph, Plan, Lifecycle, OrderRef, Spec};
-use std::{any::{Any, TypeId}, cell::{Cell, RefCell}, collections::{BTreeMap, BTreeSet},
-    marker::PhantomData, rc::Rc};
+use crate::graph::{Graph, Lifecycle, OrderRef, Plan, Spec};
+use crate::{Completion, Error, Inputs, Key, Ref, Resource, Result, Runtime, Stamp, Status, Task};
+use std::{
+    any::{Any, TypeId},
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    marker::PhantomData,
+    rc::Rc,
+};
 
-/// State is independent of any resource type. Versions drive render invalidation.
-pub struct State<T> { value: Rc<RefCell<T>>, version: Rc<Cell<u64>> }
-impl<T> PartialEq for State<T> {
-    fn eq(&self, other: &Self) -> bool { Rc::ptr_eq(&self.value, &other.value) }
-}
-impl<T> Eq for State<T> {}
-impl<T> Clone for State<T> {
-    fn clone(&self) -> Self { Self { value: self.value.clone(), version: self.version.clone() } }
-}
-impl<T: Clone + Eq + 'static> State<T> {
-    pub fn new(value: T) -> Self {
-        Self { value: Rc::new(RefCell::new(value)), version: Rc::new(Cell::new(0)) }
-    }
-    pub fn get(&self) -> T { self.value.borrow().clone() }
-    pub fn set(&self, value: T) -> bool {
-        let mut old = self.value.borrow_mut();
-        if *old == value { return false; }
-        let next = self.version.get().checked_add(1).expect("state version overflow");
-        *old = value;
-        self.version.set(next);
-        true
-    }
-}
-#[derive(Clone)]
-struct Watch { version: Rc<Cell<u64>>, observed: u64 }
+mod tracking;
+use crate::graph::Delta;
+pub use tracking::State;
+use tracking::{Batch, Observer, Queue, track};
+
 type StateStore = BTreeMap<Key, Rc<dyn Any>>;
 type ComponentStore = BTreeMap<Key, Rc<CachedComponent>>;
+#[derive(Clone)]
 struct CachedComponent {
-    props: Box<dyn Any>, output: Box<dyn Any>, graph: Graph,
-    watches: Vec<Watch>, states: BTreeSet<Key>, children: BTreeSet<Key>,
+    props: Rc<dyn Any>,
+    output: Rc<dyn Any>,
+    graph: Graph,
+    parent: Key,
+    _observer: Rc<Observer>,
+    evaluate: Render,
+    equal: Option<Equal>,
+    states: BTreeSet<Key>,
+    children: BTreeSet<Key>,
 }
 
 /// A component is a pure function of props and observed state, with a typed output.
 pub trait Component: 'static {
     type Props: Clone + Eq + 'static;
-    type Output: Clone + 'static;
+    type Output: 'static;
     fn render(scope: &mut Scope<'_>, props: Self::Props) -> Result<Self::Output>;
 }
 
 /// Component evaluation builds declarations and records reactive reads.
 /// Components have stable scoped keys; no host operation is executed here.
 pub struct Scope<'a> {
-    pub(super) path: Key, graph: &'a mut Graph, watches: &'a mut Vec<Watch>,
-    states: &'a mut StateStore, seen_states: &'a mut BTreeSet<Key>,
-    components: &'a mut ComponentStore, seen_components: &'a mut BTreeSet<Key>,
+    pub(super) path: Key,
+    graph: &'a mut Graph,
+    queue: &'a Queue,
+    states: &'a mut StateStore,
+    seen_states: &'a mut BTreeSet<Key>,
+    components: &'a mut ComponentStore,
+    seen_components: &'a mut BTreeSet<Key>,
 }
 impl Scope<'_> {
+    /// Compatibility spelling. State::get records the same dependency.
     pub fn read<T: Clone + Eq + 'static>(&mut self, state: &State<T>) -> T {
-        self.watches.push(Watch { version: state.version.clone(), observed: state.version.get() });
         state.get()
     }
-    pub fn state<T: Clone + Eq + 'static>(&mut self, name: &str, initial: impl FnOnce() -> T) -> Result<State<T>> {
+    pub fn state<T: Clone + Eq + 'static>(
+        &mut self,
+        name: &str,
+        initial: impl FnOnce() -> T,
+    ) -> Result<State<T>> {
         let key = self.path.child(name)?;
-        if !self.seen_states.insert(key.clone()) { return Err(Error::new(format!("duplicate state {key}"))); }
-        let state = self.states.entry(key.clone()).or_insert_with(|| Rc::new(State::new(initial())));
-        state.downcast_ref::<State<T>>().cloned()
+        if !self.seen_states.insert(key.clone()) {
+            return Err(Error::new(format!("duplicate state {key}")));
+        }
+        let state = self
+            .states
+            .entry(key.clone())
+            .or_insert_with(|| Rc::new(State::new(initial())));
+        state
+            .downcast_ref::<State<T>>()
+            .cloned()
             .ok_or_else(|| Error::new(format!("state type changed: {key}")))
     }
     fn occupy(&mut self, name: &str) -> Result<Key> {
         let key = self.path.child(name)?;
-        if !self.graph.occupied.insert(key.clone()) { return Err(Error::new(format!("duplicate key {key}"))); }
+        if !self.graph.occupied.insert(key.clone()) {
+            return Err(Error::new(format!("duplicate key {key}")));
+        }
         Ok(key)
     }
-    pub fn component<C: Component>(&mut self, name: &str, props: C::Props) -> Result<C::Output> {
+    pub fn component<C: Component>(&mut self, name: &str, props: C::Props) -> Result<C::Output>
+    where
+        C::Output: Clone + Eq,
+    {
+        let output = self.compose::<C>(
+            name,
+            props,
+            Some(|a, b| a.downcast_ref::<C::Output>() == b.downcast_ref::<C::Output>()),
+        )?;
+        Ok(output
+            .downcast_ref::<C::Output>()
+            .expect("typed component")
+            .clone())
+    }
+
+    /// Compose only the declarations. No value flows back to the parent,
+    /// so even an unequal child result cannot invalidate the caller.
+    pub fn include<C: Component>(&mut self, name: &str, props: C::Props) -> Result<()> {
+        self.compose::<C>(name, props, None).map(drop)
+    }
+
+    fn compose<C: Component>(
+        &mut self,
+        name: &str,
+        props: C::Props,
+        equal: Option<Equal>,
+    ) -> Result<Rc<dyn Any>> {
         let mut path = self.occupy(name)?;
         Rc::make_mut(&mut path.lineage).push(TypeId::of::<C>());
         self.seen_components.insert(path.clone());
-        let cached = self.components.get(&path).cloned();
-        if let Some(cached) = cached {
-            if cached.props.downcast_ref::<C::Props>() == Some(&props)
-                && cached.watches.iter().all(|w| w.version.get() == w.observed) {
-                self.graph.merge(&cached.graph)?;
-                self.watches.extend(cached.watches.iter().cloned());
-                self.seen_states.extend(cached.states.iter().cloned());
-                self.seen_components.extend(cached.children.iter().cloned());
-                return cached.output.downcast_ref::<C::Output>().cloned()
-                    .ok_or_else(|| Error::new("component cache type mismatch"));
+        let cached = match self.components.get(&path) {
+            Some(cached)
+                if cached.equal.is_some() == equal.is_some()
+                    && cached.props.downcast_ref::<C::Props>() == Some(&props) =>
+            {
+                cached.clone()
             }
-        }
-        let mut graph = Graph::default();
-        let mut watches = vec![];
-        let mut states = BTreeSet::new();
-        let mut children = BTreeSet::new();
-        let output = C::render(&mut Scope { path: path.clone(), graph: &mut graph,
-            watches: &mut watches, states: self.states, seen_states: &mut states,
-            components: self.components, seen_components: &mut children }, props.clone())?;
-        self.graph.merge(&graph)?;
-        self.watches.extend(watches.iter().cloned());
-        self.seen_states.extend(states.iter().cloned());
-        self.seen_components.extend(children.iter().cloned());
-        self.components.insert(path, Rc::new(CachedComponent {
-            props: Box::new(props), output: Box::new(output.clone()), graph, watches, states, children,
-        }));
-        Ok(output)
+            _ => {
+                let next = evaluate(
+                    &path,
+                    &self.path,
+                    Rc::new(props),
+                    &mut Context {
+                        queue: self.queue,
+                        states: self.states,
+                        components: self.components,
+                    },
+                    |s, p| {
+                        Ok(Rc::new(C::render(
+                            s,
+                            p.downcast_ref::<C::Props>().unwrap().clone(),
+                        )?))
+                    },
+                    equal,
+                )?;
+                self.components.insert(path, next.clone());
+                next
+            }
+        };
+        self.graph.merge(&cached.graph)?;
+        self.seen_states.extend(cached.states.iter().cloned());
+        self.seen_components.extend(cached.children.iter().cloned());
+        Ok(cached.output.clone())
     }
     /// Forward references are allowed; graph validation rejects missing/wrong/cyclic bindings.
     pub fn reference<R: Resource>(&self, name: &str) -> Result<Ref<R>> {
-        Ok(Ref { key: self.path.child(name)?, marker: PhantomData })
+        Ok(Ref {
+            key: self.path.child(name)?,
+            marker: PhantomData,
+        })
     }
-    pub fn resource<R: Resource>(&mut self, name: &str, props: R::Props, inputs: R::Inputs) -> Result<Ref<R>> {
+    pub fn resource<R: Resource>(
+        &mut self,
+        name: &str,
+        props: R::Props,
+        inputs: R::Inputs,
+    ) -> Result<Ref<R>> {
         self.resource_ordered::<R>(name, props, inputs, Lifecycle::default())
     }
-    pub(super) fn resource_ordered<R: Resource>(&mut self, name: &str, props: R::Props, inputs: R::Inputs, lifecycle: Lifecycle) -> Result<Ref<R>> {
+    pub(super) fn resource_ordered<R: Resource>(
+        &mut self,
+        name: &str,
+        props: R::Props,
+        inputs: R::Inputs,
+        lifecycle: Lifecycle,
+    ) -> Result<Ref<R>> {
         let key = self.occupy(name)?;
         let deps = inputs.dependencies();
         // Validation, admission and fault retention must see the same claim.
         let exclusive = crate::resource::host_call(|| Ok(R::exclusive(&props)))?;
-        self.graph.add_order(key.clone(), TypeId::of::<R>(), lifecycle)?;
-        self.graph.nodes.insert(key.clone(), Rc::new(Spec::<R> { props, inputs, deps, exclusive }));
-        Ok(Ref { key, marker: PhantomData })
+        self.graph
+            .add_order(key.clone(), TypeId::of::<R>(), lifecycle)?;
+        self.graph.nodes.insert(
+            key.clone(),
+            Rc::new(Spec::<R> {
+                props,
+                inputs,
+                deps,
+                exclusive,
+            }),
+        );
+        Ok(Ref {
+            key,
+            marker: PhantomData,
+        })
     }
     /// Product or component policy: a target must not begin a new physical
     /// operation until a predecessor's desired generation is published.
     /// Unlike Inputs this does not borrow or invalidate a native owner.
-    pub fn require_ready<A: Resource, B: Resource>(&mut self, target: &Ref<A>, predecessor: &Ref<B>) -> Result<()> {
-        self.graph.add_order(target.key.clone(), TypeId::of::<A>(), Lifecycle {
-            start_after: vec![OrderRef { key: predecessor.key.clone(), kind: TypeId::of::<B>() }],
-            retire_after: vec![],
-        })
+    pub fn require_ready<A: Resource, B: Resource>(
+        &mut self,
+        target: &Ref<A>,
+        predecessor: &Ref<B>,
+    ) -> Result<()> {
+        self.graph.add_order(
+            target.key.clone(),
+            TypeId::of::<A>(),
+            Lifecycle {
+                start_after: vec![OrderRef {
+                    key: predecessor.key.clone(),
+                    kind: TypeId::of::<B>(),
+                }],
+                retire_after: vec![],
+            },
+        )
     }
 
     /// When both owners are removed, a predecessor must have supplied its
     /// retirement proof before the target retires. No implicit deletion of
     /// a retained predecessor, no native handle access.
-    pub fn require_retired<A: Resource, B: Resource>(&mut self, target: &Ref<A>, predecessor: &Ref<B>) -> Result<()> {
-        self.graph.add_order(target.key.clone(), TypeId::of::<A>(), Lifecycle {
-            start_after: vec![],
-            retire_after: vec![OrderRef { key: predecessor.key.clone(), kind: TypeId::of::<B>() }],
-        })
+    pub fn require_retired<A: Resource, B: Resource>(
+        &mut self,
+        target: &Ref<A>,
+        predecessor: &Ref<B>,
+    ) -> Result<()> {
+        self.graph.add_order(
+            target.key.clone(),
+            TypeId::of::<A>(),
+            Lifecycle {
+                start_after: vec![],
+                retire_after: vec![OrderRef {
+                    key: predecessor.key.clone(),
+                    kind: TypeId::of::<B>(),
+                }],
+            },
+        )
     }
+}
 
+struct Context<'a> {
+    queue: &'a Queue,
+    states: &'a mut StateStore,
+    components: &'a mut ComponentStore,
+}
+type Render = fn(&mut Scope<'_>, &dyn Any) -> Result<Rc<dyn Any>>;
+type Equal = fn(&dyn Any, &dyn Any) -> bool;
+fn evaluate(
+    path: &Key,
+    parent: &Key,
+    props: Rc<dyn Any>,
+    cx: &mut Context<'_>,
+    render: Render,
+    equal: Option<Equal>,
+) -> Result<Rc<CachedComponent>> {
+    let mut graph = Graph::default();
+    let mut states = BTreeSet::new();
+    let mut children = BTreeSet::new();
+    let (output, observer) = track(path, cx.queue, || {
+        render(
+            &mut Scope {
+                path: path.clone(),
+                graph: &mut graph,
+                queue: cx.queue,
+                states: cx.states,
+                seen_states: &mut states,
+                components: cx.components,
+                seen_components: &mut children,
+            },
+            props.as_ref(),
+        )
+    })?;
+    graph.normalize();
+    Ok(Rc::new(CachedComponent {
+        props,
+        output,
+        graph,
+        parent: parent.clone(),
+        _observer: observer,
+        evaluate: render,
+        equal,
+        states,
+        children,
+    }))
 }
 
 /// Event-loop integration: set/dispatch renders and commits, flush polls pending retirement.
-/// A clean flush with unchanged observed versions does not evaluate components.
+/// A clean flush with no queued readers does not evaluate components.
 pub struct App<F, O> {
-    pub(super) id: u64, render: F, runtime: Runtime, desired: Option<Graph>, plan: Plan, output: Option<O>, watches: Vec<Watch>,
-    states: StateStore, components: ComponentStore, pending: bool, closed: bool, renders: u64, validations: u64, commits: u64,
+    pub(super) id: u64,
+    render: F,
+    pub(super) runtime: Runtime,
+    desired: Option<Graph>,
+    plan: Plan,
+    output: Option<O>,
+    queue: Queue,
+    root: Option<Rc<Observer>>,
+    states: StateStore,
+    components: ComponentStore,
+    pending: bool,
+    pub(super) closed: bool,
+    renders: u64,
+    validations: u64,
+    commits: u64,
 }
 impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
     pub fn new(render: F) -> Self {
@@ -149,28 +297,56 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let mut current = NEXT.load(Ordering::Relaxed);
         let id = loop {
-            let next = current.checked_add(1).expect("application identity overflow");
+            let next = current
+                .checked_add(1)
+                .expect("application identity overflow");
             match NEXT.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(id) => break id,
                 Err(observed) => current = observed,
             }
         };
-        Self { id, render, runtime: Runtime::new(), desired: None, plan: Plan::default(), output: None, watches: vec![], states: BTreeMap::new(), components: BTreeMap::new(),
-            pending: false, closed: false, renders: 0, validations: 0, commits: 0 }
+        Self {
+            id,
+            render,
+            runtime: Runtime::new(),
+            desired: None,
+            plan: Plan::default(),
+            output: None,
+            queue: Rc::default(),
+            root: None,
+            states: BTreeMap::new(),
+            components: BTreeMap::new(),
+            pending: false,
+            closed: false,
+            renders: 0,
+            validations: 0,
+            commits: 0,
+        }
     }
-    pub fn runtime(&self) -> &Runtime { &self.runtime }
-    pub fn output(&self) -> Option<&O> { self.output.as_ref() }
-    pub fn get<R: Resource>(&self, reference: &Ref<R>) -> Result<&R> { self.runtime.get(reference) }
+    pub fn runtime(&self) -> &Runtime {
+        &self.runtime
+    }
+    pub fn output(&self) -> Option<&O> {
+        self.output.as_ref()
+    }
+    pub fn get<R: Resource>(&self, reference: &Ref<R>) -> Result<&R> {
+        self.runtime.get(reference)
+    }
     pub fn run_task<R: Task>(&mut self, reference: &Ref<R>) -> Result<R::Output> {
-        if self.closed || self.desired.is_none()
-            || self.watches.iter().any(|w| w.version.get() != w.observed) {
+        if self.closed || self.desired.is_none() || !self.queue.borrow().is_empty() {
             return Err(Error::new("task requires a committed desired state"));
         }
         self.runtime.run_task(reference)
     }
-    pub fn render_count(&self) -> u64 { self.renders }
-    pub fn validation_count(&self) -> u64 { self.validations }
-    pub fn commit_count(&self) -> u64 { self.commits }
+    pub fn render_count(&self) -> u64 {
+        self.renders
+    }
+    pub fn validation_count(&self) -> u64 {
+        self.validations
+    }
+    pub fn commit_count(&self) -> u64 {
+        self.commits
+    }
     pub fn set<T: Clone + Eq + 'static>(&mut self, state: &State<T>, value: T) -> Result<Status> {
         state.set(value);
         self.settle(64)
@@ -179,68 +355,64 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
         event();
         self.settle(64)
     }
+    pub(super) fn dirty(&self) -> bool {
+        self.desired.is_none() || !self.queue.borrow().is_empty()
+    }
     pub fn flush(&mut self) -> Result<Status> {
+        let status = self.flush_step()?;
+        self.runtime.fault().cloned().map_or(Ok(status), Err)
+    }
+    pub(super) fn flush_step(&mut self) -> Result<Status> {
         self.runtime.events.clear();
-        if self.closed { return Err(Error::new("app closed")); }
-        let dirty = self.desired.is_none() || self.watches.iter().any(|w| w.version.get() != w.observed);
+        if self.closed {
+            return Err(Error::new("app closed"));
+        }
         let mut changed = false;
         let mut delta = None;
-        if dirty {
-            let mut graph = Graph::default();
-            let mut watches = vec![];
-            let mut seen = BTreeSet::new();
-            let mut states = self.states.clone();
-            let mut components = self.components.clone();
-            let mut seen_components = BTreeSet::new();
-            let output = (self.render)(&mut Scope { path: Key { app: self.id, path: Rc::from(""), lineage: Rc::new(vec![]) }, graph: &mut graph,
-                watches: &mut watches, states: &mut states, seen_states: &mut seen,
-                components: &mut components, seen_components: &mut seen_components })?;
-            graph.normalize();
-            // Crossing the empty graph changes every declaration. No index
-            // or list of individual changes is needed in that case.
-            delta = self.desired.as_ref()
-                .filter(|old| old.nodes.is_empty() == graph.nodes.is_empty())
-                .map(|old| graph.compare(old));
-            let topology = delta.as_ref().is_none_or(|d| d.topology);
-            if topology {
-                self.plan = graph.order()?;
-                self.validations += 1;
-            }
-            changed = topology || delta.as_ref().is_some_and(|d| !d.keys.is_empty());
-            states.retain(|k,_| seen.contains(k));
-            self.states = states;
-            components.retain(|k,_| seen_components.contains(k));
-            self.components = components;
-            self.output = Some(output);
-            if changed { self.desired = Some(graph); }
-            self.watches = watches;
-            self.renders += 1;
+        if self.dirty() {
+            let mut batch = Batch::begin(&self.queue);
+            delta = self.render_changes(&batch.keys)?;
+            batch.keys.clear();
+            changed = delta
+                .as_ref()
+                .is_none_or(|d| d.topology || !d.keys.is_empty());
         }
         if !changed && !self.pending {
             self.runtime.events.clear();
-            return self.runtime.fault().cloned().map_or(Ok(Status::Stable), Err);
+            return Ok(Status::Stable);
         }
         // A pending physical transition can require work even when all
         // declarations are equal. Only settled snapshots support a delta.
-        if self.pending { delta = None; }
+        if self.pending {
+            delta = None;
+        }
         self.pending = true;
         self.commits += 1;
-        let status = self.runtime.reconcile(self.desired.as_ref().expect("rendered graph"), &self.plan, changed, delta.as_ref())?;
-        self.pending = matches!(status, Status::Pending(_));
+        let status = self.runtime.reconcile(
+            self.desired.as_ref().expect("rendered graph"),
+            &self.plan,
+            changed,
+            delta.as_ref(),
+        )?;
+        self.pending = matches!(status, Status::Pending(_)) || self.runtime.fault().is_some();
         Ok(status)
     }
     /// Observe mounted hosts at an external control-plane event boundary.
     /// This never creates a hidden background thread.
     pub fn poll(&mut self) -> Result<Status> {
-        if self.closed { return Err(Error::new("app closed")); }
-        if self.runtime.observe()? { self.pending = true; }
+        if self.closed {
+            return Err(Error::new("app closed"));
+        }
+        if self.runtime.observe()? {
+            self.pending = true;
+        }
         self.settle(64)
     }
     /// A queued observation can never act on a replacement generation or
     /// on a newer committed revision. The host must observe actual state;
     /// this notification is not a native completion certificate.
     pub fn observe_at(&mut self, stamp: &Stamp) -> Result<Option<Status>> {
-        if self.closed || self.watches.iter().any(|w| w.version.get() != w.observed) {
+        if self.closed || !self.queue.borrow().is_empty() {
             return Ok(None);
         }
         match self.runtime.observe_at(stamp)? {
@@ -264,14 +436,8 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
     /// Pending retirement yields to the caller, never spins. The bound detects
     /// an oscillating host/declaration feedback loop.
     pub fn settle(&mut self, max_rounds: usize) -> Result<Status> {
-        for _ in 0..max_rounds {
-            let status = self.flush()?;
-            if matches!(status, Status::Pending(_)) { return Ok(status); }
-            if !self.watches.iter().any(|w| w.version.get() != w.observed) {
-                return Ok(Status::Stable);
-            }
-        }
-        Err(Error::new("reactive graph did not converge within commit budget"))
+        let status = self.settle_step(max_rounds)?;
+        self.runtime.fault().cloned().map_or(Ok(status), Err)
     }
 
     pub fn shutdown(&mut self) -> Result<Status> {
@@ -282,3 +448,4 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
 
 #[cfg(test)]
 mod differential;
+mod render;
