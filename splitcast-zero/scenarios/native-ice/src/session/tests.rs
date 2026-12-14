@@ -180,8 +180,7 @@ fn facts(mode: Mode, production: bool) -> Request {
     Request::new(
         Config {
             budget: Budget::new(3).unwrap(),
-            mode,
-            production_backend: production.then_some(ProductionBackend::Software),
+            output: super::config::Output::new(mode, production.then_some(ProductionBackend::Software)).unwrap(),
         },
         Stop(&STOP),
     )
@@ -215,8 +214,7 @@ fn same_operator_graph_completes_all_three_modes() -> HostResult<()> {
         let f = Request::new(
             Config {
                 budget: Budget::for_profile(profile, 3).unwrap(),
-                mode,
-                production_backend: production.then_some(ProductionBackend::Software),
+                output: super::config::Output::new(mode, production.then_some(ProductionBackend::Software)).unwrap(),
             },
             Stop(&STOP),
         );
@@ -417,8 +415,7 @@ fn every_retirement_failure_preserves_uncertified_hosts_and_retries_once() -> Ho
         let f = Request::new(
             Config {
                 budget: Budget::for_profile(Profile::Product, 3600).unwrap(),
-                mode: Mode::Remote,
-                production_backend: Some(ProductionBackend::Software),
+                output: super::config::Output::Remote(Some(ProductionBackend::Software)),
             },
             Stop(&STOP),
         );

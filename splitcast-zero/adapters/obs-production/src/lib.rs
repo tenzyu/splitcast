@@ -107,7 +107,7 @@ impl Resource for ObsProduction {
     }
 }
 
-/// Optional OBS output; no knowledge of the media sender or its slots.
+/// OBS preflight and output share a remote peer; no knowledge of the media sender or its slots.
 pub struct RemoteObs<P, U, S, O>(std::marker::PhantomData<fn() -> (P, U, S, O)>);
 impl<P, U, S, O> Component for RemoteObs<P, U, S, O>
 where
@@ -117,24 +117,20 @@ where
     O: Resource<Props = (u64, Report), Inputs = (Ref<P>, Ref<U>, Ref<S>)>,
 {
     type Props = (
-        Option<ProductionBackend>,
-        Option<Ref<P>>,
+        ProductionBackend,
+        Ref<P>,
         Ref<U>,
         u64,
         Report,
     );
-    type Output = (Option<Ref<S>>, Option<Ref<O>>);
+    type Output = (Ref<S>, Ref<O>);
     fn render(
         scope: &mut Scope<'_>,
         (backend, peer, run, seconds, report): Self::Props,
     ) -> HostResult<Self::Output> {
-        let Some(backend) = backend else {
-            return Ok((None, None));
-        };
-        let peer = peer.ok_or_else(|| Error::new("OBS output requires remote peer"))?;
         let setup = scope.resource::<S>("preflight", (backend, seconds), peer.clone())?;
         let output =
             scope.resource::<O>("output", (seconds, report), (peer, run, setup.clone()))?;
-        Ok((Some(setup), Some(output)))
+        Ok((setup, output))
     }
 }

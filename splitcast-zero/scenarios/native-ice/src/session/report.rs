@@ -15,8 +15,7 @@ pub(super) fn finish(report: &Report, config: super::config::Config, stop: super
         endpoint: &EvidencePeer, retired: bool, result: anyhow::Result<()>) -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use std::sync::atomic::Ordering;
-    use super::config::Mode;
-    let super::config::Config { budget, mode, production_backend } = config;
+    let super::config::Config { budget, output } = config;
     let (profile, seconds) = (budget.profile, budget.seconds);
     let (run_id, dir) = report.identity().context("session directory was not created")?;
     {
@@ -30,7 +29,7 @@ pub(super) fn finish(report: &Report, config: super::config::Config, stop: super
         Err(anyhow::anyhow!("unretired host closure; remote evidence collection deferred to offline recovery"))
     } else if let Some(ssh) = endpoint.endpoint() {
         bundle::collect(&ssh, &run_id, dir.parent().context("run directory missing")?,
-            report.media_ok() && report.auth_ok(), production_backend.is_some(), seconds).map(Some)
+            report.media_ok() && report.auth_ok(), output.production(), seconds).map(Some)
     } else { Ok(None) };
     if let Err(e) = &collected { report.fail("remote_evidence", format!("{e:#}")); }
     if let Ok(Some(remote)) = &collected {
@@ -39,7 +38,7 @@ pub(super) fn finish(report: &Report, config: super::config::Config, stop: super
             s.completion.receiver_playout = if remote["receiver_playout"] == true { Proof::Verified } else { Proof::Failed };
         }
         s.completion.recording_verified = if remote["recording_verified"] == true { Proof::Verified } else { Proof::Failed };
-        if production_backend.is_some() {
+        if output.production() {
             s.completion.production_verified = if s.completion.production_flush == Proof::Verified
                 && remote["production_verified"] == true { Proof::Verified } else { Proof::Failed };
         }
@@ -54,7 +53,7 @@ pub(super) fn finish(report: &Report, config: super::config::Config, stop: super
     }
     if let Ok(Some(remote)) = &collected {
         status["audio_signal_observed"] = remote["audio_signal_observed"].clone();
-        if production_backend.is_some() {
+        if output.production() {
             status["production_performance_gate"] = remote["production"]["performance_gate"].clone();
         }
     }
@@ -68,7 +67,7 @@ pub(super) fn finish(report: &Report, config: super::config::Config, stop: super
     });
     splitcast_zero_evidence::write_status(&dir, &status)?;
     println!("ZC_SESSION_STATUS {status}");
-    if mode == Mode::Remote {
+    if output.remote() {
         println!("ZC_RECORDING_REMOTE ~/.local/share/splitcast-zero/runs/{run_id}/recorder/recording.mkv");
     }
     result?;

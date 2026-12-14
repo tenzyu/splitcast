@@ -13,16 +13,24 @@ pub(super) fn desired<B: Bindings>(scope: &mut Scope<'_>, request: &Request) -> 
     let run = scope.resource::<B::Run>("run", report.clone(), ())?;
     let (authority, epoch) = scope.component::<CaptureComponent<B::Authorization, B::Epoch, B::Run>>(
         "capture", (run.clone(), revocation.clone(), *stop))?;
-    let (peer, recording) = scope.component::<RemoteOutput<B::Peer, B::Recorder, B::Run>>(
-        "remote", (config.remote(), evidence_peer.clone(), run.clone(), RecorderSpec {
-            seconds: budget.seconds, max_bytes: budget.recording_bytes, report: report.clone(),
-        }))?;
-    let (preflight, output) = scope.component::<RemoteObs<B::Peer, B::Run, B::ObsSetup, B::Production>>(
-        "obs", (config.production_backend, peer.clone(), run.clone(), budget.seconds, report.clone()))?;
+    let remote = match config.output {
+        super::config::Output::Loopback => None,
+        super::config::Output::Remote(backend) => {
+            let (peer, recording) = scope.component::<RemoteOutput<B::Peer, B::Recorder, B::Run>>(
+                "remote", (evidence_peer.clone(), run.clone(), RecorderSpec {
+                    seconds: budget.seconds, max_bytes: budget.recording_bytes, report: report.clone(),
+                }))?;
+            let obs = backend.map(|backend| {
+                scope.component::<RemoteObs<B::Peer, B::Run, B::ObsSetup, B::Production>>(
+                    "obs", (backend, peer.clone(), run.clone(), budget.seconds, report.clone()))
+            }).transpose()?;
+            Some((peer, recording, obs))
+        }
+    };
 
     scope.component::<AuditedPipeline<B>>("media", (PipelineSpec {
-        mode: config.mode, profile: budget.profile, seconds: budget.seconds,
+        profile: budget.profile, seconds: budget.seconds,
         journal_records: budget.journal_records, receiver_lifetime: budget.receiver_lifetime(),
         stop: *stop, report: report.clone(),
-    }, run, authority, epoch, peer, recording, preflight, output))
+    }, run, authority, epoch, remote))
 }

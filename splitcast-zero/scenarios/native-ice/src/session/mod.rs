@@ -27,7 +27,7 @@ struct Request {
 }
 impl Request {
     fn new(config: Config, stop: Stop) -> Self {
-        Self { config, stop, report: Report::new(config.remote(), config.production_backend.is_some()),
+        Self { config, stop, report: Report::new(config.output.remote(), config.output.production()),
             revocation: Revocation::default(), evidence_peer: EvidencePeer::default() }
     }
 }
@@ -35,8 +35,8 @@ impl Request {
 pub fn run(profile: Profile, mode: Mode, seconds: u64, production_backend: Option<ProductionBackend>, stop: &'static AtomicBool) -> Result<()> {
     ensure!(std::env::var("ZC_ISOLATED_PROBE").as_deref()==Ok("1"), "isolated test only");
     ensure!(!cfg!(debug_assertions), "physical session requires --release");
-    ensure!(mode == Mode::Remote || production_backend.is_none(), "production requires remote receiver");
-    let request = Request::new(Config { budget: Budget::for_profile(profile, seconds)?, mode, production_backend }, Stop(stop));
+    let output = config::Output::new(mode, production_backend)?;
+    let request = Request::new(Config { budget: Budget::for_profile(profile, seconds)?, output }, Stop(stop));
 
     let streaming = State::new(true);
     let mut app = App::new(|scope| {

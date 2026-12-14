@@ -129,7 +129,7 @@ impl Resource for RawRecording {
     }
 }
 
-/// The optional remote endpoint and raw recording capabilities.
+/// A remote endpoint always carries its recording capability.
 pub struct RemoteOutput<P, R, U>(std::marker::PhantomData<fn() -> (P, R, U)>);
 impl<P, R, U> Component for RemoteOutput<P, R, U>
 where
@@ -137,17 +137,14 @@ where
     U: Resource,
     R: Resource<Props = RecorderSpec, Inputs = (Ref<P>, Ref<U>)>,
 {
-    type Props = (bool, EvidencePeer, Ref<U>, RecorderSpec);
-    type Output = (Option<Ref<P>>, Option<Ref<R>>);
+    type Props = (EvidencePeer, Ref<U>, RecorderSpec);
+    type Output = (Ref<P>, Ref<R>);
     fn render(
         scope: &mut Scope<'_>,
-        (remote, evidence, run, spec): Self::Props,
+        (evidence, run, spec): Self::Props,
     ) -> HostResult<Self::Output> {
-        if !remote {
-            return Ok((None, None));
-        }
         let peer = scope.resource::<P>("peer", evidence, ())?;
         let recorder = scope.resource::<R>("recording", spec, (peer.clone(), run))?;
-        Ok((Some(peer), Some(recorder)))
+        Ok((peer, recorder))
     }
 }

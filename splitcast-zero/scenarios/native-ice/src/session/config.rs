@@ -52,9 +52,27 @@ fn long_session_budget_has_finite_caps() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Config {
     pub budget: Budget,
-    pub mode: Mode,
-    pub production_backend: Option<ProductionBackend>,
+    pub output: Output,
 }
-impl Config {
-    pub fn remote(self) -> bool { self.mode == Mode::Remote }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Output {
+    Loopback,
+    Remote(Option<ProductionBackend>),
+}
+impl Output {
+    pub fn new(mode: Mode, backend: Option<ProductionBackend>) -> Result<Self> {
+        match (mode, backend) {
+            (Mode::Loopback, None) => Ok(Self::Loopback),
+            (Mode::Remote, backend) => Ok(Self::Remote(backend)),
+            (Mode::Loopback, Some(_)) => anyhow::bail!("production requires remote receiver"),
+        }
+    }
+    pub fn remote(self) -> bool { matches!(self, Self::Remote(_)) }
+    pub fn production(self) -> bool { matches!(self, Self::Remote(Some(_))) }
+}
+
+#[test]
+fn local_session_cannot_request_remote_production() {
+    assert!(Output::new(Mode::Loopback, Some(ProductionBackend::Software)).is_err());
 }

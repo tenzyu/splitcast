@@ -52,7 +52,6 @@ pub trait PipelineHosts: 'static {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct PipelineSpec {
-    pub mode: Mode,
     pub profile: Profile,
     pub seconds: u64,
     pub journal_records: u64,
@@ -60,6 +59,10 @@ pub struct PipelineSpec {
     pub stop: Stop,
     pub report: Report,
 }
+
+/// A remote session requires a recorder. Production additionally requires
+/// both preflight and output. The local branch holds no remote capabilities.
+pub type RemoteSession<P, R, S, O> = (Ref<P>, Ref<R>, Option<(Ref<S>, Ref<O>)>);
 
 /// Only the stream task escapes. Cross-component constraints refer to
 /// published capabilities, not internal slot names or execution calls.
@@ -70,17 +73,15 @@ impl<B: PipelineHosts> Component for AuditedPipeline<B> {
         Ref<B::Run>,
         Ref<B::Authorization>,
         Ref<B::Epoch>,
-        Option<Ref<B::Peer>>,
-        Option<Ref<B::Recorder>>,
-        Option<Ref<B::ObsSetup>>,
-        Option<Ref<B::Production>>,
+        Option<RemoteSession<B::Peer, B::Recorder, B::ObsSetup, B::Production>>,
     );
     type Output = Ref<B::Stream>;
 
     fn render(
         scope: &mut Scope<'_>,
-        (p, run, auth, epoch, peer, recorder, preflight, production): Self::Props,
+        (p, run, auth, epoch, remote): Self::Props,
     ) -> Result<Self::Output> {
+        let mode = if remote.is_some() { Mode::Remote } else { Mode::Loopback };
         let journal = scope.resource::<B::Journal>(
             "journal",
             JournalSpec {
@@ -102,15 +103,15 @@ impl<B: PipelineHosts> Component for AuditedPipeline<B> {
             "link",
             LinkSpec {
                 lifetime: p.receiver_lifetime,
-                mode: p.mode,
+                mode,
                 report: p.report.clone(),
             },
-            (peer.clone(), run.clone()),
+            (remote.as_ref().map(|(peer, _, _)| peer.clone()), run.clone()),
         )?;
         let sender = scope.resource::<B::Sender>(
             "sender",
             SenderSpec {
-                mode: p.mode,
+                mode,
                 profile: p.profile,
                 stop: p.stop,
                 report: p.report.clone(),
@@ -137,33 +138,31 @@ impl<B: PipelineHosts> Component for AuditedPipeline<B> {
         scope.require_ready(&link, &source)?;
         scope.require_retired(&journal, &auth)?;
         scope.require_retired(&source, &link)?;
-        if let Some(peer) = &peer {
-            scope.require_ready(peer, &journal)?;
-            scope.require_ready(&display, peer)?;
-        }
-        if let Some(preflight) = &preflight {
-            scope.require_ready(&display, preflight)?;
-        }
-        if let Some(recorder) = &recorder {
-            scope.require_ready(recorder, &link)?;
-            if production.is_none() {
-                scope.require_ready(&sender, recorder)?;
-            }
-            scope.require_retired(recorder, &link)?;
-            scope.require_retired(&source, recorder)?;
-            if let Some(production) = &production {
-                scope.require_ready(production, recorder)?;
-            }
-        }
-        if let Some(production) = &production {
-            scope.require_ready(&sender, production)?;
-            scope.require_retired(production, &journal)?;
-        }
+        let (recorder, production) = if let Some((peer, recorder, obs)) = remote {
+            scope.require_ready(&peer, &journal)?;
+            scope.require_ready(&display, &peer)?;
+            scope.require_ready(&recorder, &link)?;
+            scope.require_retired(&recorder, &link)?;
+            scope.require_retired(&source, &recorder)?;
+            let production = if let Some((preflight, output)) = obs {
+                scope.require_ready(&display, &preflight)?;
+                scope.require_ready(&output, &recorder)?;
+                scope.require_ready(&sender, &output)?;
+                scope.require_retired(&output, &journal)?;
+                Some(output)
+            } else {
+                scope.require_ready(&sender, &recorder)?;
+                None
+            };
+            (Some(recorder), production)
+        } else {
+            (None, None)
+        };
 
         scope.resource::<B::Stream>(
             "stream",
             StreamSpec {
-                mode: p.mode,
+                mode,
                 profile: p.profile,
                 seconds: p.seconds,
                 stop: p.stop,
