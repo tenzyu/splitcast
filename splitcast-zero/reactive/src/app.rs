@@ -109,8 +109,10 @@ impl Scope<'_> {
     pub(super) fn resource_ordered<R: Resource>(&mut self, name: &str, props: R::Props, inputs: R::Inputs, lifecycle: Lifecycle) -> Result<Ref<R>> {
         let key = self.occupy(name)?;
         let deps = inputs.dependencies();
+        // Validation, admission and fault retention must see the same claim.
+        let exclusive = crate::resource::host_call(|| Ok(R::exclusive(&props)))?;
         self.graph.add_order(key.clone(), TypeId::of::<R>(), lifecycle)?;
-        self.graph.nodes.insert(key.clone(), Rc::new(Spec::<R> { props, inputs, deps }));
+        self.graph.nodes.insert(key.clone(), Rc::new(Spec::<R> { props, inputs, deps, exclusive }));
         Ok(Ref { key, marker: PhantomData })
     }
     /// Product or component policy: a target must not begin a new physical
@@ -159,7 +161,6 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
     pub fn runtime(&self) -> &Runtime { &self.runtime }
     pub fn output(&self) -> Option<&O> { self.output.as_ref() }
     pub fn get<R: Resource>(&self, reference: &Ref<R>) -> Result<&R> { self.runtime.get(reference) }
-    pub fn get_mut<R: Resource>(&mut self, reference: &Ref<R>) -> Result<&mut R> { self.runtime.get_mut(reference) }
     pub fn run_task<R: Task>(&mut self, reference: &Ref<R>) -> Result<R::Output> {
         if self.closed || self.desired.is_none()
             || self.watches.iter().any(|w| w.version.get() != w.observed) {

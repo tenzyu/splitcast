@@ -66,12 +66,23 @@ impl<R: Resource> Ref<R> {
 
 /// Affine payload held by a host resource. Moving it to a dependent cannot
 /// accidentally clone the payload or consume the same generation twice.
+///
+/// A shared observation cannot bypass the mount capability.
+/// ```compile_fail,E0596
+/// use splitcast_zero_reactive::{AffineResource, Result};
+/// fn steal<R: AffineResource>(owner: &R) -> Result<R::Payload> {
+///     owner.transfer().take()
+/// }
+/// ```
 pub struct Transfer<T>(RefCell<Option<T>>);
 impl<T> Transfer<T> {
     pub fn new(value: T) -> Self {
         Self(RefCell::new(Some(value)))
     }
-    pub fn take(&self) -> Result<T> {
+    pub fn take(&mut self) -> Result<T> {
+        self.claim()
+    }
+    fn claim(&self) -> Result<T> {
         self.0
             .try_borrow_mut()
             .map_err(|_| Error::new("transfer is borrowed"))?
@@ -343,9 +354,9 @@ impl<R: Resource> Host for R {
 }
 
 pub(super) struct Mounted {
-    pub(super) kind: TypeId,
-    pub(super) props: Box<dyn Any>,
-    pub(super) inputs: Box<dyn Any>,
+    // Keep the exact declaration accepted by the native host, even while
+    // a successor is desired or an obsolete generation is draining.
+    pub(super) spec: Rc<dyn crate::graph::Declaration>,
     pub(super) key: Key,
     pub(super) deps: Vec<Binding>,
     pub(super) host: Box<dyn Host>,
@@ -357,7 +368,6 @@ pub(super) struct Mounted {
     pub(super) retire_after: Vec<OrderRef>,
     pub(super) operation: Option<PendingOperation>,
     pub(super) policy: Handover,
-    pub(super) exclusive: Option<ExclusiveKey>,
 }
 /// Native bindings are immutable for the lifetime of a physical owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -397,7 +407,7 @@ impl Registry {
             .map(|d| {
                 let owner = self
                     .published(&d.key)
-                    .filter(|n| n.kind == d.kind && !self.hidden.contains(&n.generation))
+                    .filter(|n| n.spec.kind() == d.kind && !self.hidden.contains(&n.generation))
                     .ok_or_else(|| Error::new(format!("dependency unavailable: {}", d.key)))?;
                 Ok(Binding {
                     dependency: d.clone(),
@@ -421,22 +431,30 @@ pub(super) fn host_call<T>(call: impl FnOnce() -> Result<T>) -> Result<T> {
         .map_err(|_| Error::new("host callback panicked"))?
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Callback {
+    Mount,
+    Live,
+    Operation(Operation),
+}
+
 /// Only declared, mounted dependencies are accessible to host callbacks.
 pub struct Access<'a> {
     pub(super) registry: &'a Registry,
     pub(super) allowed: &'a [Binding],
-    pub(super) mounting: bool,
-    pub(super) cleanup: bool,
-    pub(super) operation: Option<Operation>,
+    pub(super) callback: Callback,
 }
 impl Access<'_> {
     /// Present only while invoking a readiness or retirement operation.
     pub fn operation(&self) -> Option<Operation> {
-        self.operation
+        match self.callback {
+            Callback::Operation(ticket) => Some(ticket),
+            Callback::Mount | Callback::Live => None,
+        }
     }
 
     pub fn take<R: AffineResource>(&self, input: &Consume<R>) -> Result<R::Payload> {
-        if !self.mounting
+        if !matches!(self.callback, Callback::Mount)
             || !self.allowed.iter().any(|b| {
                 b.dependency.key == input.0.key
                     && b.dependency.kind == TypeId::of::<R>()
@@ -445,7 +463,7 @@ impl Access<'_> {
         {
             return Err(Error::new("undeclared affine consumption"));
         }
-        self.get(input.reference())?.transfer().take()
+        self.get(input.reference())?.transfer().claim()
     }
 
     pub fn check_dependencies(&self) -> Result<()> {
@@ -455,18 +473,16 @@ impl Access<'_> {
                 .registry
                 .owners
                 .get(&binding.generation)
-                .filter(|n| n.kind == dep.kind && self.registry.usable(binding.generation))
+                .filter(|n| n.spec.kind() == dep.kind && self.registry.usable(binding.generation))
                 .ok_or_else(|| Error::new(format!("dependency unavailable: {}", dep.key)))?;
             let access = Access {
                 registry: self.registry,
                 allowed: &node.deps,
-                mounting: false,
-                cleanup: false,
-                operation: None,
+                callback: Callback::Live,
             };
             match host_call(|| {
                 node.host
-                    .observe(node.props.as_ref(), node.inputs.as_ref(), &access)
+                    .observe(node.spec.props(), node.spec.inputs(), &access)
             })? {
                 Health::Current => {}
                 Health::Replace => {
@@ -495,7 +511,8 @@ impl Access<'_> {
             .owners
             .get(&binding.generation)
             .filter(|n| {
-                self.cleanup
+                self.operation()
+                    .is_some_and(|op| op.kind() == crate::OperationKind::Retirement)
                     || (n.phase.published() && !self.registry.hidden.contains(&binding.generation))
             })
             .ok_or_else(|| Error::new(format!("dependency unavailable: {}", reference.key)))?;

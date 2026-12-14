@@ -2,7 +2,9 @@
 //! not ownership. The native bindings are fixed at acquisition.
 use crate::graph::{Graph, OrderRef, topo};
 use crate::model::{Evidence, Intent, Phase};
-use crate::resource::{Binding, Edge, Mounted, PendingOperation, Registry, host_call, typed};
+use crate::resource::{
+    Binding, Callback, Edge, Mounted, PendingOperation, Registry, host_call, typed,
+};
 use crate::{
     Access, Completion, Error, ExclusiveKey, Handover, Health, Key, Operation, OperationKind,
     Readiness, Ref, Resource, Result, Retirement, Task,
@@ -54,6 +56,14 @@ struct Fault {
 }
 #[must_use]
 #[derive(Default)]
+/// Published owners cannot be overwritten without retirement evidence.
+/// ```compile_fail,E0599
+/// use splitcast_zero_reactive::{Ref, Resource, Result, Runtime};
+/// fn replace<R: Resource>(rt: &mut Runtime, key: &Ref<R>, value: R) -> Result<()> {
+///     *rt.get_mut(key)? = value;
+///     Ok(())
+/// }
+/// ```
 pub struct Runtime {
     registry: Registry,
     // One physical fault ledger, including non-callable acquisition/drop
@@ -227,21 +237,6 @@ impl Runtime {
         })
     }
 
-    fn native_access<'a>(
-        &'a self,
-        node: &'a Mounted,
-        cleanup: bool,
-        operation: Option<Operation>,
-    ) -> Access<'a> {
-        Access {
-            registry: &self.registry,
-            allowed: &node.deps,
-            mounting: false,
-            cleanup,
-            operation,
-        }
-    }
-
     /// Revoke only actual users of invalid physical generations. Old owners
     /// still hold their dependencies until certified retirement.
     fn revoke_invalid(&mut self) {
@@ -332,7 +327,7 @@ impl Runtime {
                     .registry
                     .owners
                     .values()
-                    .any(|n| n.exclusive == Some(claim))
+                    .any(|n| n.spec.exclusive() == Some(claim))
         }) {
             return Ok(None);
         }
@@ -372,7 +367,7 @@ impl Runtime {
         }
         self.next_generation = id;
         match host_call(|| {
-            spec.mount(
+            spec.clone().mount(
                 key.clone(),
                 &self.registry,
                 &bindings,
@@ -441,13 +436,11 @@ impl Runtime {
             let access = Access {
                 registry: &self.registry,
                 allowed: &node.deps,
-                mounting: false,
-                cleanup: false,
-                operation: Some(ticket),
+                callback: Callback::Operation(ticket),
             };
             host_call(|| {
                 node.host
-                    .ready(node.props.as_ref(), node.inputs.as_ref(), &access)
+                    .ready(node.spec.props(), node.spec.inputs(), &access)
             })
         };
         match result {
@@ -517,7 +510,7 @@ impl Runtime {
         self.registry.unlink(&node);
         self.registry.hidden.remove(&generation);
         let deps = std::mem::take(&mut node.deps);
-        let exclusive = node.exclusive;
+        let exclusive = node.spec.exclusive();
         if let Err(error) = host_call(|| {
             drop(node);
             Ok(())
@@ -561,13 +554,11 @@ impl Runtime {
             let access = Access {
                 registry: &self.registry,
                 allowed: &node.deps,
-                mounting: false,
-                cleanup: true,
-                operation: Some(ticket),
+                callback: Callback::Operation(ticket),
             };
             host_call(|| {
                 node.host
-                    .retire(node.props.as_ref(), node.inputs.as_ref(), &access)
+                    .retire(node.spec.props(), node.spec.inputs(), &access)
             })
         };
         match result {
@@ -662,12 +653,18 @@ impl Runtime {
         // Physical binding mismatch matters even if the logical declaration
         // is equal. Strict revisions and affine claims propagate separately.
         loop {
+            // Bindings always point to earlier acquisitions. A forward pass
+            // closes all downstream edges, regardless of lexical key order.
+            // Only a reverse affine claim can require another pass.
             let mut changed = false;
-            for (key, id) in &self.registry.primary {
+            for (id, node) in &self.registry.owners {
+                let key = &node.key;
+                if self.registry.primary.get(key) != Some(id) {
+                    continue;
+                }
                 if changes.get(key).is_some_and(|i| i.removes()) || self.blocked_intent(key) {
                     continue;
                 }
-                let node = &self.registry.owners[id];
                 if node.deps.iter().any(|b| {
                     self.registry.primary.get(&b.dependency.key) != Some(&b.generation)
                         || self
@@ -682,7 +679,6 @@ impl Runtime {
                         }
                 }) {
                     changes.insert(key.clone(), Intent::Replace);
-                    changed = true;
                 }
             }
             for (key, spec) in &graph.nodes {
@@ -785,7 +781,7 @@ impl Runtime {
             if !policy.can_prepare(true)
                 || spec
                     .exclusive()
-                    .is_some_and(|claim| old.exclusive == Some(claim))
+                    .is_some_and(|claim| old.spec.exclusive() == Some(claim))
             {
                 continue;
             }
@@ -969,7 +965,7 @@ impl Runtime {
                         .checked_add(1)
                         .ok_or_else(|| Error::new("revision exhausted"))
                         .and_then(|revision| {
-                            host_call(|| graph.nodes[key].update(&mut old, &self.registry))
+                            host_call(|| graph.nodes[key].clone().update(&mut old, &self.registry))
                                 .map(|()| old.revision = revision)
                         });
                     let failed = result.is_err();
@@ -1140,7 +1136,7 @@ impl Runtime {
         let node = self
             .available(key)
             .ok_or_else(|| Error::new("task unavailable"))?;
-        if node.kind != TypeId::of::<R>() || node.invoked {
+        if node.spec.kind() != TypeId::of::<R>() || node.invoked {
             return Err(Error::new("task unavailable or already invoked"));
         }
         let id = node.generation;
@@ -1153,14 +1149,12 @@ impl Runtime {
                 .downcast_mut::<R>()
                 .ok_or_else(|| Error::new("wrong task type"))?;
             task.run(
-                typed(node.props.as_ref())?,
-                typed(node.inputs.as_ref())?,
+                typed(node.spec.props())?,
+                typed(node.spec.inputs())?,
                 &Access {
                     registry: &self.registry,
                     allowed: &node.deps,
-                    mounting: false,
-                    cleanup: false,
-                    operation: None,
+                    callback: Callback::Live,
                 },
             )
         });
@@ -1198,9 +1192,13 @@ impl Runtime {
         }
         let result = host_call(|| {
             n.host.observe(
-                n.props.as_ref(),
-                n.inputs.as_ref(),
-                &self.native_access(n, false, None),
+                n.spec.props(),
+                n.spec.inputs(),
+                &Access {
+                    registry: &self.registry,
+                    allowed: &n.deps,
+                    callback: Callback::Live,
+                },
             )
         });
         match result {
@@ -1222,17 +1220,6 @@ impl Runtime {
         self.available(&reference.key)
             .and_then(|n| n.host.any().downcast_ref::<R>())
             .ok_or_else(|| Error::new(format!("resource unavailable {}", reference.key)))
-    }
-    pub fn get_mut<R: Resource>(&mut self, reference: &Ref<R>) -> Result<&mut R> {
-        let id = self
-            .available(&reference.key)
-            .map(|n| n.generation)
-            .ok_or_else(|| Error::new(format!("resource unavailable {}", reference.key)))?;
-        self.registry
-            .owners
-            .get_mut(&id)
-            .and_then(|n| n.host.any_mut().downcast_mut::<R>())
-            .ok_or_else(|| Error::new("wrong resource type"))
     }
 }
 impl Drop for Runtime {

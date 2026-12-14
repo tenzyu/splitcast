@@ -610,3 +610,111 @@ fn old_observation_failure_cannot_veto_independent_preparing_successor() -> Resu
     app.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn mounted_generation_reuses_the_validated_declaration() -> Result<()> {
+    thread_local! {
+        static CLAIMS: Cell<u32> = const { Cell::new(0) };
+        static CLONES: Cell<u32> = const { Cell::new(0) };
+    }
+    #[derive(Eq, PartialEq)]
+    struct Config(u32);
+    impl Clone for Config {
+        fn clone(&self) -> Self {
+            CLONES.with(|n| n.set(n.get() + 1));
+            Self(self.0)
+        }
+    }
+    struct Owner(u32);
+    impl Resource for Owner {
+        type Props = Config;
+        type Inputs = ();
+        fn exclusive(_: &Config) -> Option<ExclusiveKey> {
+            CLAIMS.with(|n| n.set(n.get() + 1));
+            Some(ExclusiveKey::of::<Self>(1))
+        }
+        fn mount(p: &Config, _: &(), _: &Access<'_>) -> Result<Self> {
+            Ok(Self(p.0))
+        }
+        fn change(_: &Config, _: &Config) -> Change {
+            Change::Update
+        }
+        fn update(&mut self, p: &Config, _: &(), _: &Access<'_>) -> Result<()> {
+            self.0 = p.0;
+            Ok(())
+        }
+        fn retire(&mut self, p: &Config, _: &(), _: &Access<'_>) -> Result<Retirement> {
+            assert_eq!(self.0, p.0);
+            Ok(Retirement::Ready)
+        }
+    }
+    let state = State::new(1);
+    let mut app = App::new(|s| {
+        let p = Config(s.read(&state));
+        s.resource::<Owner>("owner", p, ())
+    });
+    app.flush()?;
+    app.set(&state, 2)?;
+    app.flush()?;
+    app.shutdown()?;
+    assert_eq!(CLAIMS.with(Cell::get), 2);
+    assert_eq!(CLONES.with(Cell::get), 0);
+    Ok(())
+}
+
+#[test]
+fn invalidation_matches_forward_reference_for_reverse_sorted_keys() -> Result<()> {
+    struct Chain;
+    impl Resource for Chain {
+        type Props = bool;
+        type Inputs = (Option<Ref<Self>>, Option<Identity<Self>>);
+        fn mount(_: &bool, _: &Self::Inputs, _: &Access<'_>) -> Result<Self> {
+            Ok(Self)
+        }
+        fn change(_: &bool, _: &bool) -> Change {
+            Change::Update
+        }
+        fn update(&mut self, _: &bool, _: &Self::Inputs, _: &Access<'_>) -> Result<()> {
+            Ok(())
+        }
+        fn retire(&mut self, _: &bool, _: &Self::Inputs, _: &Access<'_>) -> Result<Retirement> {
+            Ok(Retirement::Ready)
+        }
+    }
+    for edges in 0..32 {
+        for edits in 0..64 {
+            let state = State::new(0);
+            let mut app = App::new(|s| {
+                let mask = s.read(&state);
+                let mut refs: Vec<Ref<Chain>> = vec![];
+                for (i, name) in ["z", "y", "x", "c", "b", "a"].iter().enumerate() {
+                    let parent = refs.last().cloned();
+                    let inputs = if i > 0 && edges & (1 << (i - 1)) != 0 {
+                        (parent, None)
+                    } else {
+                        (None, parent.map(Identity::new))
+                    };
+                    refs.push(s.resource::<Chain>(name, mask & (1 << i) != 0, inputs)?);
+                }
+                Ok(refs)
+            });
+            app.flush()?;
+            let stamps = |refs: &[Ref<Chain>], rt: &Runtime| {
+                refs.iter().map(|r| rt.stamp(r)).collect::<Result<Vec<_>>>()
+            };
+            let before = stamps(app.output().unwrap(), app.runtime())?;
+            app.set(&state, edits)?;
+            let after = stamps(app.output().unwrap(), app.runtime())?;
+            // The first strict edge out of an edited node cuts the chain.
+            // Every node beyond that cut must bind a new physical parent.
+            let cut = (0..5).find(|i| edits & edges & (1 << i) != 0);
+            for (i, (a, b)) in before.iter().zip(after).enumerate() {
+                let replaced = cut.is_some_and(|j| i > j);
+                assert_eq!(a.generation() != b.generation(), replaced);
+                assert_eq!(b.revision() != a.revision(), !replaced && edits & (1 << i) != 0);
+            }
+            app.shutdown()?;
+        }
+    }
+    Ok(())
+}

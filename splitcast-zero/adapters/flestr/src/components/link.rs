@@ -243,7 +243,7 @@ mod tests {
     fn actual_managed_workers_retire_after_affine_driver_transfer() -> Result<()> {
         let sink = Counter::default();
         let (driver, keys, receiver) = LinkInner::loopback(sink)?;
-        let transfer = Transfer::new((driver, keys));
+        let mut transfer = Transfer::new((driver, keys));
         let (driver, keys) = transfer.take()?;
         assert!(transfer.take().is_err());
         let media = flestr::CodedSenderMedia {

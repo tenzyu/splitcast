@@ -495,7 +495,7 @@ fn commit_feedback_has_bounded_fixed_point() -> Result<()> {
 
 #[test]
 fn affine_payload_cannot_be_transferred_twice() -> Result<()> {
-    let t = Transfer::new(String::from("native handle"));
+    let mut t = Transfer::new(String::from("native handle"));
     assert!(t.is_available());
     assert_eq!(t.take()?, "native handle");
     assert!(!t.is_available());
@@ -551,7 +551,9 @@ impl Resource for Consumer {
     type Props = u32;
     type Inputs = Consume<Payload>;
     fn mount(_: &u32, p: &Self::Inputs, a: &Access<'_>) -> Result<Self> {
-        Ok(Self(a.take(p)?))
+        let payload = a.take(p)?;
+        assert!(a.take(p).is_err());
+        Ok(Self(payload))
     }
     fn retire(&mut self, _: &Self::Props, _: &Self::Inputs, _: &Access<'_>) -> Result<Retirement> { Ok(Retirement::Ready) }
 }

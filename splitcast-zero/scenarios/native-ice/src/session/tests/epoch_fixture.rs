@@ -68,7 +68,7 @@ fn actual_driver_affine_owner_releases_socket_fd() -> Result<()> {
     let inode = fs::metadata(format!("/proc/self/fd/{}", tx.as_raw_fd()))?.ino();
     let driver = Driver::from_socket(tx, rx.local_addr()?, DEFAULT_BUFFER_BYTES)
         .map_err(|e| splitcast_zero_reactive::Error::new(e.to_string()))?;
-    let transfer = Transfer::new(driver);
+    let mut transfer = Transfer::new(driver);
     let driver = transfer.take()?;
     assert!(transfer.take().is_err());
     let target = PathBuf::from(format!("socket:[{inode}]"));

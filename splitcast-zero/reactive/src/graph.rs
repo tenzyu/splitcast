@@ -1,6 +1,6 @@
 //! Immutable declarations, graph validation and dependency ordering.
 use crate::{Error, Result, Access, Change, Dependency, Key, Resource, Handover, ExclusiveKey};
-use crate::resource::{Edge, Mounted, Binding, Registry};
+use crate::resource::{Callback, Edge, Mounted, Binding, Registry};
 use crate::model::{Intent, Phase};
 use std::{any::{Any, TypeId}, collections::{BTreeMap, BTreeSet}, rc::Rc};
 
@@ -12,56 +12,59 @@ pub(super) struct Lifecycle { pub(super) start_after: Vec<OrderRef>, pub(super) 
 pub(super) trait Declaration {
     fn as_any(&self) -> &dyn Any;
     fn same_values(&self, other: &dyn Declaration) -> bool;
+    fn props(&self) -> &dyn Any;
+    fn inputs(&self) -> &dyn Any;
     fn kind(&self) -> TypeId;
     fn deps(&self) -> &[Dependency];
     fn diff(&self, old: &Mounted) -> Intent;
     fn handover(&self, old: &Mounted) -> Handover;
     fn exclusive(&self) -> Option<ExclusiveKey>;
-    fn mount(&self, key: Key, graph: &Registry, deps: &[Binding], retire_after: &[OrderRef]) -> Result<Mounted>;
-    fn update(&self, old: &mut Mounted, graph: &Registry) -> Result<()>;
+    fn mount(self: Rc<Self>, key: Key, graph: &Registry, deps: &[Binding], retire_after: &[OrderRef]) -> Result<Mounted>;
+    fn update(self: Rc<Self>, old: &mut Mounted, graph: &Registry) -> Result<()>;
 }
-pub(super) struct Spec<R: Resource> { pub(super) props: R::Props, pub(super) inputs: R::Inputs, pub(super) deps: Vec<Dependency> }
+pub(super) struct Spec<R: Resource> { pub(super) props: R::Props, pub(super) inputs: R::Inputs, pub(super) deps: Vec<Dependency>, pub(super) exclusive: Option<ExclusiveKey> }
 impl<R: Resource> Declaration for Spec<R> {
     fn as_any(&self) -> &dyn Any { self }
     fn same_values(&self, other: &dyn Declaration) -> bool {
         other.as_any().downcast_ref::<Self>().is_some_and(|o|
             self.props == o.props && self.inputs == o.inputs)
     }
+    fn props(&self) -> &dyn Any { &self.props }
+    fn inputs(&self) -> &dyn Any { &self.inputs }
     fn kind(&self) -> TypeId { TypeId::of::<R>() }
     fn deps(&self) -> &[Dependency] { &self.deps }
     fn diff(&self, old: &Mounted) -> Intent {
-        if old.exclusive != self.exclusive() { return Intent::Replace; }
-        if old.phase.retiring() || old.kind != self.kind() { return Intent::Replace; }
-        if old.inputs.downcast_ref::<R::Inputs>() != Some(&self.inputs) || !old.deps.iter().map(|b| &b.dependency).eq(self.deps.iter()) {
+        if old.spec.exclusive() != self.exclusive() { return Intent::Replace; }
+        if old.phase.retiring() || old.spec.kind() != self.kind() { return Intent::Replace; }
+        // A memoized component shares its immutable declaration with the owner.
+        if old.spec.as_any().downcast_ref::<Self>().is_some_and(|spec| std::ptr::eq(self, spec)) {
+            return Intent::Keep;
+        }
+        if old.spec.inputs().downcast_ref::<R::Inputs>() != Some(&self.inputs) || !old.deps.iter().map(|b| &b.dependency).eq(self.deps.iter()) {
             return Intent::Replace;
         }
-        let previous = old.props.downcast_ref::<R::Props>().expect("internal type invariant");
+        let previous = old.spec.props().downcast_ref::<R::Props>().expect("internal type invariant");
         if previous == &self.props { Intent::Keep } else if !old.phase.published() { Intent::Replace } else {
             match R::change(previous, &self.props) {
                 Change::Update => Intent::Update, Change::Replace => Intent::Replace,
             }
         }
     }
-    fn exclusive(&self) -> Option<ExclusiveKey> { R::exclusive(&self.props) }
+    fn exclusive(&self) -> Option<ExclusiveKey> { self.exclusive }
     fn handover(&self, old: &Mounted) -> Handover {
-        if old.kind != self.kind() { return Handover::Exclusive; }
-        R::handover(old.props.downcast_ref::<R::Props>().expect("internal type invariant"), &self.props)
+        if old.spec.kind() != self.kind() { return Handover::Exclusive; }
+        R::handover(old.spec.props().downcast_ref::<R::Props>().expect("internal type invariant"), &self.props)
     }
-    fn mount(&self, key: Key, graph: &Registry, deps: &[Binding], retire_after: &[OrderRef]) -> Result<Mounted> {
-        // Clone declarative data before acquiring the native handle.
-        let props = Box::new(self.props.clone());
-        let inputs = Box::new(self.inputs.clone());
+    fn mount(self: Rc<Self>, key: Key, graph: &Registry, deps: &[Binding], retire_after: &[OrderRef]) -> Result<Mounted> {
         let retire_after = retire_after.to_vec();
-        let exclusive = self.exclusive();
-        let host = R::mount(&self.props, &self.inputs, &Access { registry: graph, allowed: deps, mounting: true, cleanup: false, operation: None })?;
-        Ok(Mounted { key, kind: self.kind(), props, inputs, deps: vec![],
-            host: Box::new(host), phase: Phase::acquired(), generation: 0, revision: 0, claimed: false, invoked: false, retire_after, operation: None, policy: Handover::Exclusive, exclusive })
+        let host = R::mount(&self.props, &self.inputs, &Access { registry: graph, allowed: deps, callback: Callback::Mount })?;
+        Ok(Mounted { key, spec: self, deps: vec![],
+            host: Box::new(host), phase: Phase::acquired(), generation: 0, revision: 0, claimed: false, invoked: false, retire_after, operation: None, policy: Handover::Exclusive })
     }
-    fn update(&self, old: &mut Mounted, graph: &Registry) -> Result<()> {
-        let props = Box::new(self.props.clone());
+    fn update(self: Rc<Self>, old: &mut Mounted, graph: &Registry) -> Result<()> {
         let host = old.host.any_mut().downcast_mut::<R>().expect("internal type invariant");
-        R::update(host, &self.props, &self.inputs, &Access { registry: graph, allowed: &old.deps, mounting: false, cleanup: false, operation: None })?;
-        old.props = props;
+        R::update(host, &self.props, &self.inputs, &Access { registry: graph, allowed: &old.deps, callback: Callback::Live })?;
+        old.spec = self;
         Ok(())
     }
 }
