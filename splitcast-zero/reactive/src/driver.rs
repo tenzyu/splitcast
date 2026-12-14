@@ -47,10 +47,11 @@ fn drive(
 ) -> Result<Outcome> {
     let mut outcome = step()?;
     for _ in 0..retries {
-        if !matches!(outcome.progress, Progress::Poll(_) | Progress::Recompute) {
-            break;
+        match outcome.progress {
+            Progress::Poll(_) => std::thread::sleep(interval),
+            Progress::Recompute => {}
+            _ => break,
         }
-        std::thread::sleep(interval);
         outcome = step()?;
     }
     Ok(outcome)

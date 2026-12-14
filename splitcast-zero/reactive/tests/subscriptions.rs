@@ -204,3 +204,43 @@ fn local_membership_matches_fresh_evaluation() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_changed_export_can_remove_another_dirty_reader_before_it_runs() -> Result<()> {
+    for (gate, child) in [("z", "a"), ("a", "z")] {
+        let enabled = State::new(0);
+        let value = State::new(1);
+        let mut app = App::new(|s| {
+            if s.component::<Parity>(gate, enabled.clone())? {
+                s.include::<Leaf>(child, value.clone())?;
+            }
+            Ok(())
+        });
+        app.step()?.require_stable()?;
+        assert_eq!(app.runtime().mounted_len(), 2);
+        enabled.set(1);
+        value.set(100); // Evaluating the withdrawn leaf would panic.
+        app.step()?.require_stable()?;
+        assert!(app.runtime().retirement_certified());
+    }
+    Ok(())
+}
+
+#[test]
+fn independent_included_leaves_still_coalesce_without_replaying_the_parent() -> Result<()> {
+    let a = State::new(0);
+    let b = State::new(0);
+    let mut app = App::new(|s| {
+        s.include::<Leaf>("a", a.clone())?;
+        s.include::<Leaf>("b", b.clone())
+    });
+    app.flush()?;
+    a.set(100);
+    a.set(1);
+    b.set(1);
+    app.step()?.require_stable()?;
+    assert_eq!(app.runtime().mounted_len(), 4);
+    assert_eq!(app.render_count(), 1);
+    app.shutdown()?;
+    Ok(())
+}

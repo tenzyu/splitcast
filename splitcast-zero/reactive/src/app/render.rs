@@ -7,13 +7,15 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
     pub(super) fn render_changes(&mut self, dirty: &BTreeSet<Key>) -> Result<Option<Delta>> {
         let mut staged = ComponentStore::new();
         let mut local = StateStore::new();
-        // Never evaluate a child speculatively when a dirty parent may
-        // remove it, change its props, or invalidate its input contract.
+        // A consumed result can change which siblings the parent declares.
+        // Key order is not evaluation order. For a batch, only independently
+        // closed leaves can run before evaluating their parent.
         if let Some(graph) = self.desired.as_mut()
             && dirty.iter().all(|k| {
-                self.components
-                    .get(k)
-                    .is_some_and(|c| c.children.is_empty())
+                self.components.get(k).is_some_and(|c| {
+                    c.children.is_empty()
+                        && (dirty.len() == 1 || c.equal.is_none() || c.output.is::<()>())
+                })
             })
         {
             let mut changes = Vec::new();

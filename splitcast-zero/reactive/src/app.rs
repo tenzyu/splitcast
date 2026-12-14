@@ -378,7 +378,6 @@ impl<O, F: Fn(&mut Scope<'_>) -> Result<O>> App<F, O> {
                 .is_none_or(|d| d.topology || !d.keys.is_empty());
         }
         if !changed && !self.pending {
-            self.runtime.events.clear();
             return Ok(Status::Stable);
         }
         // A pending physical transition can require work even when all

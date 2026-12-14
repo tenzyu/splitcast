@@ -365,6 +365,10 @@ have sound equality. External mutable state without a tracked read cannot
 invalidate a pure computation. Do not place native effects in render.
 
 An isolated batch of leaf readers can run without invoking the root.
+If multiple readers change and one exports a consumed non-unit result,
+replay the parent first. One result can control the presence or props
+of another child. Visiting subscribers in key order could run a removed
+child with invalid inputs.
 Patch changed specs into the desired graph and the cached ancestors.
 Topology edits stage a graph copy for validation before publication.
 A changed consumed result, a change to temporal predicates or local state
