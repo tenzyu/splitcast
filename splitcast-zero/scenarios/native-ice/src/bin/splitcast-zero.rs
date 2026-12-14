@@ -2,7 +2,11 @@ use anyhow::{Context, Result, bail, ensure};
 use std::sync::atomic::{AtomicBool, Ordering};
 use splitcast_zero_native_ice::{ProductionBackend, Profile};
 
+#[path = "splitcast-zero/recordings.rs"]
+mod recordings;
+
 const HELP: &str = "Usage: splitcast-zero run (--diagnostic --seconds 3..600 | --product --seconds 3..3600) [--local-obs | --loopback | --production software|gpu]\n\
+Receiver: splitcast-zero recordings RUN_ID (stdin lines: positive take number or 0 for off)\n\
 Both profiles require an authorized isolated R10 capture session (ZC_ISOLATED_PROBE=1).\n\
 Ctrl+C requests a cooperative sender stop; it does not stop the game.\n\
 Starts an isolated game, owns capture authorization and the remote recorder, then collects evidence.";
@@ -33,6 +37,7 @@ fn install_stop_handler() -> Result<()> {
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Help,
+    Recordings(String),
     LocalObs { profile: Profile, seconds: u64 },
     Run { profile: Profile, seconds: u64, remote: bool, production: Option<ProductionBackend> },
 }
@@ -40,6 +45,10 @@ enum Command {
 fn parse(args: &[String]) -> Result<Command> {
     if args.is_empty() || args == ["--help"] || args == ["run", "--help"] {
         return Ok(Command::Help);
+    }
+    if let [command, id] = args && command == "recordings" {
+        ensure!(id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "invalid run identity");
+        return Ok(Command::Recordings(id.clone()));
     }
     ensure!(args.first().is_some_and(|a| a == "run"), "unknown command");
     let mut profile = None;
@@ -80,6 +89,12 @@ fn parse(args: &[String]) -> Result<Command> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match parse(&args)? {
+        Command::Recordings(id) => {
+            ensure!(std::env::var("ZC_ISOLATED_PROBE").as_deref() == Ok("1"), "isolated test only");
+            ensure!(!cfg!(debug_assertions), "release build required");
+            install_stop_handler()?;
+            recordings::run(&id)
+        }
         Command::Help => { println!("{HELP}"); Ok(()) }
         Command::LocalObs { profile, seconds } => {
             ensure!(std::env::var("ZC_ISOLATED_PROBE").as_deref() == Ok("1"), "isolated test only");

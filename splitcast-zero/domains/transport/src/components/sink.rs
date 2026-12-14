@@ -4,11 +4,10 @@ use splitcast_zero_reactive::{Access, Error, Health, Ref, Resource, Result, Reti
 use std::{
     cell::{Cell, RefCell},
     fs::{self, OpenOptions},
-    io,
+    io::{self, Write},
     marker::PhantomData,
-    net::{Ipv4Addr, Shutdown, TcpStream},
     num::NonZeroU16,
-    os::{fd::OwnedFd, unix::fs::OpenOptionsExt},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -16,20 +15,20 @@ use std::{
 
 /// No SSH, driver, capture, or receiver shutdown capability is needed.
 pub trait RecordingSource: Resource {
-    fn recording_port(&self) -> NonZeroU16;
+    fn recording_port(&self) -> Result<NonZeroU16>;
 }
 
 #[derive(Clone, Copy)]
 enum Phase {
     Recording,
     Draining(Instant),
+    Aborting,
     Reaped,
 }
 
 /// Props select a fresh output in a private, caller-owned directory. A
 /// successful muxer exit publishes the file, without certifying A/V quality.
 pub struct RecordingSink<S> {
-    socket: TcpStream,
     child: RefCell<Child>,
     phase: Cell<Phase>,
     staging: PathBuf,
@@ -42,30 +41,30 @@ impl<S> RecordingSink<S> {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let staging = destination.with_added_extension("part");
-        let socket = TcpStream::connect_timeout(
-            &(Ipv4Addr::LOCALHOST, port.get()).into(),
-            Duration::from_secs(1),
-        )?;
-        let input = OwnedFd::from(socket.try_clone()?);
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&staging)?;
-        // A connected descriptor limits the demuxer to this subscription.
-        // Control-plane reconciliation never handles individual packets.
+        // Reserve stdin for FFmpeg's quit command. A byte-level EOF can
+        // silently publish half a PCM or H.264 packet even with -xerror.
+        // Only the typed loopback port contributes to the input URL.
         let child = Command::new("ffmpeg")
             .args([
-                "-nostdin",
+                "-stdin",
                 "-v",
                 "error",
                 "-xerror",
                 "-protocol_whitelist",
-                "pipe",
+                "tcp",
+                "-probesize",
+                "32",
+                "-abort_on",
+                "empty_output+empty_output_stream",
                 "-f",
                 "nut",
                 "-i",
-                "pipe:0",
+                &format!("tcp://127.0.0.1:{port}"),
                 "-map",
                 "0:v:0",
                 "-map",
@@ -80,12 +79,11 @@ impl<S> RecordingSink<S> {
                 "matroska",
                 "pipe:1",
             ])
-            .stdin(Stdio::from(input))
+            .stdin(Stdio::piped())
             .stdout(file)
             .spawn()
             .inspect_err(|_| discard(&staging))?;
         Ok(Self {
-            socket,
             child: RefCell::new(child),
             phase: Cell::new(Phase::Recording),
             staging,
@@ -105,7 +103,7 @@ impl<S: RecordingSource> Resource for RecordingSink<S> {
     type Inputs = Ref<S>;
 
     fn mount(path: &PathBuf, source: &Ref<S>, a: &Access<'_>) -> Result<Self> {
-        Self::start(a.get(source)?.recording_port(), path)
+        Self::start(a.get(source)?.recording_port()?, path)
             .map_err(|e| Error::rejected(format!("recording start: {e}")))
     }
 
@@ -127,24 +125,31 @@ impl<S: RecordingSource> Resource for RecordingSink<S> {
                 self.phase.set(Phase::Reaped);
                 return Err(Error::new(format!("recording exited early: {status}")));
             }
-            // Signal EOF only to this subscriber. The source and all other
-            // subscriptions remain live while FFmpeg writes the trailer.
-            match self.socket.shutdown(Shutdown::Read) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotConnected => {}
-                Err(e) => return Err(e.into()),
+            // FFmpeg stops scheduling complete packets and writes its own
+            // trailer. A stalled input may never service q. Never publish
+            // after a failed command or an expired deadline.
+            let child = self.child.get_mut();
+            self.phase.set(Phase::Aborting);
+            if child
+                .stdin
+                .take()
+                .is_some_and(|mut control| control.write_all(b"q").is_ok())
+            {
+                self.phase
+                    .set(Phase::Draining(Instant::now() + Duration::from_secs(5)));
             }
-            self.phase
-                .set(Phase::Draining(Instant::now() + Duration::from_secs(5)));
         }
         let Some(status) = self.child.get_mut().try_wait()? else {
             if matches!(self.phase.get(), Phase::Draining(deadline) if Instant::now() >= deadline) {
+                self.phase.set(Phase::Aborting);
+            }
+            if matches!(self.phase.get(), Phase::Aborting) {
                 self.child.get_mut().kill()?;
             }
             return Ok(Retirement::Pending);
         };
-        self.phase.set(Phase::Reaped);
-        if !status.success() || self.staging.metadata()?.len() == 0 {
+        let drained = matches!(self.phase.replace(Phase::Reaped), Phase::Draining(_));
+        if !drained || !status.success() || self.staging.metadata()?.len() == 0 {
             return Err(Error::new(format!("recording failed: {status}")));
         }
         // Atomic publication, including if another writer won the race.
@@ -173,7 +178,10 @@ impl<S> Drop for RecordingSink<S> {
 mod tests {
     use super::*;
     use splitcast_zero_reactive::{App, State, Status};
-    use std::{io::Write, net::TcpListener, thread};
+    use std::{
+        net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
+        thread,
+    };
 
     struct Endpoint(NonZeroU16);
     impl Resource for Endpoint {
@@ -187,8 +195,8 @@ mod tests {
         }
     }
     impl RecordingSource for Endpoint {
-        fn recording_port(&self) -> NonZeroU16 {
-            self.0
+        fn recording_port(&self) -> Result<NonZeroU16> {
+            Ok(self.0)
         }
     }
 
@@ -268,6 +276,63 @@ mod tests {
         exercise(Input::EarlyEof)
     }
 
+    #[test]
+    #[ignore = "requires isolated TCP loopback and FFmpeg"]
+    fn secondary_recording_loopback_stalled_input_never_publishes() -> Result<()> {
+        let dir = Directory::new()?;
+        let path = dir.0.join("stalled.mkv");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = NonZeroU16::new(listener.local_addr()?.port()).unwrap();
+        let mut app = App::new(|s| {
+            let source = s.resource::<Endpoint>("receiver", port, ())?;
+            s.resource::<RecordingSink<Endpoint>>("sink", path.clone(), source)
+        });
+        assert_eq!(app.flush()?, Status::Stable);
+        let _stalled = accept(&listener)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match app.shutdown() {
+                Ok(Status::Pending(_)) => assert!(Instant::now() < deadline),
+                Ok(Status::Stable) => panic!("accepted stalled recording"),
+                Err(e) => {
+                    assert!(e.to_string().contains("recording failed"), "{e}");
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.shutdown()?, Status::Stable);
+        assert!(app.runtime().retirement_certified());
+        assert!(!path.exists());
+        assert!(!path.with_added_extension("part").exists());
+        Ok(())
+    }
+
+    fn feed_until_detached(
+        socket: &mut TcpStream,
+        tail: &[u8],
+        mut drive: impl FnMut() -> Result<Status>,
+    ) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut chunks = tail.chunks(5000);
+        while matches!(drive()?, Status::Pending(_)) {
+            assert!(Instant::now() < deadline);
+            if let Some(chunk) = chunks.next() {
+                match socket.write_all(chunk) {
+                    Ok(()) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                        ) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
     fn exercise(input: Input) -> Result<()> {
         let dir = Directory::new()?;
         let main = dir.0.join("main.mkv");
@@ -287,7 +352,7 @@ mod tests {
                 "-i",
                 "sine=frequency=440:sample_rate=48000",
                 "-t",
-                "1",
+                "12",
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -316,22 +381,22 @@ mod tests {
         let primary = app.output().unwrap().clone();
         let before = app.runtime().stamp(&primary)?;
         let mut first = accept(&listener)?;
-        let half = fixture.stdout.len() / 2;
-        first.write_all(&fixture.stdout[..half])?;
+        // FFmpeg 7.1.6 emits a 2048-byte PCM packet at byte 117206.
+        // Simulated EOF after 277 bytes muxed successfully but failed
+        // decode. Keep both subscriptions live across that cut.
+        let (prefix, tail) = fixture.stdout.split_at(117_483);
+        first.write_all(prefix)?;
         assert_eq!(app.set(&enabled, true)?, Status::Stable);
         let mut second = accept(&listener)?;
         let deadline = Instant::now() + Duration::from_secs(10);
         if matches!(input, Input::Malformed) {
             second.write_all(b"not a NUT stream")?;
         } else {
-            second.write_all(&fixture.stdout)?;
+            second.write_all(prefix)?;
         }
         if matches!(input, Input::Live) {
             enabled.set(false);
-            while matches!(app.flush()?, Status::Pending(_)) {
-                assert!(Instant::now() < deadline);
-                thread::sleep(Duration::from_millis(10));
-            }
+            feed_until_detached(&mut second, tail, || app.flush())?;
             assert!(extra.exists());
         } else {
             second.shutdown(Shutdown::Write)?;
@@ -351,11 +416,8 @@ mod tests {
         assert_eq!(app.runtime().stamp(&primary)?, before);
         assert!(!main.exists());
         // Finish the primary after detaching or failing the other subscriber.
-        first.write_all(&fixture.stdout[half..])?;
-        while matches!(app.shutdown()?, Status::Pending(_)) {
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(10));
-        }
+        first.write_all(&tail[..8192])?;
+        feed_until_detached(&mut first, &tail[8192..], || app.shutdown())?;
         assert!(app.runtime().retirement_certified());
         assert!(main.exists());
         assert_eq!(extra.exists(), matches!(input, Input::Live));

@@ -31,6 +31,7 @@ pub(super) enum Phase {
     Published,
     Revoked,
     Retiring,
+    ObservationFailed,
     Uncertain,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +45,7 @@ pub(super) enum Evidence { Complete, Pending, Unknown }
 impl Phase {
     pub(super) const fn published(self) -> bool { matches!(self, Self::Published) }
     pub(super) const fn retiring(self) -> bool {
-        matches!(self, Self::Revoked | Self::Retiring | Self::Uncertain | Self::Vacant)
+        matches!(self, Self::Revoked | Self::Retiring | Self::ObservationFailed | Self::Uncertain | Self::Vacant)
     }
     pub(super) const fn acquired() -> Self { Self::Preparing }
     pub(super) fn ready(&mut self, evidence: Evidence) {

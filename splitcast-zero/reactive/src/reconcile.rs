@@ -585,7 +585,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn drain(&mut self, remove: &BTreeSet<u64>, explicit: bool) -> Result<()> {
+    fn drain(&mut self, remove: &BTreeSet<u64>, desired: Option<&Graph>) -> Result<()> {
         #[cfg(debug_assertions)]
         self.registry.check_readers();
         if remove.is_empty() {
@@ -609,7 +609,12 @@ impl Runtime {
                 continue;
             }
             let node = &self.registry.owners[&id];
-            if (explicit || node.phase != Phase::Uncertain)
+            let authorized = match (desired, node.phase) {
+                (Some(graph), Phase::ObservationFailed) => !graph.nodes.contains_key(&node.key),
+                (Some(_), Phase::Uncertain) => false,
+                _ => true,
+            };
+            if authorized
                 && !self.protected(id)
                 && !node.readers.pins_owner()
                 && !node
@@ -909,7 +914,7 @@ impl Runtime {
             }
         }
         // Strict readers must leave before in-place update.
-        self.drain(&remove, false)?;
+        self.drain(&remove, Some(graph))?;
         remove.retain(|id| self.registry.owners.contains_key(id));
         self.registry.hidden = remove;
         self.mask_faults();
@@ -1151,7 +1156,7 @@ impl Runtime {
         let remove: BTreeSet<_> = self.registry.owners.keys().copied().collect();
         self.registry.hidden = remove.clone();
         self.mask_faults();
-        self.drain(&remove, true)?;
+        self.drain(&remove, None)?;
         self.faults
             .retain(|id, f| f.unknown_owner || self.registry.owners.contains_key(id));
         if self.retirement_certified() {
@@ -1252,7 +1257,10 @@ impl Runtime {
             }
             Err(e) => {
                 let key = n.key.clone();
-                self.registry.owners.get_mut(&id).unwrap().phase = Phase::Uncertain;
+                // Observation failed before retirement was attempted. Revoke
+                // admission immediately, but let withdrawal request the first
+                // retirement. An uncertain retirement still requires shutdown.
+                self.registry.owners.get_mut(&id).unwrap().phase = Phase::ObservationFailed;
                 self.fail("observe", &key, id, e);
                 self.revoke_invalid();
                 Ok(true)

@@ -718,3 +718,93 @@ fn invalidation_matches_forward_reference_for_reverse_sorted_keys() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn withdrawal_after_observation_failure_requires_retirement_evidence() -> Result<()> {
+    for uncertain in [false, true] {
+        let enabled = State::new(true);
+        let mut app = App::new(|s| {
+            let steady = s.resource::<Native>("steady", Spec(7, Handover::Exclusive), ())?;
+            if s.read(&enabled) {
+                s.resource::<Native>("optional", Spec(1, Handover::Exclusive), ())?;
+            }
+            Ok(steady)
+        });
+        app.flush()?;
+        let steady = app.output().unwrap().clone();
+        let before = app.runtime().stamp(&steady)?;
+        trace();
+        READ_FAIL.with(|f| f.set(Some(1)));
+        assert!(app.poll().is_err());
+        assert!(app.flush().is_err());
+        assert!(trace().is_empty());
+        READ_FAIL.with(|f| f.set(None));
+        if uncertain {
+            RETIRE_FAIL.with(|f| f.set(Some(1)));
+            assert!(app.set(&enabled, false).is_err());
+            RETIRE_FAIL.with(|f| f.set(None));
+            assert!(app.flush().is_err());
+            assert!(trace().is_empty());
+        } else {
+            assert_eq!(app.set(&enabled, false)?, Status::Stable);
+            assert_eq!(trace(), [('-', 1)]);
+            assert_eq!(app.set(&enabled, true)?, Status::Stable);
+            assert_eq!(trace(), [('+', 1)]);
+        }
+        assert_eq!(app.runtime().stamp(&steady)?, before);
+        assert_eq!(app.shutdown()?, Status::Stable);
+        assert!(app.runtime().retirement_certified());
+    }
+    Ok(())
+}
+
+// Four events, all words of length six. The reference has no graph, tickets
+// or generations. It predicts native effects and admission from desired
+// membership and a latched observation fault, including duplicate snapshots.
+#[test]
+fn dynamic_membership_matches_reference() -> Result<()> {
+    for word in 0..4096 {
+        let desired = State::new(0);
+        let mut app = App::new(|s| {
+            let primary = s.resource::<Native>("primary", Spec(9, Handover::Exclusive), ())?;
+            let value = s.read(&desired);
+            let optional = (value != 0)
+                .then(|| s.resource::<Native>("optional", Spec(value, Handover::Exclusive), ()))
+                .transpose()?;
+            Ok((primary, optional))
+        });
+        app.flush()?;
+        let primary = app.output().unwrap().0.clone();
+        let stamp = app.runtime().stamp(&primary)?;
+        trace();
+        let mut live = 0;
+        let mut fault = false;
+        for i in 0..6 {
+            let event = (word >> (2 * i)) & 3;
+            let mut effects = Vec::new();
+            let result = if event == 3 {
+                fault |= live != 0;
+                READ_FAIL.with(|f| f.set(Some(live)));
+                let result = app.poll();
+                READ_FAIL.with(|f| f.set(None));
+                result
+            } else {
+                if event == 0 { fault = false; }
+                if !fault && event != live {
+                    if live != 0 { effects.push(('-', live)); }
+                    if event != 0 { effects.push(('+', event)); }
+                    live = event;
+                }
+                app.set(&desired, event)
+            };
+            assert_eq!(result.is_err(), fault, "{word:o} at {i}");
+            assert_eq!(trace(), effects, "{word:o} at {i}");
+            let actual = app.output().unwrap().1.as_ref().and_then(|r| app.get(r).ok());
+            assert_eq!(actual.map(|n| n.0), (!fault && live != 0).then_some(live));
+            assert_eq!(app.runtime().stamp(&primary)?, stamp);
+        }
+        assert_eq!(app.shutdown()?, Status::Stable);
+        assert!(app.runtime().retirement_certified());
+    }
+    Ok(())
+}

@@ -168,7 +168,21 @@ records the failing generation, whether it blocks new intent, whether ownership
 is unknown, exclusive claims, and unresolved producer protection obligations.
 A rejected mount explicitly attests that no unowned effect remains. Other mount
 errors or panics create unknown-ownership tombstones. Update/readiness/retirement
-failures retain their returned owner in Uncertain. A failed overlapping
+failures retain their returned owner in Uncertain.
+
+ObservationFailed revokes publication but preserves ownership. A declaration
+that remains present (even with different props or a parallel successor)
+cannot silently clear that fault. Withdrawal authorizes the first retirement
+under the usual reader, protection and temporal constraints. Only certified
+release can remove the physical owner. If that attempt fails, Uncertain
+forbids implicit retries. Shutdown still requests explicit cleanup. This
+distinction permits an optional branch to be withdrawn and later reacquired
+without resetting a healthy sibling. The generations test compares all
+4,096 length-six histories over absence, two values and injected observation
+failure against an independent membership interpreter with synchronous
+retirement. Pending and failed retirement have separate evidence tests.
+
+A failed overlapping
 nonparallel candidate without disjointness proof revokes and protects its
 predecessor until certified candidate retirement. An unknown-owner tombstone
 cannot supply that certificate. The admission mask is the forward closure

@@ -46,6 +46,7 @@ stop() {
 }
 cleanup() {
     trap - EXIT
+    rm -f -- receiver.pid
     stop "$control"
     stop "$receiver"
     stop "$logger"
@@ -62,6 +63,7 @@ mkfifo "$work/in" "$work/out"
 exec 3<&0
 "$receiver_bin" --transport udp --signaling stdio --headless --signal-room "$room" --bind "$peer:0" "${stun_args[@]}" --key-file "$data/local.key" --peer-key-file "$data/peer.pub" --stream-port "$port" --miss-policy gap-pass --exit-after-stream --playout-log receiver-playout.jsonl <"$work/in" >"$work/out" 2>receiver.stderr.log 3<&- &
 receiver=$!
+printf '%s\n' "$receiver" >receiver.pid
 # A signaling reply must reach the peer while stdout is still open.
 # Some awk implementations buffer FIFO input even with fflush() on output.
 # Keep telemetry on its own descriptor and never write envelopes to disk.

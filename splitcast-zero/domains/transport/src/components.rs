@@ -1,5 +1,7 @@
 //! Remote endpoint and raw recording resource contracts.
 mod raw;
+mod local_receiver;
+pub use local_receiver::LocalReceiver;
 mod sink;
 pub use sink::{RecordingSink, RecordingSource};
 pub mod ssh;

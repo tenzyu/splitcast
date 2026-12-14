@@ -314,26 +314,55 @@ if let Some(path) = scope.read(&secondary_path) {
 Here Receiver is the application's source type and secondary_path is a
 State<Option<PathBuf>>. Use a fresh path in a private directory per take.
 The receiver must provide an independent NUT stream per subscriber. FFmpeg
-reads a connected descriptor and writes Matroska to a private staging file.
-Detaching shuts down this subscription's read half. Keep driving pending
-retirement until reaping. The five-second drain deadline is checked on these
-calls. Publication requires successful process exit, nonempty output and an
-atomic no-replace hard link. Treat FFmpeg duration and file size options as
-media limits, not hard wall-clock or disk quotas. An observed premature exit
-is a fault even with exit code zero. The application still receives errors
-and decides whether to continue healthy branches.
+connects to that port. Detaching writes q to FFmpeg's private stdin. Closing
+TCP at a byte offset inside a PCM packet previously produced a zero exit
+with an undecodable file. Continue supplying data while retirement is pending.
+Failure to drain within five seconds triggers kill and reap, with no publication.
+A successful mux requires both streams, a clean exit, nonempty staging file
+and atomic no-replace link. Duration and file size options are media limits.
+An observed premature exit faults the generation even with exit code zero.
 
-Run from the repository root using the pinned toolchain and private loopback:
+On the Linux receiver host, during an authorized isolated run, start one
+release controller after the local NUT listener announcement. Use the actual
+32-character lowercase hex ID printed by the receiver wrapper.
 
+    ZC_ISOLATED_PROBE=1 splitcast-zero recordings "$RUN_ID"
+
+Enter one decimal u64 per line. For example, 1, 1, 0, 2, 0 on separate lines
+requests two takes. A repeated current value reuses the subscription. A new
+positive value replaces it exclusively. Zero withdraws it. EOF, SIGINT or
+SIGTERM drains the controller. The sender, primary recorder and receiver
+are never stopped by this command. No frame scheduling enters the reconciler.
+A cooperative sender prototype also passed its task tests but required
+explicit yield points in long-running tasks and put control latency on the
+sender's scheduling path.
+
+RECORDING active=N confirms process acquisition, not media arrival.
+RECORDING failed=N requires withdrawal with 0 before retrying. A failed
+retirement exits with an error. RECORDING idle confirms no optional owner.
+Check successful takes in ~/.local/share/splitcast-zero/runs/$RUN_ID/takes/N.mkv.
+The takes directory is exclusive for this run, including after controller
+exit. No restart or overwrite of earlier takes is attempted. The controller
+checks the PID, working directory and listening socket inode on each new
+acquisition. This assumes a trusted same-user receiver in the same Linux
+network namespace with readable procfs. The check and FFmpeg connect are
+separate operations, so this cannot authenticate a hostile port takeover.
+
+Run from the repository root with private loopback and FFmpeg:
+
+    cargo test --locked --offline --release --manifest-path splitcast-zero/reactive/Cargo.toml --test generations
     cargo test --release --locked --offline --manifest-path splitcast-zero/domains/transport/Cargo.toml secondary_recording_loopback -- --ignored --nocapture
+    out=$(nix build --no-link --print-out-paths .#splitcast-zero)
+    python3 splitcast-zero/scenarios/native-ice/tests/live_recordings.py "$out/bin/splitcast-zero"
 
-The fixture generates H.264 and PCM, supplies two actual TCP subscribers,
-detaches the second while the first is incomplete, then decodes the recorded
-tracks. Malformed input and early EOF must leave the primary generation live
-and no secondary file. An ordinary unit test protects existing destinations.
-This is a sandbox composition, with no product flag or production listener.
-Physical receiver fan-out, live mid-packet cuts, recording quality, remote
-storage and gameplay isolation remain release gates.
+The integration fixture uses a synthetic NUT listener, real TCP subscribers
+and FFmpeg. Compare primary frame hashes and timestamps with uninterrupted
+playback and each take's decoded audio and video with its source prefix.
+Exercise duplicates, malformed input, stale PID, reattachment and active EOF.
+The transport tests also cover an input stall and mid-packet detach.
+The isolated experiment does not enable production. Actual live receiver
+fan-out, keyframe availability, remote storage limits, long-run A/V sync,
+R10, Triple-Zero and gameplay isolation on physical hosts remain release gates.
 
 For comparison use the same current verification/benchmarks/control-plane.rs
 against 7499521 and the current library following verification/benchmarks/README.md.
