@@ -77,6 +77,10 @@ impl<S> RecordingSink<S> {
                 "13958643712",
                 "-f",
                 "matroska",
+                "-cluster_time_limit",
+                "250",
+                "-flush_packets",
+                "1",
                 "pipe:1",
             ])
             .stdin(Stdio::piped())
@@ -160,15 +164,14 @@ impl<S: RecordingSource> Resource for RecordingSink<S> {
 
 impl<S> Drop for RecordingSink<S> {
     fn drop(&mut self) {
-        if !matches!(self.phase.get(), Phase::Reaped) {
-            if let Err(e) = self
+        if !matches!(self.phase.get(), Phase::Reaped)
+            && let Err(e) = self
                 .child
                 .get_mut()
                 .kill()
                 .and_then(|_| self.child.get_mut().wait())
-            {
-                eprintln!("recording cleanup unconfirmed: {e}");
-            }
+        {
+            eprintln!("recording cleanup unconfirmed: {e}");
         }
         discard(&self.staging);
     }
@@ -333,6 +336,35 @@ mod tests {
         Ok(())
     }
 
+    // TCP write completion does not imply that FFmpeg has consumed even
+    // one packet. Require independent evidence of both tracks in staging
+    // before testing a successful live cut, including on slower muxers.
+    fn await_media(path: &Path) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let packets = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "packet=stream_index",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(path.with_added_extension("part"))
+                .output()?;
+            let mut lines = packets.stdout.split(|b| *b == b'\n');
+            if lines.clone().any(|s| s == b"0") && lines.any(|s| s == b"1") {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "missing staged A/V packets",
+        ))
+    }
+
     fn exercise(input: Input) -> Result<()> {
         let dir = Directory::new()?;
         let main = dir.0.join("main.mkv");
@@ -395,6 +427,7 @@ mod tests {
             second.write_all(prefix)?;
         }
         if matches!(input, Input::Live) {
+            await_media(&extra)?;
             enabled.set(false);
             feed_until_detached(&mut second, tail, || app.flush())?;
             assert!(extra.exists());
@@ -416,6 +449,7 @@ mod tests {
         assert_eq!(app.runtime().stamp(&primary)?, before);
         assert!(!main.exists());
         // Finish the primary after detaching or failing the other subscriber.
+        await_media(&main)?;
         first.write_all(&tail[..8192])?;
         feed_until_detached(&mut first, &tail[8192..], || app.shutdown())?;
         assert!(app.runtime().retirement_certified());

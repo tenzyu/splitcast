@@ -59,6 +59,20 @@ def expect(controller, status):
         raise AssertionError((expected, received))
 
 
+def await_media(path):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        packets = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "packet=stream_index",
+             "-of", "csv=p=0", path.with_suffix(".mkv.part")],
+            capture_output=True, timeout=5,
+        )
+        if {b"0", b"1"}.issubset(packets.stdout.splitlines()):
+            return
+        time.sleep(.02)
+    raise TimeoutError((path, "missing staged A/V packets"))
+
+
 def exercise(controller, listener, takes, advance):
     def request(n):
         controller.stdin.write(f"{n}\n".encode())
@@ -80,6 +94,7 @@ def exercise(controller, listener, takes, advance):
             for offset in range(0, len(source), 8192):
                 if offset == 16 * 8192:
                     advance()
+                    await_media(path)
                     if path.exists():
                         raise AssertionError("published before retirement")
                     if eof:

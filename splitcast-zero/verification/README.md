@@ -360,6 +360,10 @@ and FFmpeg. Compare primary frame hashes and timestamps with uninterrupted
 playback and each take's decoded audio and video with its source prefix.
 Exercise duplicates, malformed input, stale PID, reattachment and active EOF.
 The transport tests also cover an input stall and mid-packet detach.
+The first hosted transport run at e3bef88 exposed a stop before either
+stream had produced packets. Both fixtures now require ffprobe evidence
+of staged A/V packets before a successful cut. The muxer flushes short
+250 ms clusters. An immediate stop before media can still fail closed.
 The isolated experiment does not enable production. Actual live receiver
 fan-out, keyframe availability, remote storage limits, long-run A/V sync,
 R10, Triple-Zero and gameplay isolation on physical hosts remain release gates.
