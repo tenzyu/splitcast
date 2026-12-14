@@ -105,3 +105,16 @@ class BundleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProductBoundsTests(unittest.TestCase):
+    def test_duration_and_evidence_caps(self):
+        self.assertEqual(bundle.scale_for(600), 1)
+        self.assertEqual(bundle.scale_for(601), 2)
+        self.assertEqual(bundle.scale_for(3600), 6)
+        self.assertEqual(bundle.recording_cap(3600), 12_705_000_000)
+        self.assertEqual(bundle.caps(3600, True)["receiver/receiver-playout.jsonl"], 192 * bundle.MIB)
+        self.assertEqual(bundle.caps(3600, True)["production/production-receipt.json"], 4096)
+        for seconds in (0, 2, 3601):
+            with self.assertRaises(ValueError):
+                bundle.scale_for(seconds)

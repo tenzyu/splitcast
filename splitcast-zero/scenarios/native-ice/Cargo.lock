@@ -759,6 +759,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "splitcast-zero-audio"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde_json",
+ "splitcast-zero-capture-control",
+ "splitcast-zero-evidence",
+ "splitcast-zero-reactive",
+]
+
+[[package]]
+name = "splitcast-zero-capture-control"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "splitcast-zero-capture-lease",
+ "splitcast-zero-evidence",
+ "splitcast-zero-reactive",
+]
+
+[[package]]
 name = "splitcast-zero-capture-lease"
 version = "0.1.4"
 
@@ -767,6 +789,17 @@ name = "splitcast-zero-encoding"
 version = "0.1.0"
 dependencies = [
  "splitcast-zero-capture-lease",
+ "splitcast-zero-reactive",
+]
+
+[[package]]
+name = "splitcast-zero-evidence"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "getrandom 0.4.3",
+ "serde_json",
+ "splitcast-zero-reactive",
 ]
 
 [[package]]
@@ -778,8 +811,15 @@ dependencies = [
  "flestr-core",
  "flestr-media",
  "flestr-platform",
+ "serde_json",
+ "sha2",
+ "splitcast-zero-audio",
+ "splitcast-zero-capture-control",
  "splitcast-zero-capture-lease",
  "splitcast-zero-encoding",
+ "splitcast-zero-evidence",
+ "splitcast-zero-reactive",
+ "splitcast-zero-transport",
 ]
 
 [[package]]
@@ -788,16 +828,31 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "flestr",
- "flestr-media",
- "getrandom 0.4.3",
  "libc",
  "serde_json",
- "sha2",
+ "splitcast-zero-audio",
+ "splitcast-zero-capture-control",
  "splitcast-zero-capture-lease",
- "splitcast-zero-encoding",
+ "splitcast-zero-evidence",
  "splitcast-zero-flestr",
+ "splitcast-zero-obs-production",
+ "splitcast-zero-reactive",
  "splitcast-zero-transport",
 ]
+
+[[package]]
+name = "splitcast-zero-obs-production"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "splitcast-zero-evidence",
+ "splitcast-zero-reactive",
+ "splitcast-zero-transport",
+]
+
+[[package]]
+name = "splitcast-zero-reactive"
+version = "0.1.0"
 
 [[package]]
 name = "splitcast-zero-transport"
@@ -810,6 +865,8 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "serde_json",
+ "splitcast-zero-evidence",
+ "splitcast-zero-reactive",
 ]
 
 [[package]]

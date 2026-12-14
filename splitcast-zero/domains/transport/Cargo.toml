@@ -7,6 +7,8 @@ publish = false
 [workspace]
 
 [dependencies]
+splitcast-zero-reactive = { path = "../../reactive" }
+splitcast-zero-evidence = { path = "../evidence" }
 anyhow = "1"
 hex = "0.4"
 base64 = "0.22"

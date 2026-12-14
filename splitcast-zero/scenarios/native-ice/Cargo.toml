@@ -7,14 +7,17 @@ publish = false
 [workspace]
 
 [dependencies]
+splitcast-zero-reactive = { path = "../../reactive" }
+splitcast-zero-evidence = { path = "../../domains/evidence" }
+splitcast-zero-capture-control = { path = "../../domains/capture/control" }
+splitcast-zero-audio = { path = "../../domains/audio" }
+splitcast-zero-obs-production = { path = "../../adapters/obs-production" }
 anyhow = "1"
-getrandom = "0.4"
 libc = "0.2"
 serde_json = "1"
-sha2 = "0.10"
-splitcast-zero-capture-lease = { path = "../../domains/capture/lease" }
-splitcast-zero-encoding = { path = "../../domains/encoding", features = ["ffmpeg-probe"] }
 splitcast-zero-flestr = { path = "../../adapters/flestr" }
 splitcast-zero-transport = { path = "../../domains/transport" }
+
+[dev-dependencies]
+splitcast-zero-capture-lease = { path = "../../domains/capture/lease" }
 flestr = { git = "https://git.yuki.rs/yuki/flestr.git", rev = "750a70f1dc05d91aab5fa3fe7367466112914851", default-features = false, features = ["qsv", "live-capture"] }
-flestr-media = { git = "https://git.yuki.rs/yuki/flestr.git", rev = "750a70f1dc05d91aab5fa3fe7367466112914851", default-features = false }

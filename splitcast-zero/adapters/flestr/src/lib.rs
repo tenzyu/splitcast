@@ -11,8 +11,9 @@ use flestr_media::{
 };
 use flestr_platform::{IntelVaDisplay, VaNv12Surface};
 use splitcast_zero_capture_lease::{Epoch, Frame};
-use splitcast_zero_encoding::vaapi::{CODED, VISIBLE, Evidence, Nv12, Vpp};
-use std::{any::Any, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+use splitcast_zero_encoding::vaapi::{CODED, VISIBLE, Evidence};
+use splitcast_zero_encoding::pool::{VaDevice, Pool};
+use std::{any::Any, cell::RefCell, rc::Rc, sync::Arc};
 
 struct Target(Arc<IntelVaDisplay>);
 impl EncodeTarget for Target {
@@ -30,34 +31,16 @@ impl EncodeTarget for Target {
     }
 }
 
-/// One pool allocation. The encoder's VaNv12Surface keeps this owner alive,
-/// including asynchronous native readers after encoded AU completion.
-struct Slot {
-    display: Arc<IntelVaDisplay>,
-    surface: Option<Nv12>,
-    uncertain: AtomicBool,
+/// Adapter-specific owner of the encoding domain display.
+#[derive(Clone)]
+pub struct DisplayOwner(Arc<IntelVaDisplay>);
+// SAFETY: IntelVaDisplay retains the initialized display; clones share
+// its stable handle and native thread-safety contract.
+unsafe impl VaDevice for DisplayOwner {
+    fn handle(&self) -> *mut std::ffi::c_void { self.0.handle() }
 }
-impl Slot {
-    fn new(display: Arc<IntelVaDisplay>) -> Result<Self> {
-        let surface = unsafe { Nv12::allocate(display.handle())? };
-        Ok(Self { display, surface: Some(surface), uncertain: AtomicBool::new(false) })
-    }
-    fn surface(&self) -> &Nv12 { self.surface.as_ref().expect("live slot") }
-}
-impl Drop for Slot {
-    fn drop(&mut self) {
-        if let Some(surface) = self.surface.take() {
-            if self.uncertain.load(Ordering::Acquire) {
-                // Do not reuse or destroy an allocation with unknown GPU
-                // ownership. Isolated process/display termination is required.
-                std::mem::forget(surface);
-            } else {
-                if let Err(error) = unsafe { surface.destroy(self.display.handle()) } {
-                    eprintln!("VA NV12 destruction failed: {error}");
-                }
-            }
-        }
-    }
+impl DisplayOwner {
+    pub fn display(&self) -> &Arc<IntelVaDisplay> { &self.0 }
 }
 
 #[derive(Debug)]
@@ -78,10 +61,8 @@ enum Capture {
 /// retained by flestr or by the network. On a miss, leave flestr's latest slot
 /// intact. Revocation is terminal for this experimental sender session.
 pub struct Source {
-    // Drop VPP context before the display and the adapter's pool references.
-    vpp: Vpp,
+    pool: Rc<RefCell<Pool<DisplayOwner>>>,
     display: Arc<IntelVaDisplay>,
-    slots: Vec<Arc<Slot>>,
     epoch: Arc<Epoch>,
     previous: Option<Frame>,
     next_id: u64,
@@ -97,19 +78,22 @@ impl Source {
     pub fn new(display: Arc<IntelVaDisplay>, epoch: Arc<Epoch>) -> Result<Self> {
         Self::new_for(display, epoch, VideoBackend::QSV)
     }
-    pub fn synchronized_completions(&self) -> u64 { self.vpp.synchronized_completions() }
+    pub fn synchronized_completions(&self) -> u64 { self.pool.borrow().synchronized_completions() }
     pub fn pool_released(&self) -> bool {
-        self.slots.iter().all(|slot| Arc::strong_count(slot) == 1 && !slot.uncertain.load(Ordering::Acquire))
+        self.pool.borrow().released()
     }
     pub fn new_vaapi(display: Arc<IntelVaDisplay>, epoch: Arc<Epoch>) -> Result<Self> {
         Self::new_for(display, epoch, av_provider::BACKEND)
     }
     fn new_for(display: Arc<IntelVaDisplay>, epoch: Arc<Epoch>, backend: VideoBackend) -> Result<Self> {
         ensure!(epoch.is_current(), "R10 source epoch revoked");
-        let slots = (0..2).map(|_| Slot::new(display.clone()).map(Arc::new))
-            .collect::<Result<Vec<_>>>()?;
-        let vpp = unsafe { Vpp::new(display.handle())? };
-        Ok(Self { vpp, display, slots, epoch, previous: None, next_id: 1, terminal: false, backend, native_timing: None })
+        let pool = Rc::new(RefCell::new(Pool::new(DisplayOwner(display.clone()))?));
+        Self::with_pool(display, epoch, backend, pool)
+    }
+    pub(crate) fn with_pool(display: Arc<IntelVaDisplay>, epoch: Arc<Epoch>, backend: VideoBackend,
+        pool: Rc<RefCell<Pool<DisplayOwner>>>) -> Result<Self> {
+        ensure!(epoch.is_current(), "R10 source epoch revoked");
+        Ok(Self { pool, display, epoch, previous: None, next_id: 1, terminal: false, backend, native_timing: None })
     }
 
     /// Enable an isolated diagnostic before opening the encoder.
@@ -166,19 +150,13 @@ impl Source {
 
     fn capture_one(&mut self, tick: u64, deadline_ns: u64) -> Result<Capture> {
         ensure!(self.epoch.is_current(), "R10 source epoch revoked");
-        // Only the source owns a strong reference when a slot is free.
-        // No external Weak reference exists and no caller can acquire one.
-        let Some(slot) = self.slots.iter().find(|slot| Arc::strong_count(slot) == 1 && !slot.uncertain.load(Ordering::Acquire)).cloned()
-            else { return Ok(Capture::PoolBusy) };
+        let mut pool = self.pool.borrow_mut();
+        let Some(reservation) = pool.reserve() else { return Ok(Capture::PoolBusy) };
         let Some(offer) = self.epoch.acquire_synchronized(self.previous.as_ref(), deadline_ns)?
             else { return Ok(Capture::NoOffer) };
-        let evidence = match unsafe { self.vpp.convert(offer, slot.surface()) } {
-            Ok(evidence) => evidence,
-            Err(error) => {
-                if self.vpp.poisoned() { slot.uncertain.store(true, Ordering::Release); }
-                return Err(error).context("R10 VPP conversion; terminate isolated session");
-            }
-        };
+        let (evidence, slot) = reservation.convert(offer)
+            .context("R10 VPP conversion; terminate isolated session")?;
+        drop(pool);
         self.previous = Some(evidence.frame);
         ensure!(evidence.epoch_current && self.epoch.is_current(), "R10 epoch revoked during conversion");
         let capture_id = self.next_id;
@@ -196,7 +174,7 @@ impl Source {
             Box::new(av_provider::NativeSurface {slot,epoch:self.epoch.clone(),desc})
         } else {
             Box::new(unsafe { VaNv12Surface::retain(self.display.clone(), id, desc,
-                slot, Arc::new(|| Ok(FenceState::Ready)))? })
+                slot.into_native_owner(), Arc::new(|| Ok(FenceState::Ready)))? })
         };
         let frame = VideoFrame::from_platform(CaptureMetadata {
             capture_id,
@@ -317,7 +295,7 @@ mod tests {
         let transfers = encoder.transfer_stats();
         ensure!(transfers == VideoTransferStats::default(), "unexpected encoder transfer counters: {transfers:?}");
         drop(encoder);
-        ensure!(source.slots.iter().all(|slot| Arc::strong_count(slot) == 1),
+        ensure!(source.pool_released(),
             "native NV12 reader retained after encoder drain");
         println!("QSV_PROBE_OK bytes={} native={native:?} transfers={transfers:?} pool_released=2/2", bytes);
         Ok(())
@@ -401,7 +379,7 @@ mod tests {
         encoder.begin_drain()?;
         ensure!(encoder.poll_drain()?,"encoder drain incomplete");
         drop(encoder);
-        ensure!(source.slots.iter().all(|s|Arc::strong_count(s)==1 && !s.uncertain.load(Ordering::Acquire)),
+        ensure!(source.pool_released(),
             "NV12 pool not released");
         ensure!(fresh>=2 && repeats>=1 && joins==if adaptive {4} else {2},"insufficient diagnostic coverage");
         ensure!(rate_changes==if adaptive {2} else {0},"unexpected rate changes");
@@ -425,3 +403,5 @@ pub fn diagnostic_display() -> Result<Arc<IntelVaDisplay>> {
         for (part,chunk) in parts.into_iter().zip(value.chunks_exact_mut(4)) {chunk.copy_from_slice(&part.to_le_bytes());}
         IntelVaDisplay::for_adapter(AdapterId{namespace:"pci-bdf",value})
 }
+
+pub mod components;

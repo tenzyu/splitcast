@@ -10,7 +10,7 @@ in rustPlatform.buildRustPackage {
   version = "0.1.0";
   src = lib.fileset.toSource {
     root = ../.;
-    fileset = lib.fileset.unions (leaseSources ++ lib.optionals isEncoding (rustSources encoding ++ [ (encoding + "/va_abi.c") (encoding + "/av_abi.c") ]));
+    fileset = lib.fileset.unions (leaseSources ++ lib.optionals isEncoding (rustSources encoding ++ [ ../reactive/Cargo.toml ../reactive/Cargo.lock ../reactive/src (encoding + "/va_abi.c") (encoding + "/av_abi.c") ]));
   };
   cargoRoot = if isEncoding then "domains/encoding" else "domains/capture/lease";
   buildAndTestSubdir = if isEncoding then "domains/encoding" else "domains/capture/lease";

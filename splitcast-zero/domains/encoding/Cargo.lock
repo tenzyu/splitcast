@@ -11,4 +11,9 @@ name = "splitcast-zero-encoding"
 version = "0.1.0"
 dependencies = [
  "splitcast-zero-capture-lease",
+ "splitcast-zero-reactive",
 ]
+
+[[package]]
+name = "splitcast-zero-reactive"
+version = "0.1.0"

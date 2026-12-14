@@ -12,6 +12,7 @@
 #include "lease_protocol.h"
 #include "import_cache.h"
 #include "native_fence.h"
+#include "retained.h"
 
 OBS_DECLARE_MODULE()
 MODULE_EXPORT const char *obs_module_description(void) { return "Splitcast Zero original Wayland buffer capture (PoC)"; }
@@ -20,9 +21,7 @@ struct epoch { struct stat arm, source; };
 struct source {
     obs_source_t *obs;
     struct zc_cache cache;
-    struct zc_frame held;
-    gs_texture_t *texture;
-    int pin;
+    struct zc_retained *retained;
     uint64_t attempted_tick;
     bool attempted;
     struct epoch epoch;
@@ -42,7 +41,8 @@ static void *create(obs_data_t *settings, obs_source_t *obs) {
     struct source *s = calloc(1, sizeof(*s));
     if (!s) { atomic_store(&source_exists, false); return NULL; }
     s->obs = obs;
-    s->pin = s->arm_fd = s->source_fd = -1;
+    s->retained = zc_retained_new();
+    s->arm_fd = s->source_fd = -1;
     atomic_init(&s->last_use, 0);
     const char *trace = getenv("ZC_TRACE");
     s->trace = trace && !strcmp(trace, "1");
@@ -56,7 +56,8 @@ static void *texture_import(const struct zc_frame *f, int fd) {
     return gs_texture_create_from_dmabuf(f->width, f->height, f->format, GS_BGRX, 1, &fd,
         &f->stride, &f->offset, &f->modifier);
 }
-static bool finish_pin(struct source *s, int pin) {
+static bool finish_pin(void *context, int pin) {
+    struct source *s = context;
     int fence = zc_fence_submit(&s->fence);
     bool ok = fence >= 0 && zc_done(pin, fence) == 0;
     if (fence >= 0) close(fence);
@@ -64,17 +65,26 @@ static bool finish_pin(struct source *s, int pin) {
     if (!ok) { s->failed = true; blog(LOG_ERROR, "[splitcast-zero] pin completion uncertain; fail closed"); }
     return ok;
 }
+static bool abandon_pin(void *context, int pin) {
+    (void)context;
+    close(pin); /* no completion claim on an unrelated context */
+    return false;
+}
+static const struct zc_retained_value *held(const struct source *s) {
+    return zc_retained_current(s->retained);
+}
+static bool has_pin(const struct source *s) { return held(s) != NULL; }
 static void clear_cache(struct source *s) {
     if (s->graphics && (s->graphics != gs_get_context() || s->fence.context != eglGetCurrentContext())) {
-        if (s->pin >= 0) close(s->pin); /* no completion claim on an unrelated context */
+        (void)zc_retained_commit(s->retained, NULL, s, abandon_pin);
         zc_cache_abandon(&s->cache);
         if (!s->failed) blog(LOG_ERROR, "[splitcast-zero] graphics context replaced; restart OBS");
         s->failed = true;
     } else {
-        if (s->pin >= 0) (void)finish_pin(s, s->pin);
+        (void)zc_retained_commit(s->retained, NULL, s, finish_pin);
         zc_cache_clear(&s->cache, texture_destroy);
     }
-    s->pin = -1; s->texture = NULL; s->held = (struct zc_frame){0}; s->attempted = false;
+    s->attempted = false;
     if (s->arm_fd >= 0) close(s->arm_fd);
     if (s->source_fd >= 0) close(s->source_fd);
     s->arm_fd = s->source_fd = -1;
@@ -90,6 +100,7 @@ static void destroy(void *data) {
         " wait_total_ns=%"PRIu64" wait_max_ns=%"PRIu64,
         s->drawn, s->missed, s->acquired, s->repeated, s->cache.hits, s->cache.misses, s->cache.evictions,
         s->wait_ns, s->wait_max_ns);
+    zc_retained_free(s->retained);
     free(s);
     atomic_store(&source_exists, false);
 }
@@ -174,7 +185,8 @@ static bool refresh(struct source *s, const char *path, uint64_t tick, const str
     if (conn < 0) return false;
     struct zc_frame frame;
     int fd = -1;
-    int got = zc_request_frame(conn, s->held.session, s->held.generation, deadline_ns) == 0 ?
+    const struct zc_retained_value *previous = held(s);
+    int got = zc_request_frame(conn, previous ? previous->frame.session : 0, previous ? previous->frame.generation : 0, deadline_ns) == 0 ?
         zc_receive(conn, &frame, &fd, deadline_ns) : -1;
     uint64_t waited = zc_now_ns() - request_ns;
     s->wait_ns += waited;
@@ -182,7 +194,7 @@ static bool refresh(struct source *s, const char *path, uint64_t tick, const str
     char current[256];
     struct epoch after;
     if (got != 1 || !armed_path(current, sizeof(current), &after) || !same_epoch(epoch, &after) || zc_now_ns() >= deadline_ns ||
-        (s->pin >= 0 && (frame.session != s->held.session || frame.generation <= s->held.generation))) {
+        (previous && (frame.session != previous->frame.session || frame.generation <= previous->frame.generation))) {
         if (fd >= 0) close(fd);
         (void)zc_no_read(conn); close(conn); return false;
     }
@@ -193,10 +205,11 @@ static bool refresh(struct source *s, const char *path, uint64_t tick, const str
     gs_texture_t *texture = zc_cache_get(&s->cache, &frame, fd, texture_import, texture_destroy);
     close(fd);
     if (!texture) { (void)finish_pin(s, conn); return false; }
-    if (s->pin >= 0 && !finish_pin(s, s->pin)) {
-        s->pin = -1; s->texture = NULL; (void)finish_pin(s, conn); return false;
+    struct zc_retained_value candidate = { .frame = frame, .texture = texture, .pin = conn };
+    if (!zc_retained_commit(s->retained, &candidate, s, finish_pin)) {
+        s->failed = true; return false;
     }
-    s->pin = conn; s->held = frame; s->texture = texture; s->acquired++;
+    s->acquired++;
     if (s->trace) blog(LOG_DEBUG, "[splitcast-zero] acquired session=%"PRIu64" generation=%"PRIu64" tick_ns=%"PRIu64,
         frame.session, frame.generation, tick);
     return true;
@@ -215,25 +228,25 @@ static void render(void *data, gs_effect_t *ignored) {
         return;
     }
     s->graphics = gs_get_context();
-    if (s->pin >= 0 && !zc_pin_alive(s->pin)) {
+    if (has_pin(s) && !zc_pin_alive(held(s)->pin)) {
         clear_cache(s); return;
     }
     uint64_t tick_ns = obs_get_video_frame_time();
     if (!s->attempted || s->attempted_tick != tick_ns) {
         s->attempted = true; s->attempted_tick = tick_ns;
-        if (!refresh(s, path, tick_ns, &epoch)) { s->missed++; if (s->pin >= 0) s->repeated++; }
+        if (!refresh(s, path, tick_ns, &epoch)) { s->missed++; if (has_pin(s)) s->repeated++; }
     }
     /* No fresh offer is normal. Do not drop the last authorized image. All
        preview/program/filter renders within this tick use the same pin. */
     struct epoch after;
     if (s->failed || !armed_path(path, sizeof(path), &after) || !same_epoch(&epoch, &after) ||
-        (s->pin >= 0 && !zc_pin_alive(s->pin))) { clear_cache(s); return; }
-    if (s->pin < 0) return; /* initial acquisition only, or deliberate fail closed */
-    if (!draw_sdr(s->texture)) { s->failed = true; clear_cache(s); return; }
+        (has_pin(s) && !zc_pin_alive(held(s)->pin))) { clear_cache(s); return; }
+    if (!has_pin(s)) return; /* initial acquisition only, or deliberate fail closed */
+    if (!draw_sdr(held(s)->texture)) { s->failed = true; clear_cache(s); return; }
     s->drawn++;
     atomic_store_explicit(&s->last_use, zc_now_ns(), memory_order_relaxed);
     if (s->trace) blog(LOG_DEBUG, "[splitcast-zero] draw session=%"PRIu64" generation=%"PRIu64" tick_ns=%"PRIu64,
-        s->held.session, s->held.generation, tick_ns);
+        held(s)->frame.session, held(s)->frame.generation, tick_ns);
 }
 static struct obs_source_info info = {
     .id = "splitcast_zero_osu_trial", .type = OBS_SOURCE_TYPE_INPUT,

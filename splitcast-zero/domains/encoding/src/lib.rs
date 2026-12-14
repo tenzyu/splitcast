@@ -3,3 +3,6 @@
 #![cfg(target_os = "linux")]
 #[cfg(feature = "vaapi")]
 pub mod vaapi;
+
+#[cfg(feature = "vaapi")]
+pub mod pool;

@@ -1,0 +1,133 @@
+//! Capture-host adapter for the receiver-local OBS process.
+mod remote;
+pub use remote::ProductionBackend;
+use remote::{Production, ProductionConfig};
+use splitcast_zero_evidence::{HostResult, Report, RunDirectory, host, lifecycle::Proof};
+use splitcast_zero_reactive::{Access, Component, Error, Health, Ref, Resource, Retirement, Scope};
+use splitcast_zero_transport::components::RemotePeer;
+use std::cell::RefCell;
+
+/// Validates optional OBS requirements before capture authorization. The
+/// transport peer does not know that OBS exists.
+pub struct ObsSetup(ProductionConfig);
+impl Resource for ObsSetup {
+    type Props = (ProductionBackend, u64);
+    type Inputs = Ref<RemotePeer>;
+    fn mount(
+        (backend, seconds): &Self::Props,
+        peer: &Self::Inputs,
+        a: &Access<'_>,
+    ) -> HostResult<Self> {
+        Ok(Self(host(ProductionConfig::resolve(
+            &a.get(peer)?.ssh,
+            *backend,
+            *seconds,
+        ))?))
+    }
+    fn retire(
+        &mut self,
+        _: &Self::Props,
+        _: &Self::Inputs,
+        _: &Access<'_>,
+    ) -> HostResult<Retirement> {
+        Ok(Retirement::Ready)
+    }
+}
+
+enum OutputState { Running, Failed }
+
+pub struct ObsProduction {
+    inner: RefCell<Option<(Production, OutputState)>>,
+}
+impl Resource for ObsProduction {
+    type Props = (u64, Report);
+    type Inputs = (Ref<RemotePeer>, Ref<RunDirectory>, Ref<ObsSetup>);
+    fn mount(
+        (seconds, report): &Self::Props,
+        (peer, run, setup): &Self::Inputs,
+        a: &Access<'_>,
+    ) -> HostResult<Self> {
+        let config = a.get(setup)?.0.clone();
+        let ssh = &a.get(peer)?.ssh;
+        let id = &a.get(run)?.id;
+        let child = match Production::start(ssh, config, id, *seconds) {
+            Ok(child) => Some((child, OutputState::Running)),
+            Err(e) => {
+                report.session.borrow_mut().completion.production_flush = Proof::Failed;
+                report.production_failed(e);
+                None
+            }
+        };
+        Ok(Self {
+            inner: RefCell::new(child),
+        })
+    }
+    fn observe(
+        &self,
+        (_, report): &Self::Props,
+        _: &Self::Inputs,
+        _: &Access<'_>,
+    ) -> HostResult<Health> {
+        // Optional production is not authority over the raw media session.
+        if let Some((child, state @ OutputState::Running)) = self.inner.borrow_mut().as_mut() {
+            if let Err(error) = child.poll() {
+                *state = OutputState::Failed;
+                report.session.borrow_mut().completion.production_flush = Proof::Failed;
+                report.production_failed(error);
+            }
+        }
+        Ok(Health::Current)
+    }
+    fn retire(
+        &mut self,
+        (_, report): &Self::Props,
+        _: &Self::Inputs,
+        _: &Access<'_>,
+    ) -> HostResult<Retirement> {
+        // Production survives the source and journal, including capture
+        // authorization release; its own decoder/hash has a separate receipt.
+        let Some((child, state)) = self.inner.get_mut() else {
+            return Ok(Retirement::Ready);
+        };
+        if report.closing().can_seal() && matches!(state, OutputState::Running) {
+            match child.finish() {
+                Ok(()) => {
+                    report.session.borrow_mut().completion.production_flush = Proof::Verified;
+                    return Ok(Retirement::Ready);
+                }
+                Err(e) => report.production_failed(e),
+            }
+        }
+        child.request_abort();
+        report.session.borrow_mut().completion.production_flush = Proof::Unknown;
+        Err(Error::new("remote OBS retirement unconfirmed"))
+    }
+}
+
+/// OBS preflight and output share a remote peer; no knowledge of the media sender or its slots.
+pub struct RemoteObs<P, U, S, O>(std::marker::PhantomData<fn() -> (P, U, S, O)>);
+impl<P, U, S, O> Component for RemoteObs<P, U, S, O>
+where
+    P: Resource,
+    U: Resource,
+    S: Resource<Props = (ProductionBackend, u64), Inputs = Ref<P>>,
+    O: Resource<Props = (u64, Report), Inputs = (Ref<P>, Ref<U>, Ref<S>)>,
+{
+    type Props = (
+        ProductionBackend,
+        Ref<P>,
+        Ref<U>,
+        u64,
+        Report,
+    );
+    type Output = (Ref<S>, Ref<O>);
+    fn render(
+        scope: &mut Scope<'_>,
+        (backend, peer, run, seconds, report): Self::Props,
+    ) -> HostResult<Self::Output> {
+        let setup = scope.resource::<S>("preflight", (backend, seconds), peer.clone())?;
+        let output =
+            scope.resource::<O>("output", (seconds, report), (peer, run, setup.clone()))?;
+        Ok((setup, output))
+    }
+}

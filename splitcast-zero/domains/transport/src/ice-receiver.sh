@@ -13,9 +13,11 @@ printf 'ZC_REMOTE_RUN_ID %s\n' "$room" >&2
 receiver_bin=${4:-"$HOME/.local/share/cargo/bin/flestr-receiver"}
 port=${5:-4570}
 lifetime=${6:-180}
-[[ "$lifetime" =~ ^[0-9]{1,3}$ ]] && (( lifetime >= 90 && lifetime <= 690 )) || exit 2
-# Bound each diagnostic log even if the receiver runs unexpectedly long.
-ulimit -f 65536
+[[ "$lifetime" =~ ^[1-9][0-9]{1,3}$ ]] && (( lifetime >= 90 && lifetime <= 3780 )) || exit 2
+# The 600 s diagnostic retains its original cap. Longer sessions have an
+# explicit finite proportional cap; overflow still terminates the child.
+scale=$(( (lifetime + 689) / 690 ))
+ulimit -f $((65536 * scale))
 stun_args=()
 if [[ -n "$stun" ]]; then stun_args=(--stun "$stun"); fi
 work=$(mktemp -d)
@@ -44,6 +46,7 @@ stop() {
 }
 cleanup() {
     trap - EXIT
+    rm -f -- receiver.pid
     stop "$control"
     stop "$receiver"
     stop "$logger"
@@ -60,11 +63,30 @@ mkfifo "$work/in" "$work/out"
 exec 3<&0
 "$receiver_bin" --transport udp --signaling stdio --headless --signal-room "$room" --bind "$peer:0" "${stun_args[@]}" --key-file "$data/local.key" --peer-key-file "$data/peer.pub" --stream-port "$port" --miss-policy gap-pass --exit-after-stream --playout-log receiver-playout.jsonl <"$work/in" >"$work/out" 2>receiver.stderr.log 3<&- &
 receiver=$!
-awk '/"envelope":/ {print; fflush(); next} {print >> "receiver.log"; fflush("receiver.log")}' <"$work/out" 3<&- &
+printf '%s\n' "$receiver" >receiver.pid
+# A signaling reply must reach the peer while stdout is still open.
+# Some awk implementations buffer FIFO input even with fflush() on output.
+# Keep telemetry on its own descriptor and never write envelopes to disk.
+route_output() {
+    local line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+            *'"envelope":'*) printf '%s\n' "$line" ;;
+            *) printf '%s\n' "$line" >&4 ;;
+        esac
+    done
+}
+route_output <"$work/out" 3<&- 4>>receiver.log &
 logger=$!
 # The CLI only reads stdio during signaling. This forwarder owns SSH stdin
 # until the session ends, making EOF observable even after ICE nomination.
-cat <&3 >"$work/in" 3<&- &
+forward_control() {
+    local line
+    while IFS= read -r line; do
+        printf '%s\n' "$line"
+    done
+}
+forward_control <&3 >"$work/in" 3<&- &
 control=$!
 exec 3<&-
 # Bound this isolated diagnostic even if a dead network leaves TCP half-open.
