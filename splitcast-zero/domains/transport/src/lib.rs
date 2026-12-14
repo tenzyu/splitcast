@@ -355,7 +355,7 @@ esac
             let _ = std::io::copy(&mut reader, &mut std::io::sink());
         });
         child.0.stdin.as_mut().context("missing control stdin")?.write_all(b"test\n")?;
-        let line = rx.recv_timeout(Duration::from_secs(3)).context("fake receiver handshake timeout")??;
+        let line = rx.recv_timeout(Duration::from_secs(3)).with_context(|| format!("{mode}: fake receiver handshake timeout"))??;
         ensure!(line.trim() == r#"{"envelope":"test"}"#, "unexpected envelope: {line}");
         let pid: u32 = std::fs::read_to_string(data.join("runs").join(&room).join("receiver/fake-pid"))?.parse()?;
         if expected == 1 { drop(child.0.stdin.take()); }
@@ -366,6 +366,10 @@ esac
         let evidence = data.join("runs").join(&room).join("receiver");
         ensure!(evidence.join("receiver.log").is_file() && !data.join("receiver.log").exists(),
             "receiver evidence escaped run directory");
+        if expected != 1 {
+            ensure!(std::fs::read_to_string(evidence.join("receiver.log"))? == "status\n",
+                "{mode}: telemetry missing or signaling envelope leaked");
+        }
         println!("RECEIVER_LIFECYCLE {mode} status={status} elapsed_ms={} reaped=true", started.elapsed().as_millis());
     }
     Ok(())

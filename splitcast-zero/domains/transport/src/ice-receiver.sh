@@ -62,11 +62,29 @@ mkfifo "$work/in" "$work/out"
 exec 3<&0
 "$receiver_bin" --transport udp --signaling stdio --headless --signal-room "$room" --bind "$peer:0" "${stun_args[@]}" --key-file "$data/local.key" --peer-key-file "$data/peer.pub" --stream-port "$port" --miss-policy gap-pass --exit-after-stream --playout-log receiver-playout.jsonl <"$work/in" >"$work/out" 2>receiver.stderr.log 3<&- &
 receiver=$!
-awk '/"envelope":/ {print; fflush(); next} {print >> "receiver.log"; fflush("receiver.log")}' <"$work/out" 3<&- &
+# A signaling reply must reach the peer while stdout is still open.
+# Some awk implementations buffer FIFO input even with fflush() on output.
+# Keep telemetry on its own descriptor and never write envelopes to disk.
+route_output() {
+    local line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+            *'"envelope":'*) printf '%s\n' "$line" ;;
+            *) printf '%s\n' "$line" >&4 ;;
+        esac
+    done
+}
+route_output <"$work/out" 3<&- 4>>receiver.log &
 logger=$!
 # The CLI only reads stdio during signaling. This forwarder owns SSH stdin
 # until the session ends, making EOF observable even after ICE nomination.
-cat <&3 >"$work/in" 3<&- &
+forward_control() {
+    local line
+    while IFS= read -r line; do
+        printf '%s\n' "$line"
+    done
+}
+forward_control <&3 >"$work/in" 3<&- &
 control=$!
 exec 3<&-
 # Bound this isolated diagnostic even if a dead network leaves TCP half-open.
